@@ -28,6 +28,7 @@ You need [elan](https://github.com/leanprover/elan) for Lean and [juliaup](https
 ```bash
 juliaup add 1.13.3
 scripts/generate.sh
+set -o pipefail   # so a failed build is not hidden by the summary
 scripts/build.sh build 2>&1 | scripts/replay-summary.sh
 scripts/kernel-checks.sh
 ```
@@ -42,7 +43,7 @@ The generated files are data for the runtime and are not meant to be read. A met
 def body743 : CodeInfo := { code := (.node (some (.ret (.lit (.bits ty3 64 (BitVec.ofNat 64 1023))))) .empty .empty), inbounds := #[false], slotNames := #[179, 224], propagateInbounds := false }
 ```
 
-The results above are for files generated on an ARM Mac. Files generated on another architecture differ, and on x86-64 a call that uses `muladd` can end in a gap, because the runtime has no default there for whether the multiply and add are fused.
+The results above are for files generated on an ARM Mac. Files generated on another architecture differ. On an AMD x86-64 machine, 11,352 of the 12,094 calls agree. Another 730 end in a named gap, because the runtime has no default there for whether a multiply and an add are fused. The last 12 disagree, which fails the build: each is an `unsafe_trunc` of a number outside the integer type's range, where Julia documents the result as arbitrary.
 
 ## Related
 
