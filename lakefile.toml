@@ -4,9 +4,13 @@ defaultTargets = ["Julia2Lean", "Gen", "Checks", "Replays"]
 # Per-file memory cap (MB): a runaway elaboration fails instead of exhausting the machine.
 # Build only through scripts/build.sh, which runs one build at a time.
 
+[[input_dir]]
+name = "translator"
+
 # Hand-written runtime: the trusted semantics of Julia's IR, builtins and intrinsics.
 [[lean_lib]]
 name = "Julia2Lean"
+needs = ["translator"]
 moreLeanArgs = ["-M2000"]
 # Native code for the runtime, so `#eval` replays run compiled instead of interpreted.
 precompileModules = true

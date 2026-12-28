@@ -1,0 +1,16 @@
+name = "laws"
+defaultTargets = ["Laws"]
+
+[[require]]
+name = "julia2lean"
+path = "../.."
+
+[[input_file]]
+name = "numbers.jl"
+
+[[lean_lib]]
+name = "Laws"
+needs = ["numbers.jl"]
+
+[[lean_lib]]
+name = "Statements"

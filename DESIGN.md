@@ -122,6 +122,15 @@ Fuel bounds the number of machine steps. A property is stated for every fuel at 
 
 A Julia call is `J2L.callIn world fuel f args`, returning an outcome. The translator can also emit typed wrappers per entry signature (for example a function of `BitVec 64` arguments for `hash(::Int64)`), so that julia-lean statements quantify over Lean types rather than raw values. Refutations of concrete counterexamples are kernel evaluation (`decide`). Proving universal properties needs symbolic execution through the machine; the plan is a lemma library (cached dispatch results per argument-type tuple, step lemmas per statement form) and, if needed, shallow Lean functions generated from the deep semantics together with proofs that they agree with it, so that provers work with readable code while the deep semantics stays the reference.
 
+`import_julia` (`Julia2Lean/Import/`) goes further for methods on machine integers and Booleans: it derives a readable Lean function from the machine and proves that the two agree for every argument.
+
+1. An untrusted program runs the machine on unknown arguments. In `.bits ty 64 a` only `a` is unknown, so the kernel can evaluate one `step`, and each `run 1 s = s'` becomes a theorem checked by evaluation (`Execute.lean`). Dispatch depends only on types and is proved once for each combination.
+2. Where evaluation depends on a comparison of unknowns, the program follows both ways. At a loop head it replaces the values that change by variables, describes one pass, and applies one theorem, `Does.loop`, which also covers loops that never end (`Does.lean`). That theorem needs the fact that leftover SSA values never change what the machine does (`Ssa.lean`).
+3. The result is rewritten on `Int64`, `Bool` and the like, with proof (`Readable.lean`, `Function.lean`). `f.agrees` states it for `callIn` (`Agrees` in `Result.lean`).
+4. The theorem is about the exported world. To catch a wrong export or a wrong runtime rule, the command also compares `f` with what real Julia returned on sample inputs, and imports nothing if one differs.
+
+Lean allows imports only at the top of a file. The command therefore compiles generated modules into the project's build folder and replaces the environment of the file by one that imports them too, which is why it must come before every declaration (`Command.lean`).
+
 ## 4. Out of scope for now
 
 Tasks, threads and atomics (later: the machine interleaves tasks), garbage-collection timing and finalizers, I/O and libuv, `@generated` functions (later: run the generator in Julia for the specializations inference reaches and translate its output, a gap elsewhere), `llvmcall` and `@cfunction`, defining methods while the program runs, compiler and LLVM bugs (section 3.7), and exact error-message text produced by `show` (exceptions and their fields are modelled; printing is I/O).

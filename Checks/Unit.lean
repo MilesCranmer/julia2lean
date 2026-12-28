@@ -1,4 +1,4 @@
-import Julia2Lean
+import Julia2Lean.Runtime.Show
 
 namespace J2L.Unit
 

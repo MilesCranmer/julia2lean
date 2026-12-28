@@ -114,33 +114,46 @@ function bucketindex(e, key)
     k === :ctorAny ? 0 : k === :fn ? 2 * nameid(e, n) + 1 : 2 * nameid(e, n) + 2
 end
 
-function emitfile(dir, ns, filename, imports, lines)
-    open(joinpath(dir, filename * ".lean"), "w") do io
+"""Where a world's Lean files go: the folder, and the prefixes of their module names and of
+the names they define. Only a `compiled` world can be run by Lean's `#eval`; the kernel needs
+no compiled code."""
+struct Target
+    dir::String
+    modules::String
+    namespace::String
+    compiled::Bool
+end
+
+function emitfile(target, filename, imports, lines)
+    open(joinpath(target.dir, filename * ".lean"), "w") do io
         for i in imports
             println(io, "import $i")
         end
         # Long literals (a bucket of hundreds of method ids) nest deeper than Lean's default limit.
-        println(io, "\nset_option maxRecDepth 100000\n\nnamespace J2L.Gen.$ns\n")
-        foreach(line -> println(io, line), lines)
-        println(io, "\nend J2L.Gen.$ns")
+        println(io, "\nset_option maxRecDepth 100000\n\nopen J2L\nnamespace $(target.namespace)\n")
+        foreach(line -> println(io, target.compiled ? "" : "noncomputable ", line), lines)
+        println(io, "\nend $(target.namespace)")
     end
-    "Gen.$ns.$filename"
+    "$(target.modules).$filename"
 end
 
-function emitchunks(dir, ns, prefix, lines; imports=["Julia2Lean.Syntax"], size=100)
+"""Emit `lines` as files of `size` definitions. In a `chain`, each file imports the one
+before it, for definitions that use earlier ones; otherwise Lean can read the files in
+parallel. Returns the modules to import for all of them."""
+function emitchunks(target, prefix, lines; imports=["Julia2Lean.Syntax"], size=100, chain=true)
     paths = String[]
     for (i, first) in enumerate(1:size:length(lines))
         filename = prefix * lpad(i, 3, '0')
-        imp = isempty(paths) ? imports : [last(paths)]
-        push!(paths, emitfile(dir, ns, filename, imp, lines[first:min(first+size-1, end)]))
+        imp = isempty(paths) || !chain ? imports : [last(paths)]
+        push!(paths, emitfile(target, filename, imp, lines[first:min(first+size-1, end)]))
     end
-    paths
+    isempty(paths) ? imports : chain ? [last(paths)] : paths
 end
 
 """Emit `terms` as files of `size` entries, each list ending in the next file's list
 (`%[a, b | next]`), so the Lean kernel walks the whole list without reducing `++`.
 Returns the name and module path of the first part, or `nothing` if `terms` is empty."""
-function emitchain(dir, ns, prefix, terms, ty, imports; size=100)
+function emitchain(target, prefix, terms, ty, imports; size=100)
     head = nothing
     starts = collect(1:size:length(terms))
     for (i, first) in Iterators.reverse(enumerate(starts))
@@ -148,22 +161,34 @@ function emitchain(dir, ns, prefix, terms, ty, imports; size=100)
         tail = head === nothing ? "[]" : head[1]
         imp = head === nothing ? imports : [head[2]]
         elems = join(terms[first:min(first+size-1, end)], ", ")
-        path = emitfile(dir, ns, uppercasefirst(name), imp, ["def $name : List $ty := %[$elems | $tail]"])
+        path = emitfile(target, uppercasefirst(name), imp, ["def $name : List $ty := %[$elems | $tail]"])
         head = (name, path)
     end
     head
 end
 
+"""Emit `terms` as files of `size` entries that Lean can read in parallel: each defines a
+function that puts its entries in front of a list. Returns the term for the whole list and
+the files' module paths."""
+function emitlist(target, prefix, terms, ty, imports; size)
+    starts = 1:size:length(terms)
+    paths = map(enumerate(starts)) do (i, first)
+        elems = join(terms[first:min(first+size-1, end)], ", ")
+        emitfile(target, uppercasefirst(prefix) * string(i), imports, ["def $prefix$i (rest : List $ty) : List $ty := %[$elems | rest]"])
+    end
+    foldr((i, rest) -> "($prefix$i $rest)", eachindex(starts); init="[]"), paths
+end
+
 """Emit the `IdMap` of `entries` (`(key, term)` pairs): every subtree with at most `size`
 entries becomes a definition in its own file. Returns the root term, which refers to
 those definitions, and the files' module paths."""
-function emittrie(dir, ns, prefix, entries, ty, imports; size=100)
+function emittrie(target, prefix, entries, ty, imports; size=100)
     paths = String[]
     function build(entries, path)
         isempty(entries) && return ".empty"
         if length(entries) <= size
             name = "$(prefix)_$(path)"
-            push!(paths, emitfile(dir, ns, uppercasefirst(name), imports, ["def $name : IdMap $ty := $(trieterm(entries))"]))
+            push!(paths, emitfile(target, uppercasefirst(name), imports, ["def $name : IdMap $ty := $(trieterm(entries))"]))
             return name
         end
         here, zero, one = triesplit(entries)
@@ -206,14 +231,44 @@ end
 
 function translate_session(output, script, started; cap=4000)
     allmethods = session_methods()
-    worlds = entry_worlds()
-    unbucketed = [m for m in allmethods if isempty(method_buckets(m))]
-    isempty(unbucketed) || error("methods outside every dispatch bucket would never be dispatched: $(first(unbucketed, 5))")
     scriptmethods = [m for m in allmethods if string(m.file) == script]
     world = Base.get_world_counter()
     seeds, unresolved = dispatched_instances(script, world)
-    bodies, work, queries = inferred_closure(Main.J2L_ENTRIES, scriptmethods, seeds, world, cap)
-    println("body methods: ", length(bodies), "; inferred specializations: ", length(work))
+    closure = inferred_closure(Main.J2L_ENTRIES, scriptmethods, seeds, world, cap)
+    println("body methods: ", length(closure[1]), "; inferred specializations: ", length(closure[2]))
+    dir = joinpath(@__DIR__, "..", "Gen", output)
+    mkpath(dir)
+    s = export_world(Target(dir, "Gen.$output", "J2L.Gen.$output", true), allmethods, closure, world,
+                     e -> ("calls", [callcase(e, c...) for c in Main.J2L_CALLS], "CallCase"))
+    root = joinpath(@__DIR__, "..", "Gen")
+    worlds = sort!([n for n in readdir(root) if isfile(joinpath(root, n, "World.lean"))])
+    open(joinpath(root, "..", "Gen.lean"), "w") do io
+        foreach(n -> println(io, "import Gen.$n.World"), worlds)
+    end
+    ncalls = length(Main.J2L_CALLS)
+    emitreplays(output, ncalls)
+    elapsed = time() - started
+    leanlines = sum(countlines(joinpath(dir, f)) for f in readdir(dir) if endswith(f, ".lean"))
+    open(joinpath(dir, "SUMMARY.md"), "w") do io
+        println(io, "# $output\n\n- Julia: $(s.info)\n- Architecture: $(Sys.ARCH)\n- Session world: $world\n- Body set: $(s.nbodies)\n- Inferred specializations: $(s.nspecializations)\n- Table methods: $(s.nmethods)\n- Complete buckets: $(s.nbuckets)\n- Type names: $(length(s.e.names))\n- Global bindings: $(length(s.e.globals))\n- Globals without values: $(length(s.e.missing))\n- Heap objects: $(length(s.e.heapdefs))\n- Staged generated specializations: $(s.nstaged)\n- Generated specializations without code: $(length(s.generated))\n- Inferred return types: $(s.nreturns)\n- Recorded calls: $ncalls\n- Generated Lean lines: $leanlines\n- Translation seconds: $(round(elapsed; digits=3))\n- Method worlds: the world range of each method's method-table entry.\n")
+        println(io, "- Body discovery: Julia's recorded inference edges, plus every call site of each inferred body that matches at most 4 methods (inference's own limit), from the entry signatures and from the $(length(seeds)) method instances the recorded calls reached through dynamic dispatch when Julia ran them (`$(basename(script)[1:end-3]).dispatches`, written by `observe.jl`). Other calls keep untranslated bodies in complete dispatch tables.\n- Table methods without exported bodies: $(s.nmethods - s.nbodyterms)\n")
+        println(io, "## Globals without exported values\n")
+        foreach(x -> println(io, "- `", x, "`"), s.e.missing)
+        println(io, "\n## Generated specializations without code\n")
+        foreach(x -> println(io, "- `", x, "`"), s.generated)
+        println(io, "\n## Traced dispatches that name no method\n")
+        foreach(x -> println(io, "- `", x, "`"), unresolved)
+    end
+    println("exported $output: $(s.nmethods) methods, $(length(s.e.names)) type names, $ncalls calls, $leanlines Lean lines in $(round(elapsed; digits=2)) seconds")
+end
+
+"""Write the Lean files of the world that `closure` (`inferred_closure`) needs, with `world`
+defined in `World.lean`. `recorded(e)` gives one more list to define there, exported with the
+session's mutable objects as they were before it ran: its name, its terms and their type."""
+function export_world(target, allmethods, (bodies, work, queries), world, recorded)
+    worlds = entry_worlds()
+    unbucketed = [m for m in allmethods if isempty(method_buckets(m))]
+    isempty(unbucketed) || error("methods outside every dispatch bucket would never be dispatched: $(first(unbucketed, 5))")
     e = Exporter()
     wk = known_types(e)
     builtins = builtin_types(e)
@@ -252,7 +307,7 @@ function translate_session(output, script, started; cap=4000)
     while length(globalterms) < length(e.globals)
         push!(globalterms, globaldef(e, e.globals[length(globalterms)+1]))
     end
-    callterms = [callcase(e, c...) for c in Main.J2L_CALLS]
+    listname, listterms, listtype = recorded(e)
     # Only discovery from exported bodies/constants controls which tables are requested.
     table = Dict{Tuple{Symbol, Any}, Vector{Method}}(k => Method[] for k in e.wanted)
     for m in allmethods, k in method_buckets(m)
@@ -305,10 +360,7 @@ function translate_session(output, script, started; cap=4000)
             push!(globalterms, globaldef(e, e.globals[length(globalterms)+1]))
         end
     end
-    dir = joinpath(@__DIR__, "..", "Gen", output)
-    mkpath(dir)
-    typaths = emitchunks(dir, output, "Types", e.typedefs; size=150)
-    typeimport = isempty(typaths) ? "Julia2Lean.Syntax" : last(typaths)
+    typeimports = emitchunks(target, "Types", e.typedefs; size=target.compiled ? 150 : length(e.typedefs))
     bodylines = String[]
     for (i, m) in enumerate(selected)
         haskey(bodyterms, m) && push!(bodylines, "def body$(i-1) : CodeInfo := " * bodyterms[m])
@@ -316,50 +368,38 @@ function translate_session(output, script, started; cap=4000)
             push!(bodylines, "def staged$(i-1)_$k : CodeInfo := " * term)
         end
     end
-    bpaths = emitchunks(dir, output, "Bodies", bodylines; imports=[typeimport], size=10)
-    bodyimport = isempty(bpaths) ? typeimport : last(bpaths)
-    mpaths = emitchunks(dir, output, "Methods", methodterms; imports=[bodyimport], size=75)
-    methodimport = isempty(mpaths) ? bodyimport : last(mpaths)
-    imports = [methodimport]
+    bodyimports = emitchunks(target, "Bodies", bodylines; imports=typeimports, size=10, chain=false)
+    methodimports = emitchunks(target, "Methods", methodterms; imports=bodyimports, size=75, chain=false)
+    imports = copy(methodimports)
     declarations = String[]
     tries = (("names", nameterms, "TypeNameDef"), ("globals", globalterms, "GlobalDef"), ("methods", ["method$i" for i in 0:length(selected)-1], "MethodDef"), ("symbols", [leanstr(s) for s in e.symbols], "String"), ("symbolObjectIds", [string(UInt64(objectid(s))) for s in e.symbols], "Nat"), ("modules", [leanstr(m) for m in e.modules], "String"))
     for (prefix, terms, ty) in tries
-        root, paths = emittrie(dir, output, prefix, [(i-1, t) for (i, t) in enumerate(terms)], ty, [methodimport])
+        root, paths = emittrie(target, prefix, [(i-1, t) for (i, t) in enumerate(terms)], ty, prefix == "methods" ? methodimports : typeimports)
         append!(imports, paths)
         push!(declarations, "def exported$(uppercasefirst(prefix)) : IdMap $ty := $root")
     end
-    root, paths = emittrie(dir, output, "table", tableentries, "(List Nat)", [typeimport]; size=50)
+    root, paths = emittrie(target, "table", tableentries, "(List Nat)", typeimports; size=50)
     append!(imports, paths)
     push!(declarations, "def exportedTable : IdMap (List Nat) := $root")
-    lists = (("builtins", builtins, "(Builtin × JType)", 25, "exportedBuiltins"), ("datatypes", datatypeterms, "(JType × DataTypeInfo)", 50, "exportedDataTypes"), ("heap", e.heapdefs, "HeapDef", 25, "exportedHeap"), ("returntypes", returnterms, "(JType × JType)", 50, "exportedReturnTypes"), ("calls", callterms, "CallCase", REPLAY_PART, "calls"))
+    lists = (("builtins", builtins, "(Builtin × JType)", 25, "exportedBuiltins"), ("datatypes", datatypeterms, "(JType × DataTypeInfo)", 50, "exportedDataTypes"), ("heap", e.heapdefs, "HeapDef", 25, "exportedHeap"), ("returntypes", returnterms, "(JType × JType)", 50, "exportedReturnTypes"), (listname, listterms, listtype, REPLAY_PART, listname))
     for (prefix, terms, ty, size, name) in lists
-        head = emitchain(dir, output, prefix, terms, ty, [typeimport]; size=size)
+        if !target.compiled
+            term, paths = emitlist(target, prefix, terms, ty, typeimports; size=size)
+            append!(imports, paths)
+            push!(declarations, "def $name : List $ty := $term")
+            continue
+        end
+        head = emitchain(target, prefix, terms, ty, typeimports; size=size)
         head === nothing || push!(imports, head[2])
         push!(declarations, "def $name : List $ty := $(head === nothing ? "[]" : head[1])")
     end
     info = string(VERSION) * " " * string(Base.GIT_VERSION_INFO.commit)
     returnmethod = get(ids, which(Base._return_type, Tuple{Any, DataType}), nothing)
     push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
-    emitfile(dir, output, "World", unique(imports), declarations)
-    root = joinpath(@__DIR__, "..", "Gen")
-    worlds = sort!([n for n in readdir(root) if isfile(joinpath(root, n, "World.lean"))])
-    open(joinpath(root, "..", "Gen.lean"), "w") do io
-        foreach(n -> println(io, "import Gen.$n.World"), worlds)
-    end
-    emitreplays(output, length(callterms))
-    elapsed = time() - started
-    leanlines = sum(countlines(joinpath(dir, f)) for f in readdir(dir) if endswith(f, ".lean"))
-    open(joinpath(dir, "SUMMARY.md"), "w") do io
-        println(io, "# $output\n\n- Julia: $info\n- Architecture: $(Sys.ARCH)\n- Session world: $world\n- Body set: $(length(bodies))\n- Inferred specializations: $(length(work))\n- Table methods: $(length(selected))\n- Complete buckets: $(length(table))\n- Type names: $(length(e.names))\n- Global bindings: $(length(e.globals))\n- Globals without values: $(length(e.missing))\n- Heap objects: $(length(e.heapdefs))\n- Staged generated specializations: $(sum(length, values(stagedterms); init=0))\n- Generated specializations without code: $(length(generated))\n- Inferred return types: $(length(returnterms))\n- Recorded calls: $(length(callterms))\n- Generated Lean lines: $leanlines\n- Translation seconds: $(round(elapsed; digits=3))\n- Method worlds: the world range of each method's method-table entry.\n")
-        println(io, "- Body discovery: Julia's recorded inference edges, plus every call site of each inferred body that matches at most 4 methods (inference's own limit), from the entry signatures and from the $(length(seeds)) method instances the recorded calls reached through dynamic dispatch when Julia ran them (`$(basename(script)[1:end-3]).dispatches`, written by `observe.jl`). Other calls keep untranslated bodies in complete dispatch tables.\n- Table methods without exported bodies: $(length(selected) - length(bodyterms))\n")
-        println(io, "## Globals without exported values\n")
-        foreach(x -> println(io, "- `", x, "`"), e.missing)
-        println(io, "\n## Generated specializations without code\n")
-        foreach(x -> println(io, "- `", x, "`"), generated)
-        println(io, "\n## Traced dispatches that name no method\n")
-        foreach(x -> println(io, "- `", x, "`"), unresolved)
-    end
-    println("exported $output: $(length(selected)) methods, $(length(e.names)) type names, $(length(callterms)) calls, $leanlines Lean lines in $(round(elapsed; digits=2)) seconds")
+    emitfile(target, "World", unique(imports), declarations)
+    (; e, info, generated, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
+     nbodyterms=length(bodyterms), nbuckets=length(table), nreturns=length(returnterms),
+     nstaged=sum(length, values(stagedterms); init=0))
 end
 
 end

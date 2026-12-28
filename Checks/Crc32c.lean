@@ -1,4 +1,4 @@
-import Julia2Lean
+import Julia2Lean.Runtime.Show
 import Checks.Crc32cData
 
 namespace J2L.Checks

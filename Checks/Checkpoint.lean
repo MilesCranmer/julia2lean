@@ -2,6 +2,7 @@ import Lean.Elab.Command
 import Lean.Elab.Deriving.ToExpr
 import Lean.Meta.AppBuilder
 import Checks.Report
+import Julia2Lean.Import.Run
 
 /-!
 # Kernel-checked replays split into checkpoints
@@ -26,29 +27,12 @@ or `iterateFrame` built.
 
 namespace J2L
 
-theorem run_finished (n : Nat) (s : State) (o : Outcome) (h : s.control = .finished o) :
-    run n s = s := by
-  cases n <;> simp [run, h]
-
-theorem run_add (a b : Nat) (s : State) : run (a + b) s = run b (run a s) := by
-  induction a generalizing s with
-  | zero => simp [run]
-  | succ a ih =>
-    rw [Nat.succ_add]
-    cases h : s.control with
-    | finished o => simp [run, h, run_finished b s o h]
-    | _ => simp [run, h, ih]
-
 theorem checkLabel_of_run (w : World) (cases : List CallCase) (label : String) (c : CallCase)
     (s : State) (hfind : cases.find? (fun c => c.label == label) = some c)
     (hrun : runCall w (Config.forWorld w) 200000 c.f c.args = s)
     (hok : outcomeAgrees w s.outcome c.julia s.heap = true) :
     Checks.checkLabel w cases label = true := by
   simp only [Checks.checkLabel, hfind, agrees, hrun, hok]
-
-/-- The body of a frame of method `id` whose code comes from `code`. -/
-def methodBody (w : World) (id : Nat) (code : FrameCode) : CodeInfo :=
-  (frameCode w id code).getD default
 
 open Lean
 

@@ -1,4 +1,4 @@
-import Julia2Lean
+import Julia2Lean.Runtime.Show
 import Gen.Collections.World
 
 namespace J2L.Checks
