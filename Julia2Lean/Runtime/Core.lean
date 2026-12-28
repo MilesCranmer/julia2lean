@@ -1,0 +1,302 @@
+import Julia2Lean.Runtime.Eq
+
+namespace J2L
+
+/-- How a value of a concrete type is stored inline (src/datatype.c: jl_new_bits,
+jl_assign_bits): a primitive of `width` bits as little-endian bytes, a struct as its
+fields at their byte offsets, a reference field as a pointer slot, and an isbits-union
+field of `size` bytes as the payload with a selector byte in its last byte, which
+numbers the member in `types` order. The lists are parallel (not pairs) so that
+recursion over a layout is structural. -/
+inductive Layout where
+  | bits (t : JType) (width : Nat)
+  | struct_ (t : JType) (offsets : List Nat) (fields : List Layout)
+  | ref
+  | union (size : Nat) (types : List JType) (members : List Layout)
+  deriving Inhabited
+
+/-- The contents of a memory region: initialized bytes, and the references held in
+pointer slots, both keyed by byte offset. An absent byte was never written; an absent
+slot is a NULL reference. -/
+structure Cells where
+  bytes : IdMap UInt8 := .empty
+  refs : IdMap Val := .empty
+  deriving Inhabited
+
+/-- src/genericmemory.c: how a `GenericMemory` stores element `i`, from the
+`arrayelem` bits of its type's layout. `inline`: `elsize` bytes at `i * elsize`.
+`boxed`: a pointer slot at `8 * i`. `union`: the payload at `i * elsize` and the
+selector byte at `length * elsize + i`. -/
+inductive ElementStorage where
+  | inline (elsize : Nat) (layout : Layout)
+  | boxed
+  | union (elsize : Nat) (types : List JType) (members : List Layout)
+  deriving Inhabited
+
+/-- The data of a `GenericMemory` object, or the bytes of a `String` (inline `UInt8`
+elements; `length` is the string's length word, and its NUL byte follows the last
+element). `zeroinit` is the memory type's `zeroinit` flag: Julia zero-fills such memory
+and leaves other memory uninitialized. `isInstance` marks the shared empty memory of its
+type (`DataType.instance`). `owner` is the heap address whose data window holds the
+elements instead, as for the `Memory{UInt8}` that `jl_string_to_genericmemory` wraps
+around a `String`'s bytes; its own `cells` are then unused. `readOnly` marks the bytes
+the runtime gave a string literal (`jl_string_ptr`): literals are immutable values here,
+so writing them is a gap. -/
+structure MemoryData where
+  storage : ElementStorage
+  zeroinit : Bool
+  length : Nat
+  isInstance : Bool
+  cells : Cells := {}
+  owner : Option Nat := none
+  readOnly : Bool := false
+  deriving Inhabited
+
+/-- The heap address whose window holds the data of the object at `a`. -/
+def MemoryData.base (md : MemoryData) (a : Nat) : Nat := md.owner.getD a
+
+/-- src/datatype.c:jl_new_structv. Each allocated object has an address and
+independently defined fields. References to the same address share mutations.
+A `GenericMemory` or `String` also holds its data in `memory`. `unexported` lists the
+fields (0-based, with a reason) whose contents in the Julia session were not exported,
+such as the value of a non-constant global in a binding object: reading one is a gap,
+and writing it replaces it. -/
+structure HeapObject where
+  ty : JType
+  fields : Array (Option Val)
+  memory : Option MemoryData := none
+  unexported : List (Nat × String) := []
+  deriving Inhabited
+
+abbrev Heap := Array HeapObject
+
+/-- Addresses for the pointers Julia code can observe. The data of the memory
+object at heap address `a`, or the fields of the mutable object there (the address
+`pointer_from_objref` gives), start at `memoryAddress a` and must fit in a window of
+`memoryWindow` bytes; the layout of entry `i` of `World.dataTypes` is at
+`layoutAddress i`. The regions never overlap, so pointer comparisons between
+different objects behave as for separate allocations; the numeric values are a choice
+(Julia's real addresses differ from run to run). -/
+def memoryWindow : Nat := 2^41
+def layoutBase : Nat := 2^62
+def memoryAddress (a : Nat) : Nat := (a + 1) * memoryWindow
+def layoutAddress (i : Nat) : Nat := layoutBase + 64 * i
+
+/-- The heap object and byte offset that address `p` points into, if any. -/
+def memoryOfAddress (p : Nat) : Option (Nat × Nat) :=
+  if memoryWindow ≤ p && p < layoutBase then some (p / memoryWindow - 1, p % memoryWindow) else none
+
+/-- The `World.dataTypes` entry of `t` and its index. -/
+def dataTypeInfo (w : World) (t : JType) : Option (Nat × DataTypeInfo) :=
+  go 0 w.dataTypes
+where
+  go (i : Nat) : List (JType × DataTypeInfo) → Option (Nat × DataTypeInfo)
+    | [] => none
+    | (s, info)::rest => if typeEgal [] s t then some (i, info) else go (i+1) rest
+
+/-- A readable type name for gap messages, e.g. `Core.GenericMemory{…, Core.Int64, …}`;
+a `TypeVar` prints as `#id`. -/
+def typeLabel (w : World) (fuel : Nat) (t : JType) : String :=
+  match fuel with
+  | 0 => "…"
+  | fuel+1 => match t with
+    | .dt n ps => ((w.typenames[n]?).map (·.name)).getD "?" ++ (if ps.isEmpty then "" else
+        "{" ++ ", ".intercalate (ps.map fun p => match p with | .ty t => typeLabel w fuel t | _ => "…") ++ "}")
+    | .union ts => "Union{" ++ ", ".intercalate (ts.map (typeLabel w fuel)) ++ "}"
+    | .unionAll (.mk i ..) b => typeLabel w fuel b ++ " where #" ++ toString i
+    | .var i => "#" ++ toString i
+    | .bottom => "Union{}"
+    | _ => "…"
+termination_by structural fuel
+
+inductive Result (α : Type) where
+  | ok (value : α)
+  | thrown (exception : Val)
+  | ub (message : String)
+  | gap (message : String)
+  deriving Inhabited
+
+namespace Result
+
+def bind (r : Result α) (f : α → Result β) : Result β :=
+  match r with
+  | .ok x => f x
+  | .thrown e => .thrown e
+  | .ub s => .ub s
+  | .gap s => .gap s
+
+instance : Monad Result where
+  pure := .ok
+  bind := bind
+
+end Result
+
+/-- Field `i` (0-based) of `o`: `none` when it is undefined, a gap when its contents were
+not exported. -/
+def HeapObject.field (o : HeapObject) (i : Nat) : Result (Option Val) :=
+  match o.unexported.lookup i with
+  | some reason => .gap reason
+  | none => .ok ((o.fields[i]?).bind id)
+
+/-- A model gap and undefined behavior are distinct from Julia returning or throwing. -/
+inductive Outcome where
+  | returned (value : Val)
+  | threw (exception : Val)
+  | ub (message : String)
+  | gap (message : String)
+  | outOfFuel
+  deriving Repr, DecidableEq
+
+/-- src/builtins.c:jl_get_atomic_order. Unspecified is the implicit read order. -/
+inductive AtomicOrder where
+  | unspecified | nonAtomic | unordered | monotonic | acquire | release | acqRel | seqCst
+  deriving DecidableEq, Inhabited
+
+inductive TargetArch where
+  | aarch64 | x86_64 | unknown
+  deriving DecidableEq, Inhabited
+
+/-- src/intrinsics.cpp:generic_cast. These inputs identify one frozen conversion;
+the chosen result may be any bit pattern of the destination primitive type. -/
+structure FloatIntInput where
+  arch : TargetArch
+  target : JType
+  width : Nat
+  sourceWidth : Nat
+  bits : Nat
+  signed : Bool
+
+structure Config where
+  elideBounds : Bool := false
+  /-- Whether the `muladd` called at `site` rounds once, as `fma` does, or twice. A site
+  is the frame stack of the call: the method id and program counter of each frame,
+  innermost first. Julia lets the compiler choose for each compiled call site: LLVM
+  fuses a multiply and an add only when nothing else uses the product, so a `muladd(x,
+  y, z)` whose `x*y` is also computed nearby stays unfused (`Base.Math.pow_body`).
+  AArch64 code fuses where it can and so does the C runtime, Float16 included; on x86
+  fusion also depends on the CPU's features, so `none` makes `muladd` a gap. -/
+  fusedMuladd : Option (List (Nat × Nat) → Bool) := none
+  /-- The sign and payload of a NaN that floating-point intrinsic `op` of width `n`
+  returns, given the bits the target's instruction gives. LLVM leaves both unspecified
+  (LangRef, "Behavior of Floating-Point NaN values"), so its optimizations change them,
+  for example by rewriting `(-x)/y` as `-(x/y)`; only `neg`, `abs` and `copysign` are
+  exact. `none` keeps the instruction's bits. -/
+  nanChoice : Option (Builtin → Nat → Nat → Bool × Nat) := none
+  negativeDefaultNaN : Bool := false
+  atomicException : Option Nat := none
+  outOfMemoryException : Option Nat := none
+  targetArch : TargetArch := .unknown
+  floatToIntChoice : Option (FloatIntInput → Nat) := none
+  /-- The value of byte `offset` of never-written memory in the memory object at heap
+  address `addr`. Julia leaves such memory uninitialized, so any byte is allowed;
+  `none` reads zero. -/
+  uninitializedByte : Option (Nat → Nat → Nat) := none
+  /-- The largest allocation in bytes that succeeds; larger ones throw
+  `OutOfMemoryError`. The real limit depends on the machine. Values above
+  `memoryWindow` (2 TiB) act as `memoryWindow`, the default. -/
+  maxAllocation : Nat := 2^41
+  deriving Inhabited
+
+def Config.forWorld (w : World) : Config :=
+  { negativeDefaultNaN := w.arch == "x86_64"
+    fusedMuladd := if w.arch == "aarch64" then some (fun _ => true) else none
+    targetArch := if w.arch == "aarch64" then .aarch64 else if w.arch == "x86_64" then .x86_64 else .unknown
+    atomicException := w.typenames.findKey? (fun d => d.name == "Core.ConcurrencyViolationError")
+    outOfMemoryException := w.typenames.findKey? (fun d => d.name == "Core.OutOfMemoryError") }
+
+/-- src/jltypes.c:jl_datatype_type field order: the metadata field of a `DataType`,
+`UnionAll` or `TypeVar` that symbol `symbol` names. Looked up by the symbol's name,
+so the runtime never searches the whole symbol table. -/
+def typeFieldRole (w : World) (symbol : Nat) : Option Nat :=
+  (w.symbols[symbol]?).bind (fun s => ["parameters", "super", "types", "abstract", "mutable",
+    "size", "instance", "name", "var", "body", "lb", "ub", "flags", "layout"].idxOf? s)
+
+/-- src/builtins.c:jl_get_atomic_order: the ordering that symbol `symbol` names. -/
+def atomicOrderOf (w : World) (symbol : Nat) : Option AtomicOrder :=
+  (w.symbols[symbol]?).bind (fun s => [("not_atomic",AtomicOrder.nonAtomic),("unordered",.unordered),
+    ("monotonic",.monotonic),("acquire",.acquire),("release",.release),
+    ("acquire_release",.acqRel),("sequentially_consistent",.seqCst)].lookup s)
+
+def TVar.id : TVar → Nat | .mk i .. => i
+def TVar.name : TVar → Nat | .mk _ n .. => n
+def TVar.lower : TVar → JType | .mk _ _ l _ => l
+def TVar.upper : TVar → JType | .mk _ _ _ u => u
+
+def boolVal (w : World) (b : Bool) : Val := .bits (.dt w.wk.bool []) 8 (if b then 1 else 0)
+def intVal (w : World) (i : Int) : Val := .bits (.dt w.wk.int64 []) 64 (BitVec.ofInt 64 i)
+def uintVal (w : World) (n : Nat) : Val := .bits (.dt w.wk.uint64 []) 64 (BitVec.ofNat 64 n)
+def nothingVal (w : World) : Val := .struct_ (.dt w.wk.nothing []) []
+def stringVal (s : String) : Val := .str s.toUTF8.data.toList
+def int32Val (w : World) (i : Int) : Val := .bits (.dt w.wk.int32 []) 32 (BitVec.ofInt 32 i)
+/-- A `Ptr{Cvoid}` holding address `p`. -/
+def ptrVal (w : World) (p : Nat) : Val :=
+  .bits (.dt w.wk.ptr [.ty (.dt w.wk.nothing [])]) 64 (BitVec.ofNat 64 p)
+
+/-- Unqualify an exported type name without non-reducing string search. -/
+def shortTypeName (name : String) : String :=
+  String.ofList ((name.toList.foldl (fun acc c => if c == '.' then [] else c::acc) []).reverse)
+
+def asBool (w : World) : Val → Option Bool
+  | .bits (.dt n []) 8 b => if n == w.wk.bool then some (b.toNat != 0) else none
+  | _ => none
+
+def asNat : Val → Option Nat
+  | .bits _ _ b => some b.toNat
+  | _ => none
+
+/-- Symbol lookup is used only to construct or describe error values. -/
+def symbolId (w : World) (name : String) : Result Nat :=
+  match w.symbols.findKey? (· == name) with
+  | some n => .ok n
+  | none => .gap ("missing error symbol: " ++ name)
+
+/-- src/rtutils.c:jl_error, jl_type_error_rt; src/gf.c:jl_method_error.
+Field counts are checked against the exported declaration, so the runtime never
+manufactures an exception with the wrong layout. -/
+def exceptionVal (w : World) (name : Nat) (fields : List Val) : Result Val :=
+  match w.typenames[name]? with
+  | none => .gap "missing exception type"
+  | some d =>
+    if d.fieldTypes.length == fields.length then .ok (.struct_ (.dt name []) fields)
+    else .gap ("unsupported exception layout: " ++ d.name)
+
+def raise (w : World) (name : Nat) (fields : List Val) : Result α :=
+  (exceptionVal w name fields).bind Result.thrown
+
+def errorResult (w : World) (s : String) : Result α :=
+  raise w w.wk.errorException [stringVal s]
+
+def typeError (w : World) (operation : String) (expected : JType) (got : Val)
+    (context : String := "") : Result α := do
+  let sym ← symbolId w operation
+  raise w w.wk.typeError [.sym sym, stringVal context, .type_ expected, got]
+
+def typeArgError (w : World) (operation : String) (got : Val) (context : String := "") : Result α :=
+  typeError w operation w.wk.typeUniverse got context
+
+/-- src/rtutils.c:jl_atomic_error. The exception has Julia's actual exported layout. -/
+def atomicError (w : World) (cfg : Config) (message : String) : Result α :=
+  match cfg.atomicException with
+  | some n => raise w n [stringVal message]
+  | none => .gap "missing concurrency-violation exception declaration"
+
+/-- src/builtins.c:jl_get_atomic_order_checked. Validate the operation's direction. -/
+def atomicOrder (w : World) (cfg : Config) (operation : String)
+    (loading storing : Bool) (value : Val) : Result AtomicOrder :=
+  match value with
+  | .sym n =>
+    match atomicOrderOf w n with
+    | none => atomicError w cfg "invalid atomic ordering"
+    | some o =>
+      let valid := match o with
+        | .nonAtomic | .seqCst => true
+        | .unordered => loading != storing
+        | .monotonic => loading || storing
+        | .acquire => loading
+        | .release => storing
+        | .acqRel => loading && storing
+        | .unspecified => false
+      if valid then .ok o else atomicError w cfg "invalid atomic ordering"
+  | _ => typeError w operation (.dt w.wk.symbol []) value
+
+end J2L

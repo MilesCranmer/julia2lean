@@ -1,2 +1,6 @@
 .lake/
 *.olean
+/Gen/
+/Gen.lean
+/Replays/
+/Replays.lean

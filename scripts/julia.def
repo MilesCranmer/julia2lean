@@ -1,0 +1,19 @@
+Bootstrap: docker
+From: rockylinux:9
+
+# Julia 1.13.3, the one Julia version this project translates. To build:
+#   apptainer build julia-1.13.3.sif scripts/julia.def
+
+%post
+    set -eux
+    dnf -y install --setopt=install_weak_deps=False tar gzip
+    curl -fsSL -o /tmp/julia.tar.gz \
+        https://julialang-s3.julialang.org/bin/linux/x64/1.13/julia-1.13.3-linux-x86_64.tar.gz
+    mkdir -p /opt/julia-1.13.3
+    tar -xzf /tmp/julia.tar.gz -C /opt/julia-1.13.3 --strip-components=1 --no-same-owner
+    rm /tmp/julia.tar.gz
+    ln -s /opt/julia-1.13.3/bin/julia /usr/local/bin/julia
+    julia -e 'VERSION == v"1.13.3" || error(VERSION)'
+
+%environment
+    export JULIA_DEPOT_PATH="/dev/shm/${USER:-$(id -un)}/julia-depot:"

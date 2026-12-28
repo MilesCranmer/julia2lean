@@ -1,0 +1,18 @@
+# Method instances the recorded calls of memory.jl reached through dynamic
+# dispatch, written by translator/observe.jl.
+precompile(Tuple{typeof(Core.invokelatest), Vararg{Any}})
+precompile(Tuple{typeof(Main.badorder), Int8})
+precompile(Tuple{typeof(Main.boolmem), Bool, Bool})
+precompile(Tuple{typeof(Main.boxedundef), Int64})
+precompile(Tuple{typeof(Main.complexbytes), Int8, Int8})
+precompile(Tuple{typeof(Main.emptysame), Int8})
+precompile(Tuple{typeof(Main.memlength), Int64})
+precompile(Tuple{typeof(Main.nothinglength), Int64})
+precompile(Tuple{typeof(Main.overlapcopy), Int8})
+precompile(Tuple{typeof(Main.refoffset), Int64})
+precompile(Tuple{typeof(Main.refpairs), Int64})
+precompile(Tuple{typeof(Main.refptr), Int64, Int32})
+precompile(Tuple{typeof(Main.refstep), Int64})
+precompile(Tuple{typeof(Main.runcalls)})
+precompile(Tuple{typeof(Main.settype), Float64})
+precompile(Tuple{typeof(Main.unionmem), Int64, Bool})

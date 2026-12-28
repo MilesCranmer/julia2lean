@@ -1,0 +1,16 @@
+# Method instances the recorded calls of dicts.jl reached through dynamic
+# dispatch, written by translator/observe.jl.
+precompile(Tuple{typeof(Core.invokelatest), Vararg{Any}})
+precompile(Tuple{typeof(Main.dictcount), Int64, Int64, Int64})
+precompile(Tuple{typeof(Main.dictdelete), Int64, Int64})
+precompile(Tuple{typeof(Main.dictgrow), Int8})
+precompile(Tuple{typeof(Main.hashfloat), Float64})
+precompile(Tuple{typeof(Main.hashint), Int64})
+precompile(Tuple{typeof(Main.hashtuple), Int64, Int64})
+precompile(Tuple{typeof(Main.runcalls)})
+precompile(Tuple{typeof(Main.setunique), Int64, Int64, Int64})
+precompile(Tuple{typeof(Main.strcat), Int64, Int64})
+precompile(Tuple{typeof(Main.strcmp), Int64, Int64})
+precompile(Tuple{typeof(Main.strdec), Int64})
+precompile(Tuple{typeof(Main.strrepeat), Int8})
+precompile(Tuple{typeof(Main.strroundtrip), Int64})

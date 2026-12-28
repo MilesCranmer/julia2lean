@@ -1,0 +1,15 @@
+# Method instances the recorded calls of arrays.jl reached through dynamic
+# dispatch, written by translator/observe.jl.
+precompile(Tuple{typeof(Core.invokelatest), Vararg{Any}})
+precompile(Tuple{typeof(Main.aliasset), Int64})
+precompile(Tuple{typeof(Main.copyset), Int64})
+precompile(Tuple{typeof(Main.fillsum), Int8, Int16})
+precompile(Tuple{typeof(Main.matsum), Int64, Int64})
+precompile(Tuple{typeof(Main.popsum), Int8})
+precompile(Tuple{typeof(Main.pushsum), Int8})
+precompile(Tuple{typeof(Main.revfirst), Int64, Int64, Int64})
+precompile(Tuple{typeof(Main.runcalls)})
+precompile(Tuple{typeof(Main.vecequal), Int64, Int64})
+precompile(Tuple{typeof(Main.vecindex), Int64})
+precompile(Tuple{typeof(Main.vecmax), Float64, Float64, Float64})
+precompile(Tuple{typeof(Main.vecsum), Int64, Int64, Int64})

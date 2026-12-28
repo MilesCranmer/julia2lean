@@ -1,0 +1,11 @@
+# Method instances the recorded calls of canaries.jl reached through dynamic
+# dispatch, written by translator/observe.jl.
+precompile(Tuple{typeof(Base.:(//)), Int8, Base.Complex{Int8}})
+precompile(Tuple{typeof(Base.gcd), Int64, Int64})
+precompile(Tuple{typeof(Base.hash), Int64})
+precompile(Tuple{typeof(Base.hash), Main.CanaryFrac})
+precompile(Tuple{typeof(Base.isequal), Main.CanaryFrac, Int64})
+precompile(Tuple{typeof(Core.invokelatest), Vararg{Any}})
+precompile(Tuple{typeof(Main.refbump), Int64})
+precompile(Tuple{typeof(Main.runcalls)})
+precompile(Tuple{typeof(Main.trydiv), Int64, Int64})
