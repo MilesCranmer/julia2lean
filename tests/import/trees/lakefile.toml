@@ -1,0 +1,33 @@
+name = "tree_laws"
+defaultTargets = ["Statements"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "trees.jl"
+
+[[input_file]]
+name = "project"
+path = "../../../examples/packages/Project.toml"
+
+[[input_file]]
+name = "manifest"
+path = "../../../examples/packages/Manifest.toml"
+
+[[lean_lib]]
+name = "TreeView"
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["trees.jl", "project", "manifest"]
+
+[[lean_lib]]
+name = "Laws"
+
+[[lean_lib]]
+name = "Statements"

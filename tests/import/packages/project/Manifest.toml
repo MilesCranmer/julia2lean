@@ -1,0 +1,7 @@
+julia_version = "1.13.3"
+manifest_format = "2.0"
+
+[[deps.Toy]]
+path = "../Toy"
+uuid = "7f5d304a-b661-4e08-926e-c807cac25af4"
+version = "0.1.0"

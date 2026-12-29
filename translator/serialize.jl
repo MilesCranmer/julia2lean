@@ -144,9 +144,13 @@ end
 
 function value(e, x)
     request_callable!(e, x)
-    # Binding objects reach the runtime only through the C functions that return them
-    # (`jl_get_module_binding`), which create one object per binding.
-    x isa Core.Binding && throw(UnexportableConstant("binding object"))
+    # A quoted GlobalRef contains the binding itself (src/module.c:jl_new_globalref).
+    # A later jl_get_module_binding must return this same heap object.
+    if x isa Core.Binding
+        isdefined(x, :backedges) && throw(UnexportableConstant("binding backedges"))
+        isdefined(x, :value) && throw(UnexportableConstant("nonconstant binding value"))
+        intern!(e.globals, e.globalids, x.globalref)
+    end
     if x isa Core.Builtin || x isa Core.IntrinsicFunction
         return "(.builtin .«$(nameof(x))»)"
     elseif x isa TypeVar
@@ -205,8 +209,19 @@ end
 function heapdef(e, x)
     t = typeof(x)
     if x isa GenericMemory
-        elems = [isassigned(x, i) ? "(some $(value(e, x[i])))" : "none" for i in 1:length(x)]
         instance = isdefined(t, :instance) && t.instance === x
+        # src/staticdata.c copies each image memory's bytes into the image.
+        # For other memories, follow src/julia.h:jl_genericmemory_how. Inline
+        # data starts at JL_SMALL_BYTE_ALIGNMENT and has no owner slot.
+        if !instance && ccall(:jl_object_in_image, UInt8, (Any,), x) == 0
+            GC.@preserve x begin
+                obj = pointer_from_objref(x)
+                if getfield(x, :ptr) != obj + 16 && ccall(:jl_genericmemory_data_owner, Ptr{Cvoid}, (Any,), x) != obj
+                    throw(UnexportableConstant("$t wraps memory it does not own"))
+                end
+            end
+        end
+        elems = [isassigned(x, i) ? "(some $(value(e, x[i])))" : "none" for i in 1:length(x)]
         return "(.memory $(jtype(e, t)) $(boolean(instance)) $(list(elems)))"
     end
     fs = map(1:fieldcount(t)) do i

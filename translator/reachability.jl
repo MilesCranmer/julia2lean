@@ -50,12 +50,16 @@ end
 in file order from the `.dispatches` file `observe.jl` writes next to the script, and the
 recorded signatures that name no method in `world` (with the reason). Builtins and
 intrinsics have no lowered body and are skipped."""
-function dispatched_instances(script, world)
+function dispatched_instances(script::AbstractString, world)
     path = script[1:end-3] * ".dispatches"
     isfile(path) || error("no recorded dispatches for $script: run `julia +1.13.3 $(joinpath(@__DIR__, "observe.jl")) $script` first")
+    dispatched_instances(eachline(path), world)
+end
+
+function dispatched_instances(lines, world)
     seeds = Core.MethodInstance[]
     unresolved = String[]
-    for line in eachline(path)
+    for line in lines
         startswith(line, "precompile(") || continue
         try
             T = Core.eval(Main, Meta.parse(line).args[2])
@@ -63,7 +67,8 @@ function dispatched_instances(script, world)
             match = Base._which(T; world=world, raise=false)
             if match === nothing
                 push!(unresolved, "$line: no unique method")
-            else
+            elseif match.method.module !== Core.Compiler
+                # --compile=min also traces Julia's own requests for inference.
                 push!(seeds, Core.Compiler.specialize_method(match))
             end
         catch err
@@ -71,6 +76,47 @@ function dispatched_instances(script, world)
         end
     end
     seeds, unresolved
+end
+
+# Each top-level inference starts a fresh compiler stack. Reconstruct repeated
+# caller/callee edges as in Compiler/src/abstractinterpretation.jl:edge_matches_sv.
+# A single wrapper can be a finite change of representation; look for the same
+# argument nested ever deeper on consecutive trips around the cycle.
+function growing_cycle(queue, parents, index)
+    caller = parents[index]
+    caller == 0 && return false
+    function previous(i)
+        i = parents[i]
+        while i != 0 && parents[i] != 0
+            queue[i].def === queue[index].def && queue[parents[i]].def === queue[caller].def && return i
+            i = parents[i]
+        end
+        0
+    end
+    p = previous(index)
+    p == 0 && return false
+    q = previous(p)
+    q == 0 && return false
+    args(i) = Base.unwrap_unionall(queue[i].specTypes).parameters
+    for (a, b, c) in zip(args(q), args(p), args(index))
+        a !== b && b !== c && Core.Compiler.is_derived_type(a, b, 2) &&
+            Core.Compiler.is_derived_type(b, c, 2) && return true
+    end
+    false
+end
+
+# A longer tuple or an increasing Val parameter need not contain the previous
+# argument type. Limit the number of fresh inference roots even in those cases.
+const SPECIALIZATION_LIMIT = 1024
+const RECURSION_LIMIT = 32
+
+"""The lowered body that an import can inspect without running a generator on abstract types."""
+function import_source(mi, world)
+    m = mi.def
+    if Base.hasgenerator(m) && !Core.Compiler.may_invoke_generator(mi)
+        return isdefined(m, :source) && m.source !== nothing ? Base.uncompressed_ir(m) : nothing
+    end
+    Core.Compiler.retrieve_code_info(mi, world)
 end
 
 """Follow Julia's recorded inference edges, plus the call sites of each inferred body,
@@ -83,17 +129,22 @@ time. So each call site of the unoptimized typed body is also looked up with
 inference's own method limit; a site with more candidates than that is not
 expanded unless a recorded call dispatched there. An absent body is never guessed:
 complete dispatch tables still contain the method, and the runtime reports a gap if
-it reaches it.
+it reaches it. An `@generated` method has no body for types too abstract to run its
+generator; the types it is called with have their own instances.
 """
-function inferred_closure(entries, script_methods, seeds, world, cap)
+function inferred_closure(entries, script_methods, seeds, world, cap; importing=false)
     queue = Core.MethodInstance[]
+    parents = Int[]
     seen = IdDict{Core.MethodInstance, Nothing}()
+    counts = IdDict{Method, Int}()
+    limited = Dict{Method, String}()
     bodies = Set{Method}(script_methods)
-    function enqueue(mi)
+    function enqueue(mi, parent=0)
         haskey(seen, mi) && return
         seen[mi] = nothing
         mi.def isa Method || error("inference edge has no Method definition")
         push!(queue, mi)
+        push!(parents, parent)
         push!(bodies, mi.def)
         length(bodies) <= cap || error("body set exceeds cap $cap at $(mi.specTypes)")
     end
@@ -103,32 +154,69 @@ function inferred_closure(entries, script_methods, seeds, world, cap)
         f === nothing && error("entry callee has no singleton value: $sig")
         enqueue(Base.method_instance(f, Tuple{ps[2:end]...}; world=world))
     end
-    foreach(enqueue, seeds)
+    # An import trace includes dispatches made by the compiler while expanding
+    # generated functions. Only add trace entries at matching lowered call sites.
+    importing || foreach(enqueue, seeds)
     interp = Core.Compiler.NativeInterpreter(world)
     queries = Set{Type}()
     cursor = 1
     while cursor <= length(queue)
-        mi = queue[cursor]
+        index = cursor
+        mi = queue[index]
         cursor += 1
+        lowered = importing ? import_source(mi, world) : nothing
+        lowered === nothing || check_simd(mi, interp, lowered)
+        # Keep every discovered instance for the exporter, even when we stop
+        # following its edges. Many independent calls can share a method.
+        n = get(counts, mi.def, 0)
+        if n == SPECIALIZATION_LIMIT
+            limited[mi.def] = "$SPECIALIZATION_LIMIT specializations"
+            continue
+        end
+        if n >= RECURSION_LIMIT
+            depth = 0
+            i = parents[index]
+            while i != 0 && depth < RECURSION_LIMIT
+                queue[i].def === mi.def && (depth += 1)
+                i = parents[i]
+            end
+            if depth == RECURSION_LIMIT
+                limited[mi.def] = "$RECURSION_LIMIT specializations on one call path"
+                continue
+            end
+        end
+        counts[mi.def] = n + 1
+        if Base.hasgenerator(mi.def) && !Core.Compiler.may_invoke_generator(mi)
+            # `if @generated` can have an ordinary fallback (e.g. NamedTuple merge).
+            (importing ? lowered : Core.Compiler.retrieve_code_info(mi, world)) === nothing && continue
+        end
+        growing_cycle(queue, parents, index) && continue
         ci = Core.Compiler.typeinf_ext_toplevel(interp, mi, Core.Compiler.SOURCE_MODE_ABI)
         ci === nothing && error("inference did not produce a CodeInstance for $mi")
         for edge in ci.edges
             edge isa Core.CodeInstance && (edge = edge.def)
-            edge isa Core.MethodInstance && enqueue(edge)
+            edge isa Core.MethodInstance && enqueue(edge, index)
         end
         typed = Base.code_typed_by_type(mi.specTypes; optimize=false, world=world)
-        length(typed) == 1 || continue
+        if length(typed) != 1
+            if importing
+                src = Core.Compiler.typeinf_code(interp, mi, false)
+                src === nothing || check_truncations(mi, src, interp)
+            end
+            continue
+        end
         src = first(typed)[1]
-        foreach(enqueue, call_site_targets(src, world))
+        importing && check_truncations(mi, src, interp)
+        foreach(target -> enqueue(target, index), call_site_targets(src, world, importing ? seeds : ()))
         union!(queries, return_type_queries(src))
     end
-    bodies, queue, queries
+    (; bodies, work=queue, queries, limited)
 end
 
 const INFERENCE_METHOD_LIMIT = 4
 
 """Method instances that the generic call sites of the unoptimized typed body `src` can reach."""
-function call_site_targets(src, world)
+function call_site_targets(src, world, observed)
     targets = Core.MethodInstance[]
     for st in src.code
         st isa Expr && st.head === :(=) && (st = st.args[2])
@@ -137,8 +225,16 @@ function call_site_targets(src, world)
         any(t -> t === Union{}, types) && continue
         f = types[1]
         (f <: Core.Builtin) && continue
-        matches = Base._methods_by_ftype(Tuple{types...}, INFERENCE_METHOD_LIMIT, world)
-        matches isa Vector || continue
+        signature = Tuple{types...}
+        matches = Base._methods_by_ftype(signature, INFERENCE_METHOD_LIMIT, world)
+        if !(matches isa Vector)
+            if singleton_value(f) !== nothing
+                for mi in observed
+                    mi.specTypes <: signature && push!(targets, mi)
+                end
+            end
+            continue
+        end
         for match in matches
             push!(targets, Core.Compiler.specialize_method(match))
         end
@@ -189,10 +285,16 @@ function first_buckets(t)
     elseif is_type_wrapper(t)
         head = constructor_head(wrapped_type(t))
         return head === nothing ? [(:ctorAny, nothing)] : [(:ctor, head)]
-    elseif t isa DataType && !isabstracttype(t)
-        return [(:fn, t.name)]
-    elseif t === Type || t isa TypeVar
+    elseif t isa TypeVar
+        return first_buckets(t.ub)
+    elseif t === DataType || t === UnionAll || t === Union || t === Core.TypeofBottom || t === Core.TypeofVararg
+        # These are the kinds of type objects. Calls to them use constructor
+        # buckets even when the signature does not spell the callee as Type{T}.
         return [(:ctorAny, nothing)]
+    elseif t === Any
+        return [(:fn, t.name), (:ctorAny, nothing)]
+    elseif t isa DataType
+        return [(:fn, t.name)]
     end
     Tuple{Symbol, Any}[]
 end

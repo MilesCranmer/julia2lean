@@ -421,12 +421,39 @@ def convertIntrinsic (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : 
       | _ => .gap ("unmodelled conversion intrinsic: " ++ reprStr op)
   | _,_ => errorResult w "conversion intrinsic requires a type and a primitive value"
 
+def isPointer (w : World) (v : Val) : Bool :=
+  match v with
+  | .bits t _ _ => isPointerType w t
+  | _ => false
+
+/-- src/runtime_intrinsics.c computes on a `Ptr` operand's bits, its numeric address, and
+a `Ptr` result is again an address. `f` is the intrinsic on such operands. -/
+def onAddresses (w : World) (cfg : Config) (f : List Val → Result Val) (args : List Val) : Result Val := do
+  let convert : (Nat → Result Nat) → Val → Result Val := fun g v => match v with
+    | .bits t n b => if isPointerType w t then (g b.toNat).bind fun x => .ok (.bits t n (BitVec.ofNat n x)) else .ok v
+    | .struct_ .. => .gap "checked arithmetic on pointers"
+    | _ => .ok v
+  convert cfg.numberPointer (← f (← args.mapM (convert cfg.addressNumber)))
+
+/-- A `bitcast` between pointer types keeps what the pointer points at. Any other
+conversion from or to a `Ptr` reads or makes a numeric address. -/
+def convertPointer (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : Result Val :=
+  let toPointer := match dest with | .type_ t => isPointerType w t | _ => false
+  match toPointer, isPointer w a with
+  | false, false => convertIntrinsic w cfg op dest a
+  | true, true =>
+    if op == .bitcast then convertIntrinsic w cfg op dest a
+    else onAddresses w cfg (fun xs => convertIntrinsic w cfg op dest (xs.headD a)) [a]
+  | _, _ => onAddresses w cfg (fun xs => convertIntrinsic w cfg op dest (xs.headD a)) [a]
+
 /-- `site` is the frame stack of the call (`Config.fusedMuladd`). -/
 def intrinsic (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List Val)
     (site : List (Nat × Nat)) : Result Val :=
   match op,args with
   | .neg_int,[a] | .not_int,[a] | .ctpop_int,[a] | .ctlz_int,[a] | .cttz_int,[a] | .bswap_int,[a] =>
-    integerUnary w op a
+    match isPointer w a with
+    | false => integerUnary w op a
+    | true => onAddresses w cfg (fun xs => integerUnary w op (xs.headD a)) [a]
   | .add_int,[a,b] | .sub_int,[a,b] | .mul_int,[a,b] | .and_int,[a,b] | .or_int,[a,b] | .xor_int,[a,b]
   | .shl_int,[a,b] | .lshr_int,[a,b] | .ashr_int,[a,b] | .flipsign_int,[a,b]
   | .sdiv_int,[a,b] | .udiv_int,[a,b] | .srem_int,[a,b] | .urem_int,[a,b]
@@ -434,10 +461,12 @@ def intrinsic (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : Li
   | .checked_sadd_int,[a,b] | .checked_uadd_int,[a,b] | .checked_ssub_int,[a,b] | .checked_usub_int,[a,b]
   | .checked_smul_int,[a,b] | .checked_umul_int,[a,b]
   | .eq_int,[a,b] | .ne_int,[a,b] | .slt_int,[a,b] | .sle_int,[a,b] | .ult_int,[a,b] | .ule_int,[a,b] =>
-    integerBinary w heap op a b
+    match isPointer w a || isPointer w b with
+    | false => integerBinary w heap op a b
+    | true => onAddresses w cfg (fun xs => integerBinary w heap op (xs.headD a) (xs.getLastD b)) [a, b]
   | .bitcast,[t,a] | .sext_int,[t,a] | .zext_int,[t,a] | .trunc_int,[t,a]
   | .sitofp,[t,a] | .uitofp,[t,a] | .fptosi,[t,a] | .fptoui,[t,a] | .fpext,[t,a] | .fptrunc,[t,a] =>
-    convertIntrinsic w cfg op t a
+    convertPointer w cfg op t a
   | .muladd_float,[_,_,_] => match cfg.fusedMuladd with
     | some fuse => floatIntrinsic w cfg op args (fuse site)
     | none => .gap "muladd fusion depends on the CPU's features on this target"

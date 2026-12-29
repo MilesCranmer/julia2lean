@@ -21,10 +21,13 @@ def boundsError (w : World) (v i : Val) : Result α :=
   raise w w.wk.boundsError [v,i]
 
 /-- Read access to a region of memory by byte offset: the value of each byte (bytes
-never written already resolved) and the reference in each pointer slot. -/
+never written already resolved), the reference in each pointer slot and the address in
+each word that holds one (`Cells.addresses`). -/
 structure Region where
   byte : Nat → Nat
   ref : Nat → Option Val
+  address : Nat → Option Nat
+  cfg : Config
 
 /-- src/genericmemory.c:_new_genericmemory_. Memory of a `zeroinit` type reads zero
 where never written; other memory is uninitialized, a configuration choice keyed by
@@ -35,11 +38,15 @@ def memoryRegion (cfg : Config) (addr : Nat) (m : MemoryData) : Region :=
       | none => if m.zeroinit then 0 else match cfg.uninitializedByte with
         | some f => f (m.base addr) k % 256
         | none => 0
-    ref := fun k => m.cells.refs[k]? }
+    ref := fun k => m.cells.refs[k]?
+    address := fun k => m.cells.addresses[k]?
+    cfg }
 
-def cellsRegion (c : Cells) : Region :=
+def cellsRegion (cfg : Config) (c : Cells) : Region :=
   { byte := fun k => match c.bytes[k]? with | some b => b.toNat | none => 0
-    ref := fun k => c.refs[k]? }
+    ref := fun k => c.refs[k]?
+    address := fun k => c.addresses[k]?
+    cfg }
 
 /-- `n` as `count` little-endian bytes from offset `base`. -/
 def writeLE (c : Cells) (base count n : Nat) : Cells :=
@@ -51,6 +58,75 @@ def readLE (r : Region) (base count : Nat) : Nat :=
   match count with
   | 0 => 0
   | k+1 => r.byte base + 256 * readLE r (base+1) k
+
+/-- The offsets of the eight-byte words that overlap the `count` bytes at `base`.
+References and addresses occupy whole words. -/
+def wordsOf (base count : Nat) : List Nat :=
+  if count == 0 then []
+  else (List.range ((base % 8 + count + 7) / 8)).map fun i => base - base % 8 + 8 * i
+
+def partialPointerGap : String := "reading or writing part of a reference or pointer stored in memory"
+
+/-- `c` before raw bytes replace the `count` bytes at `base`, which ends the references
+and addresses there. -/
+def Cells.release (c : Cells) (base count : Nat) : Result Cells :=
+  match c.refs, c.addresses with
+  | .empty, .empty => .ok c
+  | _, _ => (wordsOf base count).foldlM (init := c) fun c k =>
+    if (c.refs[k]?).isNone && (c.addresses[k]?).isNone then Result.ok c
+    else if base ≤ k && k + 8 ≤ base + count then
+      Result.ok { c with refs := c.refs.set k none, addresses := c.addresses.set k none }
+    else Result.gap partialPointerGap
+
+/-- Store the number `n` as `count` raw bytes at `base`. -/
+def Cells.store (c : Cells) (base count n : Nat) : Result Cells := do
+  pure (writeLE (← c.release base count) base count n)
+
+/-- Store the reference `v`, or NULL, in the word at `base`. -/
+def Cells.setRef (c : Cells) (base : Nat) (v : Option Val) : Cells :=
+  let c := if v.isNone && (c.bytes[base]?).isSome then writeLE c base 8 0 else c
+  { c with
+    refs := c.refs.set base v
+    addresses := if (c.addresses[base]?).isSome then c.addresses.set base none else c.addresses }
+
+/-- Record that the word at `base`, just stored, holds the `Ptr` value `p`. -/
+def Cells.markAddress (c : Cells) (base p : Nat) : Result Cells :=
+  if base % 8 == 0 then .ok { c with addresses := c.addresses.insert base p }
+  else .gap "a pointer stored at an address that is not a multiple of 8"
+
+/-- Whether the `count` bytes at `base` are free of references and addresses. -/
+def Region.plain (r : Region) (base count : Nat) : Bool :=
+  let free := fun (k : Nat) => (r.ref k).isNone && (r.address k).isNone
+  if 0 < count && base % 8 + count ≤ 8 then free (base - base % 8) else (wordsOf base count).all free
+
+/-- The byte at `k` as a number. A stored pointer's bytes are those of its numeric address. -/
+def Region.loadByte (r : Region) (k : Nat) : Result Nat :=
+  match r.ref (k - k % 8), r.address (k - k % 8) with
+  | none, none => .ok (r.byte k)
+  | none, some p => do pure ((← r.cfg.addressNumber p) / 256 ^ (k % 8) % 256)
+  | some _, _ => .gap "reading a reference stored in memory as a number"
+
+/-- The `count` bytes at `base` as a little-endian number. -/
+def Region.load (r : Region) (base count : Nat) : Result Nat :=
+  match r.plain base count with
+  | true => .ok (readLE r base count)
+  | false => do
+    let bytes ← (List.range count).mapM fun k => r.loadByte (base + k)
+    pure (bytes.foldr (fun b n => b + 256 * n) 0)
+
+/-- The value of the `Ptr` stored at `base`. -/
+def Region.loadPointer (r : Region) (base : Nat) : Result Nat :=
+  match r.address base with
+  | some p => .ok p
+  | none => do r.cfg.numberPointer (← r.load base 8)
+
+/-- The reference stored at `base`, `none` for NULL. -/
+def Region.reference (r : Region) (base : Nat) : Result (Option Val) :=
+  match r.ref base with
+  | some v => .ok (some v)
+  | none => do
+    if (← r.load base 8) == 0 then pure none
+    else .gap "reading a number stored in memory as a reference to an object"
 
 def typeInfo (w : World) (t : JType) : Result DataTypeInfo :=
   match dataTypeInfo w t with
@@ -102,13 +178,15 @@ mutual
   reference. -/
   def decode (w : World) (r : Region) (base : Nat) (l : Layout) : Result (Option Val) :=
     match l with
-    | .bits t width => .ok (some (.bits t width (BitVec.ofNat width (readLE r base ((width+7)/8)))))
-    | .ref => .ok (r.ref base)
+    | .bits t width => match isPointerType w t with
+      | false => do pure (some (.bits t width (BitVec.ofNat width (← r.load base ((width+7)/8)))))
+      | true => do pure (some (.bits t width (BitVec.ofNat width (← r.loadPointer base))))
+    | .ref => r.reference base
     | .struct_ t offsets fields => do
       match definedPrefix (← decodeFields w r base offsets fields) with
       | some vs => pure (some (.struct_ t vs))
       | none => .gap "undefined reference field before a defined field"
-    | .union size _ members => decodeMember w r base (r.byte (base + size - 1)) members
+    | .union size _ members => do decodeMember w r base (← r.loadByte (base + size - 1)) members
   termination_by structural l
 
   def decodeFields (w : World) (r : Region) (base : Nat) (offsets : List Nat) (fs : List Layout) :
@@ -131,12 +209,16 @@ mutual
   previous contents (Julia copies the padding of its boxed value, which is unspecified). -/
   def encode (w : World) (heap : Heap) (base : Nat) (l : Layout) (v : Val) (c : Cells) : Result Cells :=
     match l with
-    | .bits _ width => match v with
+    | .bits t width => match v with
       | .bits _ width' b =>
-        if width == width' then .ok (writeLE c base ((width+7)/8) b.toNat)
+        if width == width' then do
+          let stored ← c.store base ((width+7)/8) b.toNat
+          if isPointerType w t && isAddress b.toNat then stored.markAddress base b.toNat else pure stored
         else .gap "primitive value width does not match its layout"
       | _ => .gap "non-primitive value in a primitive slot"
-    | .ref => .ok { c with refs := c.refs.insert base v }
+    | .ref =>
+      if base % 8 == 0 then .ok (c.setRef base (some v))
+      else .gap "a reference stored at an address that is not a multiple of 8"
     | .struct_ _ offsets fields => match v with
       | .struct_ _ vs => encodeFields w heap base offsets fields vs c
       | _ => .gap "non-struct value in a struct slot"
@@ -152,7 +234,7 @@ mutual
     | l::fs, off::offs, v::vs => do encodeFields w heap base offs fs vs (← encode w heap (base+off) l v c)
     | l::fs, off::offs, [] =>
       let c := match l with
-        | .ref => { c with refs := c.refs.set (base+off) none }
+        | .ref => c.setRef (base+off) none
         | _ => c
       encodeFields w heap base offs fs [] c
     | _::_, [], _ => .gap "field offsets do not match field layouts"
@@ -392,7 +474,7 @@ def emptyAccess (w : World) (op : String) (a : Nat) (checked : Bool) : Result α
 pointer slot is NULL is unassigned. -/
 def loadElement (w : World) (r : Region) (base : Nat) (l : Layout) : Result Val := do
   if let k :: _ := refOffsets l then
-    if (r.ref (base + k)).isNone then return ← raise w w.wk.undefRefError []
+    if (← r.reference (base + k)).isNone then return ← raise w w.wk.undefRefError []
   match ← decode w r base l with
   | some v => pure v
   | none => raise w w.wk.undefRefError []
@@ -402,13 +484,14 @@ memory object at address `a` with element type `elem`. -/
 def readElement (w : World) (cfg : Config) (elem : JType) (a : Nat) (md : MemoryData) (i : Nat) : Result Val :=
   let r := memoryRegion cfg a md
   match md.storage with
-  | .boxed => match r.ref (8 * i) with
+  | .boxed => do
+    match ← r.reference (8 * i) with
     | some v => pure v
     | none => raise w w.wk.undefRefError []
   | .inline 0 _ => pure (.struct_ elem [])
   | .inline n l => loadElement w r (n * i) l
-  | .union n types ms =>
-    let sel := r.byte (md.length * n + i)
+  | .union n types ms => do
+    let sel ← r.loadByte (md.length * n + i)
     match types[sel]?, ms[sel]? with
     | some t, some l => if n == 0 then pure (.struct_ t []) else loadElement w r (n * i) l
     | _, _ => .ub "isbits-union selector byte names no member"
@@ -436,7 +519,7 @@ def writeElement (w : World) (heap : Heap) (op : String) (elem : JType) (a : Nat
   if !(typeEgal [] elem (.dt w.wk.any [])) && !(← isa w heap x elem) then
     return ← typeError w op elem x
   let cells ← match md.storage with
-    | .boxed => pure { md.cells with refs := md.cells.refs.insert (8 * i) x }
+    | .boxed => pure (md.cells.setRef (8 * i) (some x))
     | .inline 0 _ => pure md.cells
     | .inline n l => encode w heap (n * i) l x md.cells
     | .union n types ms => do
@@ -457,6 +540,13 @@ def memoryRefSet (w : World) (heap : Heap) (cfg : Config) (ref x order bc : Val)
   if md.length == 0 then return ← emptyAccess w op a checked
   pure (x, ← writeElement w heap op elem a md i x)
 
+/-- The memory of a C global, with the words that hold an unexported pointer
+(`opaqueBase`) recorded as addresses. -/
+def markOpaquePointers (md : MemoryData) : MemoryData :=
+  { md with cells := (List.range (md.extent / 8)).foldl (init := md.cells) fun c i =>
+      let p := readLE (cellsRegion {} c) (8 * i) 8
+      if isOpaque p then { c with addresses := c.addresses.insert (8 * i) p } else c }
+
 /-- The session heap before the recorded calls (`World.heap`). Pass one allocates every
 object at its address, so memory references and `isa` checks can look ahead; pass two
 stores struct fields and writes each assigned element with `writeElement`, so elements
@@ -470,7 +560,7 @@ def initialHeap (w : World) : Result Heap := do
       pure { ty
              fields := #[some (intVal w elems.length), some (ptrVal w (memoryAddress a))]
              memory := some { storage, zeroinit, length := elems.length, isInstance := inst } }
-  defs.foldlM (fun heap (d, a) => match d with
+  let heap ← defs.foldlM (fun heap (d, a) => match d with
     | .struct_ _ fields => do
       let vals ← fields.mapM fun f => match f with
         | none => pure none
@@ -486,18 +576,21 @@ def initialHeap (w : World) : Result Heap := do
         | none, _ => pure heap
         | some v, some (_, md) => writeElement w heap "session heap" elem a md i v
         | some _, none => .gap "session memory object missing") heap) shell.toArray
+  pure (w.cGlobals.foldl (fun heap (_, a) =>
+    heap.modify a fun o => { o with memory := o.memory.map markOpaquePointers }) heap)
 
 /-- src/builtins.c:jl_f_memoryref_isassigned. Empty memory has no assigned element. -/
 def memoryRefIsAssigned (w : World) (heap : Heap) (cfg : Config) (ref order bc : Val) : Result Val := do
   let (_, a, md, i, _) ← memoryAccess w heap cfg "memoryref_isassigned" false ref order bc
   if md.length == 0 then return boolVal w false
   let r := memoryRegion cfg a md
-  pure (boolVal w (match md.storage with
-    | .boxed => (r.ref (8 * i)).isSome
+  let assigned ← match md.storage with
+    | .boxed => do pure (← r.reference (8 * i)).isSome
     | .inline n l => match refOffsets l with
-      | k :: _ => (r.ref (n * i + k)).isSome
-      | [] => true
-    | .union .. => true))
+      | k :: _ => do pure (← r.reference (n * i + k)).isSome
+      | [] => pure true
+    | .union .. => pure true
+  pure (boolVal w assigned)
 
 /-- The array type of `Expr.args` (`Vector{Any}`, src/jltypes.c `jl_array_any_type`) and
 the type of that array's `ref` field, read from the declared field types. -/
@@ -607,7 +700,7 @@ def objectPlace (w : World) (heap : Heap) (a : Nat) (o : HeapObject) (off size :
 /-- Resolve an address for an access of `size` bytes. Addresses inside no modelled
 object are undefined behaviour when near NULL or within a heap object's window, and
 model gaps otherwise (they may come from C functions without a model). -/
-def place (w : World) (heap : Heap) (p size : Nat) : Result Place := do
+def place (w : World) (heap : Heap) (p size : Nat) (atomic : Bool := false) : Result Place := do
   if p ≥ layoutBase then
     let i := (p - layoutBase) / 64
     let off := (p - layoutBase) % 64
@@ -621,6 +714,11 @@ def place (w : World) (heap : Heap) (p size : Nat) : Result Place := do
   else match memoryOfAddress p with
     | some (a, off) => match memoryObject heap a, heap[a]? with
       | some (o, md), _ =>
+        -- src/gc-common.c declares this flag _Atomic(int). Only the atomic
+        -- load in base/gcutils.jl has a model under the no-pending-GC assumption.
+        if !atomic && w.cGlobals.any (fun (s, addr) =>
+            addr == a && w.symbols[s]? == some "jl_gc_have_pending_finalizers") then
+          return ← .gap "non-atomic access to Julia's pending-finalizers flag"
         -- A `String`'s NUL byte follows its last element.
         let nul := if typeEgal [] o.ty (.dt w.wk.string []) then 1 else 0
         if off + size ≤ md.extent + nul then pure (.memory a md off)
@@ -634,17 +732,23 @@ def place (w : World) (heap : Heap) (p size : Nat) : Result Place := do
 /-- The bytes at a place and the place's offset in them. -/
 def Place.region (cfg : Config) : Place → Region × Nat
   | .memory a md off => (memoryRegion cfg a md, off)
-  | .object _ c _ _ off | .layout c off => (cellsRegion c, off)
+  | .object _ c _ _ off | .layout c off => (cellsRegion cfg c, off)
 
 /-- Store at a place the bytes `f` makes of the bytes there (given the place's offset):
 into a memory object's data, or into a mutable object's fields, decoded back into
-values. `op` names the operation for writes into Julia's type metadata. -/
-def updatePlace (w : World) (heap : Heap) (op : String) (pl : Place) (f : Cells → Nat → Result Cells) :
+values. `op` names the operation for writes into Julia's type metadata. The bytes of a
+`String` stay plain, because `stringBytes` reads them without a check. -/
+def updatePlace (w : World) (heap : Heap) (cfg : Config) (op : String) (pl : Place) (f : Cells → Nat → Result Cells) :
     Result Heap := do
   match pl with
-  | .memory a md off => setMemory heap a { md with cells := ← f md.cells off }
+  | .memory a md off =>
+    let cells ← f md.cells off
+    let inString := (heap[md.base a]?).any fun o => typeEgal [] o.ty (.dt w.wk.string [])
+    if inString && cells.refs.size + cells.addresses.size != 0 then
+      return ← .gap "a reference or pointer stored in the bytes of a String"
+    setMemory heap a { md with cells }
   | .object a c offsets fields off =>
-    let vs ← decodeFields w (cellsRegion (← f c off)) 0 offsets fields
+    let vs ← decodeFields w (cellsRegion cfg (← f c off)) 0 offsets fields
     pure (heap.modify a fun o => { o with fields := vs.toArray })
   | .layout .. => .ub s!"{op} into Julia's type metadata"
 
@@ -668,67 +772,89 @@ def pointerStride (w : World) (op : String) (ety : JType) : Result (Nat × Nat �
   let stride := if align == 0 then size else (size + align - 1) / align * align
   pure (size, stride, ← layoutOf w 64 ety)
 
-/-- `p + (i - 1) * stride` as a 64-bit address. -/
-def strideAddress (p : Nat) (i : Int) (stride : Nat) : Nat :=
-  ((Int.ofNat p + (i - 1) * Int.ofNat stride) % 2^64).toNat
-
 /-- src/runtime_intrinsics.c:jl_pointerref. -/
-def pointerRef (w : World) (heap : Heap) (cfg : Config) (p i align : Val) : Result Val := do
+def pointerRef (w : World) (heap : Heap) (cfg : Config) (p i align : Val) (atomic : Bool := false) : Result Val := do
   let op := "pointerref"
   let (ety, pv, _) ← ptrArg w op p
   let idx ← int64Arg w op i
   let _ ← int64Arg w op align
   if typeEgal [] ety (.dt w.wk.any []) then
-    match ← place w heap (strideAddress pv idx 8) 8 with
+    match ← place w heap (← cfg.movePointer pv ((idx - 1) * 8)) 8 atomic with
     | .layout .. => .ub "pointerref of a reference in a DataTypeLayout"
-    | pl => let (r, off) := pl.region cfg; match r.ref off with
+    | pl =>
+      let (r, off) := pl.region cfg
+      match ← r.reference off with
       | some v => pure v
       | none => .ub "pointerref of a NULL reference"
   else
     let (size, stride, l) ← pointerStride w op ety
-    let (r, off) := (← place w heap (strideAddress pv idx stride) size).region cfg
+    let (r, off) := (← place w heap (← cfg.movePointer pv ((idx - 1) * Int.ofNat stride)) size atomic).region cfg
     match ← decode w r off l with
     | some v => pure v
     | none => .gap "pointerref of a value with an undefined reference field"
 
 /-- src/runtime_intrinsics.c:jl_pointerset. -/
-def pointerSet (w : World) (heap : Heap) (p x i align : Val) : Result (Val × Heap) := do
+def pointerSet (w : World) (heap : Heap) (cfg : Config) (p x i align : Val) : Result (Val × Heap) := do
   let op := "pointerset"
   let (ety, pv, _) ← ptrArg w op p
   let idx ← int64Arg w op i
   let _ ← int64Arg w op align
-  let (q, size, l) ← if typeEgal [] ety (.dt w.wk.any []) then pure (strideAddress pv idx 8, 8, Layout.ref)
+  let (stride, size, l) ← if typeEgal [] ety (.dt w.wk.any []) then pure (8, 8, Layout.ref)
     else do
       let (size, stride, l) ← pointerStride w op ety
       if !(typeEgal [] (← typeOf w heap x) ety) then return ← typeError w op ety x
-      pure (strideAddress pv idx stride, size, l)
-  pure (p, ← updatePlace w heap op (← place w heap q size) fun c off => encode w heap off l x c)
+      pure (stride, size, l)
+  let q ← cfg.movePointer pv ((idx - 1) * Int.ofNat stride)
+  pure (p, ← updatePlace w heap cfg op (← place w heap q size) fun c off => encode w heap off l x c)
 
 /-- src/runtime_intrinsics.c:jl_add_ptr, jl_sub_ptr: 64-bit wrapping address arithmetic. -/
-def pointerOffset (w : World) (op : String) (subtract : Bool) (p o : Val) : Result Val := do
+def pointerOffset (w : World) (cfg : Config) (op : String) (subtract : Bool) (p o : Val) : Result Val := do
   let (_, pv, pt) ← ptrArg w op p
   let off ← match o with
     | .bits (.dt k []) 64 b => if k == w.wk.uint64 then pure b.toNat else typeError w op (.dt w.wk.uint64 []) o
     | _ => typeError w op (.dt w.wk.uint64 []) o
-  pure (.bits pt 64 (BitVec.ofNat 64 (if subtract then pv + 2^64 - off else pv + off)))
+  pure (.bits pt 64 (BitVec.ofNat 64 (← cfg.movePointer pv (if subtract then -Int.ofNat off else Int.ofNat off))))
 
 /-- C `memmove` of `n` bytes, pointer slots included; overlapping ranges copy as if
 through a temporary buffer. Never-written source bytes are copied as the values they
-read as, so the destination holds the same bytes as the source. -/
+read as, so the destination holds the same bytes as the source. References and stored
+pointers move as whole words. -/
 def moveBytes (w : World) (heap : Heap) (cfg : Config) (dst src n : Nat) : Result Heap := do
   if n == 0 then return heap
   let (sr, soff) := (← place w heap src n).region cfg
-  let contents := (List.range n).map fun k => (sr.byte (soff + k), sr.ref (soff + k))
-  updatePlace w heap "memmove" (← place w heap dst n) fun c doff =>
-    pure ((contents.zip (List.range n)).foldl (fun (c : Cells) ((b, r), k) =>
-      { bytes := c.bytes.insert (doff + k) (UInt8.ofNat b), refs := c.refs.set (doff + k) r }) c)
+  let bytes := (List.range n).map fun k => UInt8.ofNat (sr.byte (soff + k))
+  let words := (wordsOf soff n).filter fun k => (sr.ref k).isSome || (sr.address k).isSome
+  if words.any (fun k => k < soff || soff + n < k + 8) then return ← .gap partialPointerGap
+  let slots := words.map fun k => (k - soff, sr.ref k, sr.address k)
+  updatePlace w heap cfg "memmove" (← place w heap dst n) fun c doff => do
+    if !slots.isEmpty && doff % 8 != soff % 8 then return ← .gap partialPointerGap
+    let c ← c.release doff n
+    let c := { c with bytes := (bytes.zipIdx doff).foldl (fun m (b, k) => m.insert k b) c.bytes }
+    pure (slots.foldl (fun (c : Cells) (k, v, p) =>
+      { c with
+        refs := if v.isSome then c.refs.set (doff + k) v else c.refs
+        addresses := if p.isSome then c.addresses.set (doff + k) p else c.addresses }) c)
 
-/-- A primitive C argument as the unsigned number its bits spell (pointers, sizes and
-integers of any width). -/
+/-- A primitive C argument other than a pointer, as the unsigned number its bits spell. -/
 def nativeArg (w : World) (v : Val) : Result Nat :=
   match v with
-  | .bits _ _ b => .ok b.toNat
+  | .bits t _ b =>
+    if isPointerType w t then .gap "a pointer passed to a C function that takes a number" else .ok b.toNat
   | _ => .gap "unexpected C argument representation"
+
+/-- A C argument that the function uses as an address. -/
+def pointerArg (w : World) (cfg : Config) (v : Val) : Result Nat :=
+  match v with
+  | .bits t _ b => if isPointerType w t then .ok b.toNat else cfg.numberPointer b.toNat
+  | _ => .gap "unexpected C argument representation"
+
+/-- The address `p` that a C function returns, as the declared return type `ret`. -/
+def pointerResult (w : World) (cfg : Config) (ret : JType) (p : Nat) : Result Val :=
+  if isPointerType w ret then .ok (.bits ret 64 (BitVec.ofNat 64 p))
+  else if ret == .dt w.wk.nothing [] then .ok (nothingVal w)
+  else if primitiveWidth w ret == some 64 then do
+    pure (.bits ret 64 (BitVec.ofNat 64 (← cfg.addressNumber p)))
+  else .gap "C function that returns an address, declared with another return type"
 
 /-- src/datatype.c:jl_stored_inline: the number of inline union members, 1 for an
 inline `DataType`, 0 when values are boxed. -/
@@ -832,15 +958,15 @@ def stringBytes (w : World) (heap : Heap) (cfg : Config) (v : Val) : Option (Lis
 
 /-- The heap address of a string's bytes (src/jlapi.c:jl_string_ptr, which does not
 check its argument). A literal is a value here, so it gets a read-only `String` object
-holding its bytes, one per distinct content: two equal literals share an address, where
-two distinct Julia `String` objects would not. -/
-def stringObject (w : World) (heap : Heap) (s : Val) : Result (Nat × Heap) :=
+holding its bytes: one per distinct content, or a new one for each use under
+`Config.alternateSharing`, because equal literals may be one Julia `String` or several. -/
+def stringObject (w : World) (heap : Heap) (cfg : Config) (s : Val) : Result (Nat × Heap) :=
   match s with
   | .obj a => match heap[a]? with
     | some o => if typeEgal [] o.ty (stringType w) then .ok (a, heap) else .ub "string data of a non-String"
     | none => .ub "string data of a non-String"
   | .str bs =>
-    let found := heap.findIdx? fun o => match o.memory with
+    let found := if cfg.alternateSharing then none else heap.findIdx? fun o => match o.memory with
       | some md => md.readOnly && md.length == bs.length &&
         (bs.zipIdx.all fun (b, k) => md.cells.bytes[k]? == some b)
       | none => false
@@ -900,10 +1026,13 @@ def memoryToString (w : World) (heap : Heap) (cfg : Config) (m : Val) (len : Nat
   | .obj a => pure (s, ← moveBytes w heap cfg (memoryAddress a) (memoryAddress (md.base ma)) len)
   | _ => pure (s, heap)
 
+def addressBytesGap : String := "a C function reading the bytes of a reference or pointer stored in memory"
+
 /-- The bytes a C function reads at address `p`, `n` of which must be readable, and
 `p`'s offset in them. -/
 def bytesAt (w : World) (heap : Heap) (cfg : Config) (p n : Nat) : Result (Region × Nat) := do
-  pure ((← place w heap p n).region cfg)
+  let (r, off) := (← place w heap p n).region cfg
+  if r.plain off n then pure (r, off) else .gap addressBytesGap
 
 /-- C `strlen`: the number of bytes at address `p` before the first NUL; past a memory
 object's data only a `String`'s NUL is readable. -/
@@ -912,11 +1041,10 @@ def cStrlen (w : World) (heap : Heap) (cfg : Config) (p : Nat) : Result Nat := d
   | .memory a md off =>
     let r := memoryRegion cfg a md
     let inside := md.extent - off
-    match (List.range inside).find? fun k => r.byte (off + k) == 0 with
-    | some k => pure k
-    | none => do
-      let _ ← place w heap (p + inside) 1
-      pure inside
+    let length := (List.range inside).findIdx fun k => r.byte (off + k) == 0
+    if !r.plain off (length + 1) then return ← .gap addressBytesGap
+    if length == inside then discard (place w heap (p + inside) 1)
+    pure length
   | _ => .gap "strlen of bytes outside a memory object"
 
 /-- src/array.c:jl_pchar_to_string: a new `String` holding the `len` bytes at address `p`. -/
@@ -1080,34 +1208,35 @@ def globalIdOf (w : World) (m name : Nat) : Result Nat :=
 binding objects (`cFunction`), given the declared return type `ret`. Each is the C
 function's documented behaviour on the runtime's memory. -/
 def heapCFunction (w : World) (heap : Heap) (cfg : Config) (name : String) (ret : JType) (args : List Val) : Result (Val × Heap) :=
-  let pointer := fun (found : Option Nat) => Val.bits ret 64 (BitVec.ofNat 64 (found.getD 0))
+  let pointer := fun (found : Option Nat) => pointerResult w cfg ret (found.getD 0)
   match name, args with
   -- src/crc32c.c:jl_crc32c: CRC32C of `n` bytes, continuing from the input checksum.
   | "jl_crc32c", [crc, p, n] => do
     let seed := UInt32.ofNat (← nativeArg w crc)
     let n ← nativeArg w n
     if n == 0 then return (.bits ret 32 (BitVec.ofNat 32 seed.toNat), heap)
-    let (r, off) ← bytesAt w heap cfg (← nativeArg w p) n
+    let (r, off) ← bytesAt w heap cfg (← pointerArg w cfg p) n
     let crc := Crc32c.checksum (fun i => UInt8.ofNat (r.byte (off + i))) n seed
     pure (.bits ret 32 (BitVec.ofNat 32 crc.toNat), heap)
   -- `memchr` and `memrchr` return the address of the first (last) byte of the `n` at
   -- `p` equal to `c` converted to `unsigned char`, or NULL.
   | "memchr", [p, c, n] => do
-    let (p, c, n) := (← nativeArg w p, (← nativeArg w c) % 256, ← nativeArg w n)
-    if n == 0 then return (pointer none, heap)
+    let (p, c, n) := (← pointerArg w cfg p, (← nativeArg w c) % 256, ← nativeArg w n)
+    if n == 0 then return (← pointer none, heap)
     let (r, off) ← bytesAt w heap cfg p n
-    pure (pointer (((List.range n).find? fun k => r.byte (off + k) == c).map (p + ·)), heap)
+    pure (← pointer (((List.range n).find? fun k => r.byte (off + k) == c).map (p + ·)), heap)
   | "memrchr", [p, c, n] => do
-    let (p, c, n) := (← nativeArg w p, (← nativeArg w c) % 256, ← nativeArg w n)
-    if n == 0 then return (pointer none, heap)
+    let (p, c, n) := (← pointerArg w cfg p, (← nativeArg w c) % 256, ← nativeArg w n)
+    if n == 0 then return (← pointer none, heap)
     let (r, off) ← bytesAt w heap cfg p n
-    pure (pointer (((List.range n).reverse.find? fun k => r.byte (off + k) == c).map (p + ·)), heap)
+    pure (← pointer (((List.range n).reverse.find? fun k => r.byte (off + k) == c).map (p + ·)), heap)
   -- src/rtutils.c:jl_try_substrtod. The `len` bytes at `str + offset` are parsed in
   -- place when the byte after them ends a number (NUL, space or comma), else from a
   -- NUL-terminated copy. The parse fails on a range error, on no conversion, or when
   -- anything but white space follows the number.
   | "jl_try_substrtod", [s, offset, len] => do
-    let (bstr, len) := ((← nativeArg w s) + (← nativeArg w offset), ← nativeArg w len)
+    let bstr ← cfg.movePointer (← pointerArg w cfg s) (Int.ofNat (← nativeArg w offset))
+    let len ← nativeArg w len
     let (r, o) ← bytesAt w heap cfg bstr (len + 1)
     let pend := r.byte (o + len)
     let inPlace := pend == 0 || Strtod.isSpace pend || pend == 44
@@ -1178,53 +1307,53 @@ def heapCFunction (w : World) (heap : Heap) (cfg : Config) (name : String) (ret 
   -- utf8proc.c:utf8proc_grapheme_break_stateful updates the `int32` state at `s`; with
   -- a NULL state, and in `utf8proc_grapheme_break`, it is `grapheme_break_simple`.
   | "utf8proc_grapheme_break_stateful", [c1, c2, s] => do
-    let (c1, c2, s) := (← nativeArg w c1, ← nativeArg w c2, ← nativeArg w s)
+    let (c1, c2, s) := (← nativeArg w c1, ← nativeArg w c2, ← pointerArg w cfg s)
     let bool := fun (b : Bool) => Val.bits ret 8 (if b then 1 else 0)
     if s == 0 then return (bool (Unicode.graphemeBreakSimple (Unicode.boundclass c1) (Unicode.boundclass c2)), heap)
     let (r, o) ← bytesAt w heap cfg s 4
     let (permitted, state) := Unicode.graphemeBreakStateful c1 c2 (readLE r o 4)
-    pure (bool permitted, ← updatePlace w heap "utf8proc_grapheme_break_stateful" (← place w heap s 4)
-      fun c off => pure (writeLE c off 4 (state % 2^32)))
+    pure (bool permitted, ← updatePlace w heap cfg "utf8proc_grapheme_break_stateful" (← place w heap s 4)
+      fun c off => c.store off 4 (state % 2^32))
   | "utf8proc_grapheme_break", [c1, c2] => do
     let b := Unicode.graphemeBreakSimple (Unicode.boundclass (← nativeArg w c1)) (Unicode.boundclass (← nativeArg w c2))
     pure (.bits ret 8 (if b then 1 else 0), heap)
   -- src/rtutils.c:jl_value_ptr returns its argument: the address of a mutable object
   -- (`pointer_from_objref`), or the object at an address (`unsafe_pointer_to_objref`).
   | "jl_value_ptr", [x] => do
-    let toPointer := match ret with | .dt n _ => n == w.wk.ptr | _ => false
+    let toPointer := isPointerType w ret || primitiveWidth w ret == some 64
     let mutableAt := fun (a : Nat) => (heap[a]?).any (·.memory.isNone)
     if toPointer then
       match x with
       | .obj a =>
-        if mutableAt a then pure (pointer (some (memoryAddress a)), heap)
+        if mutableAt a then pure (← pointer (some (memoryAddress a)), heap)
         else .gap "address of a GenericMemory or String object"
       | _ => .gap "address of a value without an identity"
     else
-      match memoryOfAddress (← nativeArg w x) with
+      match memoryOfAddress (← pointerArg w cfg x) with
       | some (a, 0) =>
         if mutableAt a then pure (.obj a, heap)
         else .gap "object at an address that holds no mutable object"
       | _ => .gap "object at an address that is not a heap object's"
-  | "strlen", [p] => do pure (.bits ret 64 (BitVec.ofNat 64 (← cStrlen w heap cfg (← nativeArg w p))), heap)
+  | "strlen", [p] => do pure (.bits ret 64 (BitVec.ofNat 64 (← cStrlen w heap cfg (← pointerArg w cfg p))), heap)
   | "jl_alloc_string", [n] => do allocString w heap cfg (← nativeArg w n)
-  | "jl_pchar_to_string", [p, n] => do copyString w heap cfg (← nativeArg w p) (← nativeArg w n)
+  | "jl_pchar_to_string", [p, n] => do copyString w heap cfg (← pointerArg w cfg p) (← nativeArg w n)
   | "jl_cstr_to_string", [p] => do
-    let p ← nativeArg w p
+    let p ← pointerArg w cfg p
     copyString w heap cfg p (← cStrlen w heap cfg p)
   | "jl_string_ptr", [s] => do
-    let (a, heap) ← stringObject w heap s
-    pure (.bits ret 64 (BitVec.ofNat 64 (memoryAddress a)), heap)
+    let (a, heap) ← stringObject w heap cfg s
+    pure (← pointer (some (memoryAddress a)), heap)
   -- src/symbol.c:jl_symbol_name: the symbol's name as NUL-terminated bytes Julia never
   -- frees or changes, modelled as a read-only `String` holding them.
   | "jl_symbol_name", [.sym n] => do
     let name ← match w.symbols[n]? with | some s => pure s | none => .gap "missing symbol name"
-    let (a, heap) ← stringObject w heap (.str name.toUTF8.data.toList)
-    pure (.bits ret 64 (BitVec.ofNat 64 (memoryAddress a)), heap)
+    let (a, heap) ← stringObject w heap cfg (.str name.toUTF8.data.toList)
+    pure (← pointer (some (memoryAddress a)), heap)
   | "jl_string_to_genericmemory", [s] => do
     let mtype := cReturnType w ret
     -- Heap strings are never empty: `jl_alloc_string(0)` is the empty literal.
     if s matches .str [] then return ← memoryNew w heap cfg (.type_ mtype) (intVal w 0)
-    let (a, heap) ← stringObject w heap s
+    let (a, heap) ← stringObject w heap cfg s
     let len : Nat := match memoryObject heap a with | some (_, md) => md.length | none => 0
     let (storage, zeroinit) ← memoryStorage w mtype
     pure (.obj heap.size, heap.push
@@ -1232,21 +1361,41 @@ def heapCFunction (w : World) (heap : Heap) (cfg : Config) (name : String) (ret 
         fields := #[some (intVal w len), some (ptrVal w (memoryAddress a))]
         memory := some { storage, zeroinit, length := len, isInstance := false, owner := some a } })
   | "jl_genericmemory_to_string", [m, n] => do memoryToString w heap cfg m (← nativeArg w n)
+  -- src/julia_threads.h: no other task can receive a wake event or release a
+  -- lock while this task waits. Stop at the first suspension on contention.
+  | "jl_cpu_wake", [] => pure (nothingVal w, heap)
+  | "jl_cpu_suspend", [] => .gap "CPU suspension waiting for another task"
+  -- src/interpreter.c:jl_eval_globalref, src/module.c:jl_get_globalref_value.
+  -- Only the session world's resolved constant bindings have exported values.
+  | "jl_eval_globalref", [.struct_ (.dt n []) [.module_ m, .sym key, .obj _], age] => do
+    if n != w.wk.globalRef || (← nativeArg w age) != w.age then
+      return ← .gap "jl_eval_globalref outside the exported world"
+    let g ← globalIdOf w m key
+    match w.globals[g]? with
+    | some { value := some v, .. } => pure (v, heap)
+    | _ => .gap "jl_eval_globalref without an exported binding value"
   -- src/gf.c: calls run in the recorded world, the newest one, outside any pure callback.
   | "jl_get_world_counter", [] | "jl_get_tls_world_age", [] => pure (uintVal w w.age, heap)
+  -- src/gc-common.c (release build): disable increments the inhibition count and
+  -- enable decrements it. With one task, no GC and no pending finalizers on entry,
+  -- neither can run a finalizer. Reads of the count remain a gap.
+  | "jl_gc_disable_finalizers_internal", [] | "jl_gc_enable_finalizers_internal", [] =>
+    pure (nothingVal w, heap)
   | "memmove", [dst, src, n] | "memcpy", [dst, src, n] => do
-    pure (dst, ← moveBytes w heap cfg (← nativeArg w dst) (← nativeArg w src) (← nativeArg w n))
+    let dst ← pointerArg w cfg dst
+    pure (← pointer (some dst), ← moveBytes w heap cfg dst (← pointerArg w cfg src) (← nativeArg w n))
   | "memset", [p, c, n] => do
     let n ← nativeArg w n
     let byte ← match c with | .bits _ _ b => pure (b.toNat % 256) | _ => .gap "unexpected C argument representation"
-    if n == 0 then return (p, heap)
-    let p' ← nativeArg w p
-    pure (p, ← updatePlace w heap "memset" (← place w heap p' n) fun c off =>
+    let p ← pointerArg w cfg p
+    if n == 0 then return (← pointer (some p), heap)
+    pure (← pointer (some p), ← updatePlace w heap cfg "memset" (← place w heap p n) fun c off => do
+      let c ← c.release off n
       pure ((List.range n).foldl (fun (c : Cells) k => { c with bytes := c.bytes.insert (off + k) (UInt8.ofNat byte) }) c))
   | "memcmp", [x, y, n] => do
     let n ← nativeArg w n
-    let (rx, ox) ← if n == 0 then pure (cellsRegion {}, 0) else bytesAt w heap cfg (← nativeArg w x) n
-    let (ry, oy) ← if n == 0 then pure (cellsRegion {}, 0) else bytesAt w heap cfg (← nativeArg w y) n
+    let (rx, ox) ← if n == 0 then pure (cellsRegion cfg {}, 0) else bytesAt w heap cfg (← pointerArg w cfg x) n
+    let (ry, oy) ← if n == 0 then pure (cellsRegion cfg {}, 0) else bytesAt w heap cfg (← pointerArg w cfg y) n
     -- The sign is what C specifies; the magnitude (here the byte difference) is the
     -- C library's choice.
     let diff := ((List.range n).find? fun k => rx.byte (ox + k) != ry.byte (oy + k)).map
@@ -1261,8 +1410,8 @@ def heapCFunction (w : World) (heap : Heap) (cfg : Config) (name : String) (ret 
     if !(typeEgal [] dobj.ty sobj.ty) then
       return ← raise w w.wk.argumentError [stringVal "jl_genericmemory_copyto requires source and dest to have same type"]
     let n ← nativeArg w n
-    let dp ← nativeArg w destp
-    let sp ← nativeArg w srcp
+    let dp ← pointerArg w cfg destp
+    let sp ← pointerArg w cfg srcp
     match dest, src, dmd.storage with
     | .obj d, .obj s, .union elsz .. => do
       let sl := match memoryObject heap s with | some (_, m) => m.length | none => 0

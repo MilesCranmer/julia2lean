@@ -6,13 +6,14 @@
 module J2LTranslator
 
 include("reachability.jl")
+include("float_choices.jl")
 include("serialize.jl")
 
 function known_types(e)
     for s in Symbol.(["if", "new", "local", "static_parameter", "getfield", "setfield!", "apply_type",
                       "Type", "Type{...} expression", "Union", "Tuple", "typeassert", "isa", "<:",
                       "not_atomic", "unordered", "monotonic", "acquire", "release",
-                      "acquire_release", "sequentially_consistent", "atomic",
+                      "acquire_release", "sequentially_consistent", "atomic", "old", "success",
                       "memorynew", "memoryrefnew", "memoryrefoffest", "memoryrefget", "memoryrefset!",
                       "memoryref_isassigned", "pointerref", "pointerset",
                       "add_ptr", "sub_ptr", "invoke: argument type error", "Expr"])
@@ -235,7 +236,7 @@ function translate_session(output, script, started; cap=4000)
     world = Base.get_world_counter()
     seeds, unresolved = dispatched_instances(script, world)
     closure = inferred_closure(Main.J2L_ENTRIES, scriptmethods, seeds, world, cap)
-    println("body methods: ", length(closure[1]), "; inferred specializations: ", length(closure[2]))
+    println("body methods: ", length(closure.bodies), "; inferred specializations: ", length(closure.work))
     dir = joinpath(@__DIR__, "..", "Gen", output)
     mkpath(dir)
     s = export_world(Target(dir, "Gen.$output", "J2L.Gen.$output", true), allmethods, closure, world,
@@ -252,6 +253,11 @@ function translate_session(output, script, started; cap=4000)
     open(joinpath(dir, "SUMMARY.md"), "w") do io
         println(io, "# $output\n\n- Julia: $(s.info)\n- Architecture: $(Sys.ARCH)\n- Session world: $world\n- Body set: $(s.nbodies)\n- Inferred specializations: $(s.nspecializations)\n- Table methods: $(s.nmethods)\n- Complete buckets: $(s.nbuckets)\n- Type names: $(length(s.e.names))\n- Global bindings: $(length(s.e.globals))\n- Globals without values: $(length(s.e.missing))\n- Heap objects: $(length(s.e.heapdefs))\n- Staged generated specializations: $(s.nstaged)\n- Generated specializations without code: $(length(s.generated))\n- Inferred return types: $(s.nreturns)\n- Recorded calls: $ncalls\n- Generated Lean lines: $leanlines\n- Translation seconds: $(round(elapsed; digits=3))\n- Method worlds: the world range of each method's method-table entry.\n")
         println(io, "- Body discovery: Julia's recorded inference edges, plus every call site of each inferred body that matches at most 4 methods (inference's own limit), from the entry signatures and from the $(length(seeds)) method instances the recorded calls reached through dynamic dispatch when Julia ran them (`$(basename(script)[1:end-3]).dispatches`, written by `observe.jl`). Other calls keep untranslated bodies in complete dispatch tables.\n- Table methods without exported bodies: $(s.nmethods - s.nbodyterms)\n")
+        println(io, "## Methods that reached a specialization limit during body discovery\n")
+        for (m, limit) in sort!(collect(closure.limited); by=p -> string(first(p)))
+            println(io, "- `", m, "`: ", limit)
+        end
+        println(io)
         println(io, "## Globals without exported values\n")
         foreach(x -> println(io, "- `", x, "`"), s.e.missing)
         println(io, "\n## Generated specializations without code\n")
@@ -262,17 +268,52 @@ function translate_session(output, script, started; cap=4000)
     println("exported $output: $(s.nmethods) methods, $(length(s.e.names)) type names, $ncalls calls, $leanlines Lean lines in $(round(elapsed; digits=2)) seconds")
 end
 
+# base/reflection.jl:method_instances and src/gf.c:jl_matching_methods.
+# Ask Julia independently of our index. A missing body is safe, a missing
+# competitor can change the winner.
+function check_dispatch_tables(table, world)
+    general = table[(:ctorAny, nothing)]
+    for ((kind, name), methods) in table
+        callees = kind === :fn ? (name.wrapper,) :
+                  kind === :ctor ? (Type{<:name.wrapper},) : (Union, Core.TypeofBottom, Core.TypeofVararg)
+        for callee in callees, match in Base._methods_by_ftype(Tuple{callee, Vararg{Any}}, -1, world)
+            m = match.method
+            m in methods && continue
+            if kind === :ctor
+                m in general && continue
+                # Type{<:A} also finds constructors of A's subtypes. Only skip a
+                # match if Julia narrowed every alternative to another family.
+                if isabstracttype(name.wrapper)
+                    f = Base.unwrap_unionall(match.spec_types).parameters[1]
+                    other = true
+                    for t in Base.uniontypes(Base.unwrap_unionall(f))
+                        c = Base.unwrap_unionall(t)
+                        head = is_type_wrapper(c) ? constructor_head(wrapped_type(c)) : nothing
+                        other &= head !== nothing && head !== name
+                    end
+                    other && continue
+                end
+            end
+            error("incomplete dispatch table for $callee: missing method $m")
+        end
+    end
+end
+
 """Write the Lean files of the world that `closure` (`inferred_closure`) needs, with `world`
 defined in `World.lean`. `recorded(e)` gives one more list to define there, exported with the
 session's mutable objects as they were before it ran: its name, its terms and their type."""
-function export_world(target, allmethods, (bodies, work, queries), world, recorded)
+function export_world(target, allmethods, closure, world, recorded)
+    (; bodies, work, queries) = closure
     worlds = entry_worlds()
     unbucketed = [m for m in allmethods if isempty(method_buckets(m))]
     isempty(unbucketed) || error("methods outside every dispatch bucket would never be dispatched: $(first(unbucketed, 5))")
     e = Exporter()
     wk = known_types(e)
     builtins = builtin_types(e)
-    foreach(mi -> collect_spec_types!(e, mi.specTypes), work)
+    for mi in work
+        collect_spec_types!(e, mi.specTypes)
+        union!(e.wanted, first_buckets(Base.unwrap_unionall(mi.specTypes).parameters[1]))
+    end
     for m in bodies
         union!(e.wanted, method_buckets(m))
     end
@@ -307,19 +348,63 @@ function export_world(target, allmethods, (bodies, work, queries), world, record
     while length(globalterms) < length(e.globals)
         push!(globalterms, globaldef(e, e.globals[length(globalterms)+1]))
     end
+    # src/jloptions.h and base/options.jl: unsafe_load reads the C struct,
+    # including its padding. Preserve nulls and pointer equality, never a process
+    # address. Non-null pointers name opaque objects outside the modelled heap
+    # (Runtime/Core.lean:opaqueBase).
+    cglobals = Tuple{Int,Int}[]
+    if haskey(e.symbolids, :jl_options)
+        bytes = Memory{UInt8}(undef, sizeof(Base.JLOptions))
+        GC.@preserve bytes unsafe_copyto!(pointer(bytes), cglobal(:jl_options, UInt8), length(bytes))
+        pointers = Dict{Ptr{Cvoid}, UInt}()
+        opts = Base.JLOptions()
+        for i in 1:fieldcount(Base.JLOptions)
+            p = getfield(opts, i)
+            p isa Ptr && p != C_NULL || continue
+            token = get!(pointers, Ptr{Cvoid}(p), 0x0000015a5a5a0000 + 16 * length(pointers))
+            GC.@preserve bytes unsafe_store!(Ptr{UInt}(pointer(bytes) + fieldoffset(Base.JLOptions, i)), token)
+        end
+        push!(cglobals, (sym(e, :jl_options), heapobject!(e, bytes)))
+    end
+    # No finalizers are pending in the single-task model (src/gc-common.c).
+    if haskey(e.symbolids, :jl_gc_have_pending_finalizers)
+        bytes = fill!(Memory{UInt8}(undef, sizeof(Cint)), 0)
+        push!(cglobals, (sym(e, :jl_gc_have_pending_finalizers), heapobject!(e, bytes)))
+    end
     listname, listterms, listtype = recorded(e)
     # Only discovery from exported bodies/constants controls which tables are requested.
+    # Only concrete function types occur as dispatch types. Querying an abstract
+    # one would include every subtype's own methods as well.
+    filter!(k -> k[1] !== :fn || !isabstracttype(k[2].wrapper), e.wanted)
     table = Dict{Tuple{Symbol, Any}, Vector{Method}}(k => Method[] for k in e.wanted)
-    for m in allmethods, k in method_buckets(m)
-        haskey(table, k) && push!(table[k], m)
+    # A call overload declared on an abstract type participates in dispatch for
+    # every exported concrete subtype, including competition with its own overloads.
+    buckets = IdDict{Method, Vector{Tuple{Symbol, Any}}}()
+    for m in allmethods
+        slots = method_buckets(m)
+        for (kind, name) in slots
+            kind === :fn && isabstracttype(name.wrapper) || continue
+            for k in e.wanted
+                k[1] === :fn && !isabstracttype(k[2].wrapper) && k[2].wrapper <: name.wrapper || continue
+                k in slots || push!(slots, k)
+            end
+        end
+        # candidateMethods concatenates the two lists on a constructor call.
+        (:ctorAny, nothing) in slots && filter!(k -> k[1] !== :ctor, slots)
+        for k in slots
+            haskey(table, k) || continue
+            push!(table[k], m)
+            buckets[m] = slots
+        end
     end
+    check_dispatch_tables(table, world)
     e.tables_done = true
-    selected = [m for m in allmethods if any(k -> haskey(table, k), method_buckets(m))]
+    selected = [m for m in allmethods if haskey(buckets, m)]
     ids = Dict(m => i-1 for (i, m) in enumerate(selected))
     methodterms = String[]
     for (i, m) in enumerate(selected)
         peers = Set{Method}()
-        for k in method_buckets(m)
+        for k in buckets[m]
             if k[1] === :fn
                 union!(peers, get(table, k, Method[]))
             elseif k[1] === :ctor
@@ -383,7 +468,7 @@ function export_world(target, allmethods, (bodies, work, queries), world, record
     push!(declarations, "def exportedTable : IdMap (List Nat) := $root")
     lists = (("builtins", builtins, "(Builtin × JType)", 25, "exportedBuiltins"), ("datatypes", datatypeterms, "(JType × DataTypeInfo)", 50, "exportedDataTypes"), ("heap", e.heapdefs, "HeapDef", 25, "exportedHeap"), ("returntypes", returnterms, "(JType × JType)", 50, "exportedReturnTypes"), (listname, listterms, listtype, REPLAY_PART, listname))
     for (prefix, terms, ty, size, name) in lists
-        if !target.compiled
+        if !target.compiled || prefix == "datatypes"
             term, paths = emitlist(target, prefix, terms, ty, typeimports; size=size)
             append!(imports, paths)
             push!(declarations, "def $name : List $ty := $term")
@@ -393,9 +478,10 @@ function export_world(target, allmethods, (bodies, work, queries), world, record
         head === nothing || push!(imports, head[2])
         push!(declarations, "def $name : List $ty := $(head === nothing ? "[]" : head[1])")
     end
+    bindings = sort!([(e.globalids[b.globalref], a) for (b, a) in e.heapids if b isa Core.Binding])
     info = string(VERSION) * " " * string(Base.GIT_VERSION_INFO.commit)
     returnmethod = get(ids, which(Base._return_type, Tuple{Any, DataType}), nothing)
-    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
+    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
     emitfile(target, "World", unique(imports), declarations)
     (; e, info, generated, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
      nbodyterms=length(bodyterms), nbuckets=length(table), nreturns=length(returnterms),

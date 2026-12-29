@@ -1,15 +1,26 @@
-import Julia2Lean.Runtime.Memory
+import Julia2Lean.Runtime.Builtins
 
 namespace J2L
 namespace IdentitySet
 
-/-- src/builtins.c:jl_object_id_: cached identity hashes of exported DataTypes and
-TypeNames. Other object kinds require their own hashing rule. -/
-def hash (w : World) (v : Val) : Result Nat := do
+/-- src/builtins.c:jl_object_id_, jl_object_id__cold and immut_id_. A zero-size
+immutable hashes to the complement of its type hash. Mutable structs allocated
+during this call are outside the system image and hash their addresses
+(`Config.addressChoice`). -/
+def hash (w : World) (heap : Heap) (cfg : Config) (v : Val) : Result Nat := do
   let h ← match v with
     | .type_ t@(.dt ..) => pure (← typeInfo w t).objectId
     | .typeName n => pure ((w.typenames[n]?.bind (·.metadata)).bind (·.objectId))
     | .sym n => pure w.symbolObjectIds[n]?
+    | .struct_ t [] => do
+      let info ← typeInfo w t
+      if (← layoutWord info 0) != 0 then return ← .gap "identity hash of a nonempty struct"
+      pure (info.objectId.map fun h => (~~~(UInt64.ofNat h)).toNat)
+    | .obj a => do
+      let .dt n _ ← typeOf w heap v | return ← .gap "identity hash without a concrete type"
+      if a < w.heap.length || (w.typenames[n]?.map (·.kind)) != some (.struct_ true) then
+        return ← .gap "identity hash of a session or special object"
+      pure (some (int64Hash (← cfg.addressNumber (memoryAddress a))))
     | .type_ t => .gap ("identity hash of type: " ++ typeLabel w 5 t)
     | v => .gap ("identity hash of an unmodelled object kind: " ++ reprStr v)
   match h with
@@ -33,10 +44,7 @@ def setKey (heap : Heap) (keys : Val) (i : Nat) (v : Option Val) : Result Heap :
   let (a, _, m) ← memory heap keys
   let .boxed := m.storage | .gap "identity set keys are not boxed"
   if i ≥ m.length then return ← .ub "identity set key write outside memory"
-  let refs := match v with
-    | some v => m.cells.refs.insert (8 * i) v
-    | none => m.cells.refs.set (8 * i) none
-  setMemory heap a { m with cells := { m.cells with refs } }
+  setMemory heap a { m with cells := m.cells.setRef (8 * i) v }
 
 /-- src/smallintset.c:jl_intref_acquire and jl_intset_release. -/
 def width (w : World) (o : HeapObject) (m : MemoryData) : Result Nat := do
@@ -69,14 +77,14 @@ def lookup (w : World) (heap : Heap) (cfg : Config) (keys idxs key : Val) (pop :
   let (_, o, m) ← memory heap idxs
   if m.length == 0 then return (-1, heap)
   let b ← width w o m
-  let start := (← hash w key) &&& (m.length - 1)
+  let start := (← hash w heap cfg key) &&& (m.length - 1)
   let mut slot := start
   for _ in [:probeCount m.length] do
     let v ← indexAt w heap cfg idxs slot
     if v == 0 then return (-1, heap)
     if v != 2^b - 1 then
       if let some x ← keyAt heap keys (v - 1) then
-        if egal (canonicalVal w heap cfg x) (canonicalVal w heap cfg key) then
+        if ← identical w heap cfg x key then
           let heap ← if pop then setIndex w heap idxs slot (2^b - 1) else pure heap
           let heap ← if pop then setKey heap keys (v - 1) none else pure heap
           return (Int.ofNat (v - 1), heap)
@@ -89,7 +97,7 @@ def insertSlot (w : World) (heap : Heap) (cfg : Config) (keys idxs : Val) (v : N
   let (_, _, m) ← memory heap idxs
   if m.length ≤ 1 then return none
   let some key ← keyAt heap keys (v - 1) | .gap "identity set hash of a NULL key"
-  let start := (← hash w key) &&& (m.length - 1)
+  let start := (← hash w heap cfg key) &&& (m.length - 1)
   let (_, o, _) ← memory heap idxs
   let tombstone := 2^(← width w o m) - 1
   let mut slot := start
@@ -183,8 +191,8 @@ def putKey (w : World) (heap : Heap) (cfg : Config) (keys key p : Val) : Result 
       for k in [:i] do heap ← setKey heap new k (← keyAt heap keys k)
       keys := new
   heap ← setKey heap keys i (some key)
-  let p := Val.bits (.dt w.wk.ptr [.ty (.dt w.wk.int64 [])]) 64 (BitVec.ofNat 64 (← nativeArg w p))
-  let (_, h) ← pointerSet w heap p (intVal w result) (intVal w 1) (intVal w 8)
+  let p := Val.bits (.dt w.wk.ptr [.ty (.dt w.wk.int64 [])]) 64 (BitVec.ofNat 64 (← pointerArg w cfg p))
+  let (_, h) ← pointerSet w heap cfg p (intVal w result) (intVal w 1) (intVal w 8)
   pure (keys, h)
 
 end IdentitySet
@@ -193,6 +201,7 @@ end IdentitySet
 def cFunctionWithIdSet (w : World) (heap : Heap) (bindings : List (Nat × Nat)) (cfg : Config)
     (name : String) (ret : JType) (args : List Val) : Result (Val × Heap × List (Nat × Nat)) := do
   let (v, h) ← match name, args with
+    | "jl_object_id", [key] => do pure (uintVal w (← IdentitySet.hash w heap cfg key), heap)
     | "jl_idset_peek_bp", [keys, idxs, key] => do
       let (i, h) ← IdentitySet.lookup w heap cfg keys idxs key false
       pure (intVal w i, h)

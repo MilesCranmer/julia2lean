@@ -1018,9 +1018,28 @@ def normalizeInstantiatedTuples (fuel : Nat) (w : World) (t : JType) : Result JT
       pure (.vararg (← elt.mapM (normalizeInstantiatedTuples fuel w)) (← count.mapM param))
     | .var _ | .bottom => pure t
 
+mutual
+  /-- src/jltypes.c:jl_apply_type uses the bits of value parameters to intern
+  a type. Resolve pointer identity here, before type equality, hashing or
+  dispatch can inspect a parameter, including one inside an isbits struct. -/
+  def parameterNeedsAddress (w : World) (v : Val) : Bool :=
+    match v with
+    | .bits t _ b => isPointerType w t && isAddress b.toNat
+    | .struct_ _ fields => parametersNeedAddress w fields
+    | _ => false
+  termination_by structural v
+
+  def parametersNeedAddress (w : World) (vs : List Val) : Bool :=
+    match vs with
+    | [] => false
+    | v :: rest => parameterNeedsAddress w v || parametersNeedAddress w rest
+  termination_by structural vs
+end
+
 /-- src/builtins.c:jl_f_apply_type; src/jltypes.c:jl_apply_type.
 Only valid Julia type parameters enter the substitution. -/
-def applyType (w : World) (head : JType) (args : List Val) : Result Val := do
+def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) : Result Val := do
+  if cfg.addressChoice.isNone && parametersNeedAddress w args then return ← .gap addressChoiceGap
   let tupleHead := head == .dt w.wk.tuple [.ty (.vararg (some (.dt w.wk.any [])) none)]
   let ps : List TParam ← args.mapM (fun v => match v with
     | .type_ (.vararg t n) =>

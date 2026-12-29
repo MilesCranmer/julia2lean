@@ -41,16 +41,22 @@ def Prim.to (p q : Prim) (x : Expr) : Expr :=
 /-- A number type or `Bool`. -/
 inductive Ty where
   | int (p : Prim)
+  | float64
+  | float32
   | bool
 
 def Ty.E : Ty → Expr
   | .int p => p.E
+  | .float64 => mkConst ``Float
+  | .float32 => mkConst ``Float32
   | .bool => mkConst ``Bool
 
 /-- The byte or bytes that store `x`. -/
 def Ty.stored (t : Ty) (x : Expr) : Expr :=
   match t with
   | .int p => p.toBV x
+  | .float64 => mkApp (mkConst ``UInt64.toBitVec) (mkApp (mkConst ``Float.toBits) x)
+  | .float32 => mkApp (mkConst ``UInt32.toBitVec) (mkApp (mkConst ``Float32.toBits) x)
   | .bool => storedBool x
 
 /-- The Lean type for a Julia type `JType.dt k []`. -/
@@ -59,12 +65,49 @@ def tyFor? (w tag : Expr) : MetaM (Option Ty) := do
   let is (field : Name) : MetaM Bool := do
     return (Kernel.isDefEq (← getEnv) (← getLCtx) k (mkApp (mkConst field) (mkApp (mkConst ``World.wk) w))) matches .ok true
   if ← is ``WellKnown.bool then return some .bool
+  if ← is ``WellKnown.float64 then return some .float64
+  if ← is ``WellKnown.float32 then return some .float32
   return (← prims.findM? fun p => is p.field).map .int
 
 def numeral (p : Prim) (k : Int) : MetaM Expr := do
   if p.signed && k == 2 ^ (p.width - 1) - 1 && p.width > 8 then return mkConst (p.type ++ `maxValue)
   if p.signed && k == -2 ^ (p.width - 1) && p.width > 8 then return mkConst (p.type ++ `minValue)
   if k < 0 then mkAppM ``Neg.neg #[← mkNumeral p.E k.natAbs] else mkNumeral p.E k.natAbs
+
+/-- Candidate decimal notation. The kernel checks it against the original bits. -/
+def floatLiteral (wide : Bool) (k : Nat) (original : Expr) : MetaM Expr := do
+  let ty := if wide then ``Float else ``Float32
+  let u := if wide then ``UInt64 else ``UInt32
+  let x := if wide then Float.ofBits (UInt64.ofNat k) else (Float32.ofBits (UInt32.ofNat k)).toFloat
+  if x.isNaN then return mkConst (ty ++ `nan)
+  let neg := k ≥ 2 ^ (if wide then 63 else 31)
+  let value ← if x.isInf then pure (mkConst (ty ++ `inf)) else do
+    let i := x.abs.toUInt64.toNat
+    mkAppOptM ``OfScientific.ofScientific #[some (mkConst ty), none, some (mkRawNatLit (10*i)),
+      some (toExpr true), some (mkRawNatLit 1)]
+  let value ← if neg then mkAppM ``Neg.neg #[value] else pure value
+  if (Kernel.isDefEq (← getEnv) (← getLCtx) original value) matches .ok true then return value
+  return mkApp (mkConst (ty ++ `ofBits)) (← mkNumeral (mkConst u) k)
+
+/-- Render closed floating literals and conversions without exposing storage operations. -/
+def floatTerms (e : Expr) : MetaM Expr := do
+  Meta.transform e (post := fun t => do
+    let (f, #[a]) := t.getAppFnArgs | return .continue
+    if f == ``read64 || f == ``read32 then
+      if let some ⟨_, v⟩ ← getBitVecValue? a then return .done (← floatLiteral (f == ``read64) v.toNat t)
+    if f == ``Float.ofModel || f == ``Float32.ofModel then
+      let (g, #[i]) := a.getAppFnArgs | return .continue
+      unless g == ``Float.Model.ofInt || g == ``Float32.Model.ofInt do return .continue
+      let signed := i.isAppOf ``BitVec.toInt
+      let v := if i.isAppOf ``Int.ofNat then i.appArg! else i
+      let (_, #[n,b]) := v.getAppFnArgs | return .continue
+      unless signed || v.isAppOf ``BitVec.toNat do return .continue
+      let some width ← getNatValue? n | return .continue
+      let some p := prim width signed | return .continue
+      let x := if b.isAppOf (p.type ++ `toBitVec) then b.appArg! else p.ofBV b
+      let out := mkApp (mkConst (p.type ++ (if f == ``Float.ofModel then `toFloat else `toFloat32))) x
+      if (Kernel.isDefEq (← getEnv) (← getLCtx) t out) matches .ok true then return .done out
+    return .continue)
 
 /-- `e` without the metadata that Lean's own definitions carry, such as `@&`. -/
 partial def dropAnnotations (e : Expr) : Expr :=
@@ -163,6 +206,29 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
     let (y, hy) ← liftInt p facts j'
     done (← mkAppM op #[x, y]) (← mkAppM lem #[hx, hy, hj, lt, small])
   match e.getAppFnArgs with
+  | (``BitVec.ofInt, #[n, i]) =>
+    let (``truncated, #[signed, widthOut, m, b, frozen]) := i.getAppFnArgs | raw
+    let some width ← getNatValue? m | raw
+    unless width == 64 || width == 32 do return ← raw
+    let lem := mkConst (if width == 64 then ``truncated_read64 else ``truncated_read32)
+    let matchesFrozen (f : Expr) : MetaM Bool := do
+      return (Kernel.isDefEq (← getEnv) (← getLCtx) frozen f) matches .ok true
+    for target in [``FloatIntTarget.x86_64, ``FloatIntTarget.aarch64] do
+      let mut h := mkApp4 lem (mkConst target) signed widthOut b
+      let some (_, lhs, rhs) := (← inferType h).eq? | throwError "not an equation"
+      unless ← matchesFrozen lhs.appArg! do
+        -- `lift` can simplify the sign and fraction tests in the AArch64 choice.
+        let f ← unfoldDefinition lhs.appArg!
+        let s ← simpWith [] f
+        unless ← matchesFrozen s.expr do continue
+        h ← mkEqTrans (← mkCongrArg lhs.appFn! (← mkEqSymm (← s.getProof' f))) h
+      let r ← simpWith [] (dropAnnotations rhs)
+      let j ← floatTerms r.expr
+      let y := mkApp (mkConst (p.type ++ `ofInt)) j
+      let proof ← mkCongrArg e.appFn! (← mkEqTrans h (← r.getProof' rhs))
+      if p.signed then return ← done y proof
+      return ← done y (← mkEqTrans proof (mkApp2 (mkConst ``unsigned_ofInt_bits) n j))
+    raw
   | (``HAdd.hAdd, #[_, _, _, _, a, b]) => bin p ``HAdd.hAdd a b
   | (``HSub.hSub, #[_, _, _, _, a, b]) => bin p ``HSub.hSub a b
   | (``HMul.hMul, #[_, _, _, _, a, b]) => bin p ``HMul.hMul a b
@@ -338,7 +404,7 @@ where
 /-- `q` simplified and typed, with `q ↔ q'`. -/
 partial def liftCond (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
   let r ← simpWith [] (dropAnnotations q)
-  let (q', h) ← liftProp facts r.expr
+  let (q', h) ← liftProp facts (← floatTerms r.expr)
   return (q', ← mkAppM ``Iff.trans #[← mkAppM ``Iff.of_eq #[← r.getProof' q], h])
 
 end
@@ -376,12 +442,23 @@ partial def liftBool (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
     done (← iteE (mkConst ``Bool) q' x y) (← mkEqTrans h (← mkAppOptM ``stored_ite #[none, none, some f, some q', some inst', some x, some y]))
   | _ => throwError "a Boolean result has no readable form:{indentExpr e}"
 
-/-- The payload `e` as a value of type `t`: `x`, with a proof that `e` stores `x`. -/
+/-- Integers round-trip through storage. For floats we prove that decoding the
+actual payload gives the readable result, even for a noncanonical NaN. -/
 def lift (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
-  let r ← simpWith [] (dropAnnotations e)
+  let readFloat (f : Name) : MetaM (Expr × Expr) := do
+    let decoded := mkApp (mkConst f) e
+    let r ← simpWith [] (dropAnnotations decoded)
+    let x ← floatTerms r.expr
+    return (x, ← castEq decoded x (← r.getProof' decoded))
   let (x, h) ← match t with
-    | .int p => liftInt p facts r.expr
-    | .bool => liftBool facts r.expr
-  return (x, ← castEq e (t.stored x) (← mkEqTrans (← r.getProof' e) h))
+    | .float64 => return ← readFloat ``read64
+    | .float32 => return ← readFloat ``read32
+    | .int _ | .bool =>
+      let r ← simpWith [] (dropAnnotations e)
+      let (x, h) ← match t with
+        | .int p => liftInt p facts r.expr
+        | _ => liftBool facts (← floatTerms r.expr)
+      pure (x, ← mkEqTrans (← r.getProof' e) h)
+  return (x, ← castEq e (t.stored x) h)
 
 end J2L.Import

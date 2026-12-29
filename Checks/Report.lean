@@ -5,8 +5,7 @@ namespace J2L.Checks
 structure Report where
   agree : Nat := 0
   disagree : Nat := 0
-  /-- Calls that agree with Julia only under a compiler choice the runtime leaves open
-  (`choiceAgreement`), with the choice. -/
+  /-- Calls that match Julia under some choices the runtime leaves open. -/
   choice : Nat := 0
   choiceExamples : List String := []
   gap : Nat := 0
@@ -52,55 +51,79 @@ def smallSubsets (xs : List α) : List (List α) :=
 it, which Julia leaves uninitialized (`Config.uninitializedByte`): rerun with every such
 byte `0xff` instead of zero, it returns a different value, of the type Julia's returned
 value has. -/
-def readsNeverWritten (w : World) (fuel : Nat) (c : CallCase) (s : State) : Bool :=
-  let cfg := { Config.forWorld w with uninitializedByte := some fun _ _ => 0xff }
-  let t := runCall w cfg fuel c.f c.args
+def readsNeverWritten (w : World) (c : CallCase) (s t : State) : Bool :=
   match s.outcome, t.outcome, c.julia with
   | .returned u, .returned v, .returned j =>
-    showValue 64 w (canonicalVal w s.heap (Config.forWorld w) u) !=
-      showValue 64 w (canonicalVal w t.heap cfg v) &&
+    showValue 64 w (canonicalVal w s.heap s.config u) !=
+      showValue 64 w (canonicalVal w t.heap t.config v) &&
     match typeOf w s.heap u, typeOf w t.heap v, typeOf w s.heap j with
     | .ok a, .ok b, .ok tj => typeEgal [] a tj && typeEgal [] b tj
     | _, _, _ => false
   | _, _, _ => false
 
-/-- The choice the runtime leaves open under which a call that disagrees with Julia's
-recorded outcome agrees after all, if one is found: the NaN sign and payload LLVM leaves
-unspecified (`Config.nanChoice`), the contents of never-written memory
-(`readsNeverWritten`), or unfusing one or two of the `muladd` sites the run consulted
-(`Config.fusedMuladd`), trying at most `tries` reruns. -/
-def choiceAgreement (w : World) (fuel : Nat) (c : CallCase) (s : State) (tries : Nat := 200) :
-    Option String :=
-  if outcomeAgreesUpToNaN w s.outcome c.julia s.heap then some "NaN sign and payload"
-  else if readsNeverWritten w fuel c s then some "never-written memory, which Julia leaves uninitialized"
-  else ((smallSubsets s.muladdSites).take tries).findSome? fun unfused =>
-    let cfg := { Config.forWorld w with fusedMuladd := some fun site => !unfused.contains site }
+private inductive Verdict where
+  | agree
+  | choice (detail : String)
+  | disagree (detail : String)
+  | gap (message : String)
+  | ub (message : String)
+  | fuel
+
+/-- An unmatched sample cannot rule out Julia's actual address layout. Keep the
+first incomplete run, but check the remaining seeds for undefined behavior. -/
+private def sampleAddresses (w : World) (fuel : Nat) (c : CallCase) : Verdict := Id.run do
+  let seeds : List Nat := [0, 1, 42, 123, 0x1234, 0x5555, 0xfffe, 0x9e37]
+  let mut count := 0
+  let mut incomplete : Option Verdict := none
+  for seed in seeds do
+    let cfg := { Config.forWorld w with addressChoice := some seed }
+    let t := runCall w cfg fuel c.f c.args
+    match t.outcome with
+    | .ub msg => return .ub s!"address seed {seed}: {msg}"
+    | .gap msg => if incomplete.isNone then incomplete := some (.gap msg)
+    | .outOfFuel => if incomplete.isNone then incomplete := some .fuel
+    | out => if outcomeAgrees w out c.julia t.heap cfg then count := count + 1
+  if let some result := incomplete then return result
+  if count == seeds.length then return .agree
+  if count == 0 then return .gap addressChoiceGap
+  return .choice s!"{c.label}: Julia {expectedString w c.julia}; agrees with {count} of {seeds.length} sampled address layouts"
+
+private def verdict (w : World) (fuel : Nat) (c : CallCase) : Verdict := Id.run do
+  let s := runCall w (Config.forWorld w) fuel c.f c.args
+  match s.outcome with
+  | .gap msg => return if msg == addressChoiceGap then sampleAddresses w fuel c else .gap msg
+  | .ub msg => return .ub msg
+  | .outOfFuel => return .fuel
+  | out => if outcomeAgrees w out c.julia s.heap then return .agree
+  let shown := c.label ++ ": " ++ showOutcome w (match s.outcome with
+    | .returned v => .returned (canonicalVal w s.heap s.config v)
+    | o => o) ++ "; Julia " ++ expectedString w c.julia
+  let choice (reason : String) := Verdict.choice (shown ++ "; agrees with " ++ reason)
+  if outcomeAgreesUpToNaN w s.outcome c.julia s.heap then return choice "NaN sign and payload"
+  let cfg := { s.config with uninitializedByte := some fun _ _ => 0xff }
+  let t := runCall w cfg fuel c.f c.args
+  if let .ub msg := t.outcome then return .ub s!"never-written bytes set to 0xff: {msg}"
+  if readsNeverWritten w c s t then return choice "never-written memory, which Julia leaves uninitialized"
+  for unfused in (smallSubsets s.muladdSites).take 200 do
+    let cfg := { s.config with fusedMuladd := some fun site => !unfused.contains site }
     let t := runCall w cfg fuel c.f c.args
     let reason := "muladd unfused at " ++ " and ".intercalate (unfused.map (siteLabel w))
-    if outcomeAgrees w t.outcome c.julia t.heap cfg then some reason
-    else if outcomeAgreesUpToNaN w t.outcome c.julia t.heap cfg then some (reason ++ ", NaN sign and payload")
-    else none
+    if let .ub msg := t.outcome then return .ub s!"{reason}: {msg}"
+    if outcomeAgrees w t.outcome c.julia t.heap cfg then return choice reason
+    if outcomeAgreesUpToNaN w t.outcome c.julia t.heap cfg then return choice (reason ++ ", NaN sign and payload")
+  return .disagree shown
 
 def replayOne (w : World) (fuel : Nat) (r : Report) (c : CallCase) : Report :=
-  let state := runCall w (Config.forWorld w) fuel c.f c.args
-  let out := state.outcome
-  let (r, kind) := match out with
+  let (r, kind) := match verdict w fuel c with
     | .gap s => ({ r with gap := r.gap+1, gapMessages := incrementExample r.gapMessages s c.label }, "gap")
     | .ub s => ({ r with ub := r.ub+1, ubMessages := incrementExample r.ubMessages s c.label }, "ub")
-    | .outOfFuel => ({ r with fuel := r.fuel+1, fuelExamples := (r.fuelExamples ++ [c.label]).take 10 }, "fuel")
-    | _ =>
-      if outcomeAgrees w out c.julia state.heap then ({ r with agree := r.agree+1 }, "agree")
-      else
-        let shown := c.label ++ ": " ++ showOutcome w (match out with
-          | .returned v => .returned (canonicalVal w state.heap (Config.forWorld w) v)
-          | o => o) ++ "; Julia " ++ expectedString w c.julia
-        match choiceAgreement w fuel c state with
-        | some reason =>
-          ({ r with choice := r.choice+1, choiceExamples := (r.choiceExamples ++ [shown ++ "; agrees with " ++ reason]).take 10 },
-           "choice")
-        | none =>
-          ({ r with disagree := r.disagree+1, disagreementExamples := (r.disagreementExamples ++ [shown]).take 10 },
-           "disagree")
+    | .fuel => ({ r with fuel := r.fuel+1, fuelExamples := (r.fuelExamples ++ [c.label]).take 10 }, "fuel")
+    | .agree => ({ r with agree := r.agree+1 }, "agree")
+    | .choice shown =>
+      ({ r with choice := r.choice+1, choiceExamples := (r.choiceExamples ++ [shown]).take 10 }, "choice")
+    | .disagree shown =>
+      ({ r with disagree := r.disagree+1, disagreementExamples := (r.disagreementExamples ++ [shown]).take 10 },
+       "disagree")
   let fn := (c.label.splitOn " ").headD c.label
   { r with byFunction := incrementMessage r.byFunction (fn ++ " " ++ kind) }
 
@@ -119,6 +142,8 @@ def replay (name : String) (w : World) (cases : Array CallCase) (fuel : Nat := 4
   for s in report.fuelExamples do IO.println ("fuel: " ++ s)
   let elapsed := (← IO.monoMsNow)-start
   IO.println s!"{name}: replay elapsed {elapsed} ms"
+  if report.ub > 0 then
+    throw (IO.userError s!"{name}: {report.ub} calls reached undefined behavior")
   if report.disagree > 0 then
     throw (IO.userError s!"{name}: {report.disagree} calls disagree with Julia")
 

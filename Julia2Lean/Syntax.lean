@@ -522,6 +522,12 @@ structure World where
   /-- The mutable objects reachable from exported global values, as the session held
   them before the recorded calls ran. Every call starts with this heap. -/
   heap : List HeapDef := []
+  /-- src/module.c:jl_new_globalref. Global ids and heap addresses of the binding
+  objects already reachable through literals. -/
+  literalBindings : List (Nat × Nat) := []
+  /-- src/runtime_intrinsics.c:jl_cglobal. Symbol ids and heap addresses of exported
+  C globals, stored as byte memories. -/
+  cGlobals : List (Nat × Nat) := []
   /-- The method `Compiler.return_type(f, t::DataType)`, if exported. -/
   returnTypeMethod : Option Nat := none
   /-- Julia's inference result for each signature `Tuple{Core.Typeof(f), T...}` that a

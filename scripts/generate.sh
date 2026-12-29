@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: scripts/generate.sh [NAME...]
-# Translate examples/NAME.jl for each NAME (default: every example) into Gen/ and
+# Translate examples/NAME.jl for each NAME (default: top-level examples) into Gen/ and
 # Replays/. Set JULIA to use a Julia 1.13.3 other than `julia +1.13.3`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,10 +13,15 @@ for name in "$@"; do
 done
 "${julia[@]}" --startup-file=no -e 'VERSION == v"1.13.3" || error("need Julia 1.13.3, not $VERSION")'
 for name in "$@"; do
-  case $name in
+  script="examples/$name.jl"
+  dir=${script%/*}
+  cmd=("${julia[@]}" --startup-file=no)
+  if [ -f "$dir/Project.toml" ]; then cmd+=("--project=$dir"); fi
+  base=${name##*/}
+  case $base in
     canaries) world=Canary ;;
-    *) world=$(tr '[:lower:]' '[:upper:]' <<< "${name:0:1}")${name:1} ;;
+    *) world=$(tr '[:lower:]' '[:upper:]' <<< "${base:0:1}")${base:1} ;;
   esac
   rm -rf "Gen/$world" "Replays/$world"
-  "${julia[@]}" --startup-file=no translator/translate.jl "examples/$name.jl" "$world"
+  "${cmd[@]}" translator/translate.jl "$script" "$world"
 done

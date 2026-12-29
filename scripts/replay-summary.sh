@@ -3,16 +3,17 @@
 # Prints the build's errors and result as they come, then one replay report per world,
 # adding up the reports of the world's parts (`Replays/<World>/Part*.lean`, one report
 # each, labelled "<world> <part>") in the format `Checks.replay` prints. Each gap and ub
-# message keeps the first call that ended with it.
+# message keeps the first call that ended with it. Any ub fails the summary.
 set -euo pipefail
 awk '
 function addto(list, key) {
-  if (!((world, key) in member)) { member[world, key] = 1; keys[list, world] = keys[list, world] SUBSEP key }
+  if (!((list, world, key) in member)) { member[list, world, key] = 1; keys[list, world] = keys[list, world] SUBSEP key }
 }
+/: [1-9][0-9]* calls reached undefined behavior/ { failed = 1 }
 /: cases=[0-9]+, agree=[0-9]+/ {
   line = $0
   sub(/^.*\.lean:[0-9]+:[0-9]+: /, "", line)
-  world = line; sub(/ [0-9]+:.*/, "", world)
+  world = line; sub(/( [0-9]+)?:.*/, "", world)
   if (!(world in parts)) worlds[++nworlds] = world
   parts[world]++
   sub(/^[^:]*: /, "", line)
@@ -36,6 +37,7 @@ function addto(list, key) {
   msg = $0; sub(/^[a-z]+ \([0-9]+\): /, "", msg)
   first = ""
   if (match(msg, / \[first: [^]]*\]$/)) { first = substr(msg, RSTART); msg = substr(msg, 1, RSTART - 1) }
+  if (kind == "ub" && count + 0 > 0) failed = 1
   addto(kind, msg); msgs[kind, world, msg] += count
   if (!((kind, world, msg) in example)) example[kind, world, msg] = first
   next
@@ -62,6 +64,11 @@ END {
     out = ""; report("fn", ""); print "by function: " out
     if (lines[world] != "") print substr(lines[world], 2)
     report("gap", "gap"); report("ub", "ub")
+    if (total[world, "ub"] > 0) failed = 1
     printf "%s: replay elapsed %d ms in all parts, longest part %d ms\n", world, elapsed[world], longest[world]
+  }
+  if (failed) {
+    print "Replay failed: undefined behavior (ub) in at least one call." > "/dev/stderr"
+    exit 1
   }
 }'

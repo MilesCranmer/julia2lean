@@ -1,6 +1,10 @@
 import Lean.Elab.Tactic.Omega
 import Julia2Lean.Import.Does
 import Julia2Lean.Import.Payloads
+import Julia2Lean.Import.FloatExtrema
+import Julia2Lean.Import.FloatSigns
+import Julia2Lean.Import.FloatCompare
+import Julia2Lean.Import.FloatConvert
 
 /-!
 # Running the machine on unknown arguments
@@ -24,11 +28,14 @@ def isEmptyMemory : Option HeapObject → Bool
 
 structure Cfg where
   world : Expr
+  config : Expr := mkApp (mkConst ``Config.forWorld) world
   /-- The theorems about single steps are named `base.1`, `base.2`, ... -/
   base : Name
   /-- Objects on the heap before the call: Julia's global state. -/
   globals : Nat
   maxSteps : Nat
+  /-- States may contain variables for whole parts of the machine, such as the heap. -/
+  unknownParts : Bool := false
 
 /-- What the readable version of a loop needs to know. -/
 structure LoopInfo where
@@ -86,14 +93,22 @@ def marked? : Expr → Option Expr
   | .mdata d e => if d.contains `julia_atom then some e else none
   | _ => none
 
-/-- `e` is stuck. Expose the comparison it is stuck on: returns a definitionally equal
-term in which that comparison is marked, and the comparison. -/
-partial def expose (e : Expr) : MetaM (Expr × Option Expr) := do
+def isHeapRead (e : Expr) : Bool :=
+  e.isAppOfArity ``GetElem?.getElem? 7 && e.getAppArgs[2]!.isConstOf ``HeapObject
+
+/-- Marks the smallest part of a state that is stuck. -/
+def markStuck (e : Expr) : Expr := .mdata (.insert {} `julia_stuck true) e
+def stuck? : Expr → Option Expr
+  | .mdata d e => if d.contains `julia_stuck then some e else none
+  | _ => none
+
+/-- Mark the comparison, or the read from an unknown heap, that blocks evaluation of `e`. -/
+partial def expose (e : Expr) (unknownParts := false) : MetaM (Expr × Option Expr) := do
   let e ← kw e
   let fn := e.getAppFn
   match fn with
   | .proj n i s => do
-    let (s, a) ← expose s
+    let (s, a) ← expose s unknownParts
     return (mkAppN (.proj n i s) e.getAppArgs, a)
   | .const c _ => do
     let some (.recInfo r) := (← getEnv).find? c | return (e, none)
@@ -102,9 +117,9 @@ partial def expose (e : Expr) : MetaM (Expr × Option Expr) := do
     if h : i < args.size then
       let major := args[i]
       let ty ← whnfR (← inferType major)
-      if ty.isAppOf ``Decidable || ty.isConstOf ``Bool then
+      if ty.isAppOf ``Decidable || ty.isConstOf ``Bool || (unknownParts && isHeapRead major) then
         return (mkAppN fn (args.set i (mark major)), some major)
-      let (major', a) ← expose major
+      let (major', a) ← expose major unknownParts
       return (mkAppN fn (args.set i major'), a)
     else return (e, none)
   | _ => return (e, none)
@@ -249,22 +264,30 @@ where
   go : StateRefT (Option Expr) M Expr := do
     match kindOf ty with
     | .world => return (← read).world
-    | .config => return mkApp (mkConst ``Config.forWorld) (← read).world
+    | .config => return (← read).config
     | .code => return e
     | .bitvec => payload e
     | .nat =>
       if closed e then payload e else
+        let unknownParts := (← read).unknownParts
+        if unknownParts then
+          if let (``Array.size, #[α, h]) := e.headBeta.getAppFnArgs then
+            if α.isConstOf ``HeapObject then return mkApp2 e.headBeta.getAppFn α (← heapNf h)
         let v ← kw e
         if let some n := v.rawNatLit? then return mkNatLit n
-        let (v, a) ← expose v
-        if a.isNone then payload e else set a; return v
+        if unknownParts && v.isFVar then return v
+        let (v, a) ← expose v unknownParts
+        if a.isNone then payload e else set a; return if unknownParts then markStuck v else v
     | .keep => if ty.isConstOf ``Int then payload e else return e
     | .data =>
+      let unknownParts := (← read).unknownParts
+      if unknownParts && ty.isConstOf ``Heap then return ← heapNf e
       let v ← kw e
+      if unknownParts && v.isFVar then return v
       let some (c, args) ← isCtorApp? v | do
-        let (v, a) ← expose v
+        let (v, a) ← expose v unknownParts
         set (some (a.getD v))
-        return v
+        return if unknownParts then markStuck v else v
       let fn := v.getAppFn
       let mut fty ← instantiateForall (← inferType fn) args[:c.numParams]
       let mut out := args[:c.numParams].toArray
@@ -277,6 +300,17 @@ where
         -- `body` is `methodBody world method code`.
         out := out.set! 1 (mkApp3 (mkConst ``methodBody) (← read).world out[0]! out[2]!)
       return mkAppN fn out
+  /-- An unknown heap, or one made from it by an allocation or a write. -/
+  heapNf (e : Expr) : StateRefT (Option Expr) M Expr := do
+    let e ← whnfR e
+    let object := nf (mkConst ``HeapObject)
+    match e.getAppFnArgs with
+    | (``Array.push, #[α, h, o]) => return mkApp3 e.getAppFn α (← heapNf h) (← object o)
+    | (``Array.set!, #[α, h, a, o]) => return mkApp4 e.getAppFn α (← heapNf h) (← payload a) (← object o)
+    | _ =>
+      if e.isFVar then return e
+      let some e' ← unfoldDefinition? e | throwError "unsupported change to the heap:{indentExpr e}"
+      heapNf e'
 
 end
 
@@ -304,8 +338,19 @@ structure Branch where
 
 def neg (p : Expr) : Expr := mkApp (mkConst ``Not) p
 
+private theorem object_egal_self (w : World) (heap : Heap) (cfg : Config) (a : Nat) :
+    egal (canonicalVal w heap cfg (.obj a)) (canonicalVal w heap cfg (.obj a)) = true := by
+  cases h : stringBytes w heap cfg (.obj a) <;> simp [canonicalVal, h, egal]
+
 /-- Lemmas that turn machine payloads into readable ones. -/
-def readable : List Name := [``ofInt_add_toInt, ``ofInt_sub_toInt, ``ofInt_mul_toInt, ``ofInt_tdiv_toInt,
+def readable : List Name := [``read64_binary, ``read32_binary, ``read64_sqrt, ``read32_sqrt,
+  ``read64_extreme, ``read32_extreme, ``read64_abs, ``read32_abs, ``read64_neg, ``read32_neg,
+  ``read64_round, ``read32_round, ``float_lt_false_of_le, ``float_lt_false_of_le32,
+  ``read64_xor_sign, ``read32_xor_sign, ``float_lt_or_eq, ``float_lt_or_eq32,
+  ``read64_copy, ``read32_copy, ``object_egal_self,
+  ``float_ne_self, ``float_ne_self32, ``float_finite, ``float_finite32,
+  ``read64_toBits, ``read32_toBits, ``read64_int, ``read32_int,
+  ``ofInt_add_toInt, ``ofInt_sub_toInt, ``ofInt_mul_toInt, ``ofInt_tdiv_toInt,
   ``ofInt_add_int, ``ofInt_int_add, ``ofInt_sub_int, ``ofInt_mul_int, ``ofInt_int_mul, ``ofInt_tdiv_int, ``toNat_beq,
   ``ofInt_tmod_toInt, ``ofInt_tmod_int, ``boolBits_eq_zero', ``not_bits',
   ``ofInt_ite, ``toInt_signExtend, ``toNat_setWidth, ``toInt_setWidth, ``boolBits_eq_zero, ``not_bits, ``and_bits, ``or_bits, ``xor_bits, ``boolBits_eq_boolBits, ``boolBits_toNat_eq]
@@ -321,6 +366,7 @@ def unreadable : List Name := [``BitVec.toNat_add, ``BitVec.toNat_sub, ``BitVec.
 
 def simpWith (known : Known) (e : Expr) : MetaM Simp.Result := do
   let mut thms ← (← (← getSimpTheorems).addDeclToUnfold ``signedMin).addDeclToUnfold ``signedMax
+  thms ← thms.addDeclToUnfold ``FPOp.eval
   for n in readable do thms ← thms.addConst n
   for n in unreadable do thms := thms.eraseCore (.decl n)
   let mut extra : SimpTheoremsArray := #[thms]
@@ -411,8 +457,37 @@ def loaded? (b : Expr) : MetaM (Option (Expr × Expr)) := do
   let h := mkAppN (mkConst ``load_stored) #[n, k, le, x.appArg!]
   return some (x.appArg!, mkApp2 (mkConst ``id [0]) (eqE (← inferType b) b x.appArg!) h)
 
-/-- The payload that integer intrinsic `op` returned, as an operation on bit vectors, and a
-proof. `type` is the result's Julia type. -/
+/-- Decoding identifies all NaNs and preserves every other bit pattern, including signed zero. -/
+private theorem fpiseq {n : Nat} {α : Type} (read : BitVec n → α) (bits : α → BitVec n) (nan : α)
+    (hn : ∀ a, isNaNBits n a.toNat = true ↔ read a = nan)
+    (hb : ∀ a, isNaNBits n a.toNat ≠ true → bits (read a) = a) (a b : BitVec n) :
+    ((isNaNBits n a.toNat && isNaNBits n b.toNat) || a.toNat == b.toNat) = true ↔ read a = read b := by
+  simp only [Bool.or_eq_true, Bool.and_eq_true, hn, toNat_beq]
+  constructor
+  · rintro (⟨ha, hb⟩ | rfl)
+    · exact ha.trans hb.symm
+    · rfl
+  · intro h
+    by_cases ha : read a = nan
+    · exact .inl ⟨ha, h.symm.trans ha⟩
+    · have left := hb a (by rwa [Ne, hn])
+      have right := hb b (by rwa [Ne, hn, ← h])
+      exact .inr (left.symm.trans ((congrArg bits h).trans right))
+
+private theorem fpiseq64 (a b : BitVec 64) :
+    (if (isNaNBits 64 a.toNat && isNaNBits 64 b.toNat) || a.toNat == b.toNat then 1#8 else 0#8) =
+      if decide (read64 a = read64 b) then 1#8 else 0#8 :=
+  bool_byte (fpiseq read64 (·.toBits.toBitVec) Float.nan
+    (fun x => by rw [float_nan_bits]; exact float_nan_eq _) read64_bits a b)
+
+private theorem fpiseq32 (a b : BitVec 32) :
+    (if (isNaNBits 32 a.toNat && isNaNBits 32 b.toNat) || a.toNat == b.toNat then 1#8 else 0#8) =
+      if decide (read32 a = read32 b) then 1#8 else 0#8 :=
+  bool_byte (fpiseq read32 (·.toBits.toBitVec) Float32.nan
+    (fun x => by rw [float_nan_bits32]; exact float_nan_eq32 _) read32_bits a b)
+
+/-- A readable form of the payload that intrinsic `op` returned, and a proof.
+`type` is the result's Julia type. -/
 def intrinsicForm? (op : Name) (args : List Expr) (type payload : Expr) : M (Option (Expr × Expr)) := do
   let use (lemma_ : Name) (xs : Array Expr) (inst : Option Expr := none) : MetaM (Option (Expr × Expr)) := do
     let h ← match inst with
@@ -430,6 +505,14 @@ def intrinsicForm? (op : Name) (args : List Expr) (type payload : Expr) : M (Opt
       return (Kernel.isDefEq (← getEnv) (← getLCtx) k (mkApp (mkConst f) wk)) matches .ok true
   let isBool (e : Expr) := e.isAppOf ``ite
   if ← isBoolType type then
+    if op == ``Builtin.fpiseq then
+      let [a, b] := args | return none
+      let (``Val.bits, #[_, n, x]) := a.getAppFnArgs | return none
+      let some y := bits? b | return none
+      match ← getNatValue? n with
+      | some 64 => return ← use ``fpiseq64 #[x, y]
+      | some 32 => return ← use ``fpiseq32 #[x, y]
+      | _ => return none
     -- `&`, `|`, `xor` and `!` on Booleans: arguments that store `p` and `q`.
     let condition (e : Expr) : Option (Expr × Expr) :=
       if e == byte 1 then some (mkConst ``True, mkConst ``instDecidableTrue)
@@ -651,8 +734,7 @@ def callStep (s : Expr) : M (Expr × Expr) := do
   return (next, pf)
 
 def special : List Name := [``Builtin.current_scope, ``Builtin.invokelatest, ``Builtin._call_latest,
-  ``Builtin.invoke_in_world, ``Builtin.applicable, ``Builtin._apply_iterate, ``Builtin._typevar, ``Builtin.invoke,
-  ``Builtin.muladd_float]
+  ``Builtin.invoke_in_world, ``Builtin.applicable, ``Builtin._apply_iterate, ``Builtin._typevar, ``Builtin.invoke]
 
 /-- The state after a plain builtin returned `r`, and the proof from `h : builtin ... = r`. -/
 def builtinStep (s op args r h : Expr) : M (Expr × Expr) := do
@@ -672,6 +754,96 @@ def builtinStep (s op args r h : Expr) : M (Expr × Expr) := do
   | (``Result.ub, #[_, m]) => return (finished (mkConst ``Outcome.ub) m, mkAppN (mkConst ``step_ub) (pre ++ #[m, hp, h]))
   | (``Result.gap, #[_, m]) => return (finished (mkConst ``Outcome.gap) m, mkAppN (mkConst ``step_gap) (pre ++ #[m, hp, h]))
   | _ => throwError "unsupported builtin result:{indentExpr r}"
+
+/-- Move the NaN test inside the payload, so that a chain of operations does not
+branch on the sign and payload of every intermediate NaN. The kernel checks the
+result against `builtin` before the step can be used. -/
+def floatStep? (s op args : Expr) : M (Option (Expr × Expr)) := do
+  let opName := op.constName!
+  let binary := [(``Builtin.add_float, ``FPOp.add), (``Builtin.sub_float, ``FPOp.sub),
+                 (``Builtin.mul_float, ``FPOp.mul), (``Builtin.div_float, ``FPOp.div)]
+  let cmp := [(``Builtin.eq_float, ``FPCmp.eq), (``Builtin.ne_float, ``FPCmp.ne),
+              (``Builtin.lt_float, ``FPCmp.lt), (``Builtin.le_float, ``FPCmp.le)]
+  let modes := [(``Builtin.floor_llvm, ``Rounding.floor), (``Builtin.ceil_llvm, ``Rounding.ceil),
+                (``Builtin.trunc_llvm, ``Rounding.trunc), (``Builtin.rint_llvm, ``Rounding.nearest)]
+  let arithmetic := binary.lookup opName
+  let comparison := cmp.lookup opName
+  let rounding := modes.lookup opName
+  if arithmetic.isNone && comparison.isNone && rounding.isNone &&
+      opName ∉ [``Builtin.fptosi, ``Builtin.fptoui, ``Builtin.sqrt_llvm, ``Builtin.min_float, ``Builtin.max_float,
+        ``Builtin.copysign_float] then
+    return none
+  let st := s.getAppArgs
+  let w := st[0]!
+  let cfg := st[1]!
+  let heap := st[2]!
+  let complete (v h : Expr) : M (Option (Expr × Expr)) := do
+    let r := mkApp2 (mkConst ``Result.ok) (mkConst ``BuiltinAction) (mkApp2 (mkConst ``BuiltinAction.value) v heap)
+    return some (← builtinStep s op args r h)
+  let some (_, vs) := args.listLit? | return none
+  if opName == ``Builtin.fptosi || opName == ``Builtin.fptoui then
+    let [target, a] := vs | return none
+    let (``Val.type_, #[t]) := target.getAppFnArgs | return none
+    let (``Val.bits, #[_, m, b]) := a.getAppFnArgs | return none
+    let (``Option.some, #[_, width]) := (← kw (mkApp2 (mkConst ``primitiveWidth) w t)).getAppFnArgs | return none
+    let n ← payload width
+    let frozen ← withLocalDeclD `i (mkApp (mkConst ``Option [0]) (mkConst ``Int)) fun i => do
+      let r ← kw (mkAppN (mkConst ``frozenFloatToInt) #[cfg, op, t, n, m, mkApp2 (mkConst ``BitVec.toNat) m b, i])
+      let (``Result.ok, #[_, j]) := r.getAppFnArgs | throwError "the target has no configured float-to-integer conversion"
+      mkLambdaFVars #[i] j
+    let xs := #[toExpr (opName == ``Builtin.fptosi), n, m, b, frozen]
+    let bits := mkApp2 (mkConst ``BitVec.ofInt) n (mkAppN (mkConst ``truncated) xs)
+    return ← complete (mkApp3 (mkConst ``Val.bits) t n bits) (mkAppN (mkConst ``fp_truncate) (#[heap, t] ++ xs))
+  let some a := vs.head? | return none
+  let (``Val.bits, #[tag, width, x]) := a.getAppFnArgs | return none
+  let some n ← getNatValue? width | return none
+  unless n == 32 || n == 64 do return none
+  let read := mkConst (if n == 64 then ``read64 else ``read32)
+  if let some mode := rounding then
+    let v := mkApp3 (mkConst ``Val.bits) tag width (mkApp4 (mkConst ``roundPayload) cfg (mkConst mode) width x)
+    let r := mkApp2 (mkConst ``Result.ok) (mkConst ``BuiltinAction) (mkApp2 (mkConst ``BuiltinAction.value) v heap)
+    return ← complete v (← mkEqRefl r)
+  let calculate (xs : List Expr) (out bits : Expr) : M (Option (Expr × Expr)) := do
+    let inputs ← mkListLit (mkConst ``Nat) (xs.map fun x => mkApp2 (mkConst ``BitVec.toNat) width x)
+    let raw := mkApp (mkConst (if n == 64 then ``UInt64.toNat else ``UInt32.toNat))
+      (mkApp (mkConst (if n == 64 then ``Float.toBits else ``Float32.toBits)) out)
+    complete (mkApp3 (mkConst ``Val.bits) tag width bits)
+      (mkAppN (mkConst ``fp_result) #[heap, tag, cfg, op, width, inputs, raw])
+  if opName == ``Builtin.sqrt_llvm && vs.length == 1 then
+    return ← calculate [x] (mkApp (mkConst (if n == 64 then ``Float.sqrt else ``Float32.sqrt)) (mkApp read x))
+      (mkApp2 (mkConst (if n == 64 then ``sqrt64 else ``sqrt32)) cfg x)
+  let [_, b] := vs | return none
+  let (``Val.bits, #[_, _, y]) := b.getAppFnArgs | return none
+  if opName == ``Builtin.copysign_float then
+    let bits := mkApp3 (mkConst ``copySignBits) width x y
+    let v := mkApp3 (mkConst ``Val.bits) tag width bits
+    let r := mkApp2 (mkConst ``Result.ok) (mkConst ``BuiltinAction) (mkApp2 (mkConst ``BuiltinAction.value) v heap)
+    return ← complete v (← mkEqRefl r)
+  if let some k := arithmetic then
+    let op := mkConst k
+    let out ← mkAppM ``FPOp.eval #[op, mkApp read x, mkApp read y]
+    return ← calculate [x,y] out (mkApp4 (mkConst (if n == 64 then ``binary64 else ``binary32)) cfg op x y)
+  if opName == ``Builtin.min_float || opName == ``Builtin.max_float then
+    let largest := toExpr (opName == ``Builtin.max_float)
+    let out := mkApp3 (mkConst (if n == 64 then ``select64 else ``select32)) largest (mkApp read x) (mkApp read y)
+    return ← calculate [x,y] out (mkApp4 (mkConst (if n == 64 then ``extreme64 else ``extreme32)) cfg largest x y)
+  if let some k := comparison then
+    let h := mkApp4 (mkConst (if n == 64 then ``compare64 else ``compare32)) cfg (mkConst k) x y
+    let inputs ← mkListLit (mkConst ``Nat) ([x,y].map fun b => mkApp2 (mkConst ``BitVec.toNat) width b)
+    let nan := mkApp3 (mkConst ``propagatedNaN) cfg width inputs
+    let u := toExpr (k == ``FPCmp.ne)
+    let a := mkApp read x
+    let b := mkApp read y
+    let out ← if k == ``FPCmp.lt || k == ``FPCmp.le then do
+        mkDecide (← mkAppM (if k == ``FPCmp.lt then ``LT.lt else ``LE.le) #[a, b])
+      else do
+        let eq ← mkAppM ``BEq.beq #[a, b]
+        pure (if k == ``FPCmp.eq then eq else mkApp (mkConst ``Bool.not) eq)
+    let boolTag ← kw (mkApp2 (mkConst ``JType.dt) (mkApp (mkConst ``WellKnown.bool) (mkApp (mkConst ``World.wk) w))
+      (mkApp (mkConst ``List.nil [0]) (mkConst ``TParam)))
+    let v := mkApp3 (mkConst ``Val.bits) boolTag (mkNatLit 8) (storedBool out)
+    return ← complete v (mkAppN (mkConst ``fp_compare) #[w, heap, nan, u, out, h])
+  return none
 
 /-! ## Loops -/
 
@@ -870,6 +1042,9 @@ partial def explore (m : Goal) (known : Known) (path : Path) (s : Expr) : M Res 
       let (t, pf) ← callStep s
       return ← segment m known { path with calls := (depth, key) :: calls } s t pf
     let op := f.appArg!
+    if op.isConstOf ``Builtin.muladd_float then
+      refuse s "Julia may fuse muladd or round twice at each call site; the import has no fixed rounding rule"
+    if let some (t, pf) ← floatStep? s op args then return ← segment m known path s t pf
     if !special.contains op.constName! then
       let a := s.getAppArgs
       let ty := mkApp (mkConst ``Result) (mkConst ``BuiltinAction)
@@ -1025,8 +1200,8 @@ end
 
 /-- Run the call `f args` of `world` for unknown arguments `params`. The theorem `base` says,
 for every `params`, what the machine does. -/
-partial def execute (base : Name) (params : Array Expr) (world f args : Expr) (maxSteps : Nat) : MetaM (Res × Array LoopInfo) := do
-  let s₀ := mkAppN (mkConst ``startState) #[world, mkApp (mkConst ``Config.forWorld) world, f, args]
+partial def execute (base : Name) (params : Array Expr) (world config f args : Expr) (maxSteps : Nat) : MetaM (Res × Array LoopInfo) := do
+  let s₀ := mkAppN (mkConst ``startState) #[world, config, f, args]
   let .lit (.natVal globals) ← kw (mkApp (mkConst ``globalObjects) world) | throwError "Julia's global objects cannot be counted"
   let goal : Goal := { T := mkConst ``Empty, heads := mkConst ``noHeads, running := mkConst ``noHeads_running, loops := [] }
   let once : M Res := do
@@ -1041,7 +1216,7 @@ partial def execute (base : Name) (params : Array Expr) (world f args : Expr) (m
       if found == heads then throw e
       modify fun s => { s with found := #[] }
       tries found
-  let (r, st) ← ((tries 0).run { world, base, globals, maxSteps }).run {}
+  let (r, st) ← ((tries 0).run { world, config, base, globals, maxSteps }).run {}
   let type ← mkForallFVars params (mkAppN (mkConst ``Does) #[goal.T, goal.heads, s₀, r.out])
   let value ← mkLambdaFVars params r.proof
   withOptions (Elab.async.set · false) do

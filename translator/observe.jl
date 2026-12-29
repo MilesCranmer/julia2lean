@@ -1,5 +1,8 @@
 #!/usr/bin/env julia
 # Usage: julia +1.13.3 translator/observe.jl SCRIPT
+# Package example: julia +1.13.3 --project=examples/packages translator/observe.jl examples/packages/dynexpr.jl
+# Add --compile=min before translator/observe.jl to trace calls that compiled Julia
+# inlines, such as converting an assigned value to a field's declared type.
 #
 # Records the method instances that SCRIPT's recorded calls (`J2L_CALLS`) reach through
 # dynamic dispatch, which translate.jl reads to find the methods the calls reach at run
@@ -41,7 +44,13 @@ else
     endswith(script, ".jl") || error("SCRIPT must be a .jl file: $script")
     output = script[1:end-3] * ".dispatches"
     trace = tempname()
-    run(pipeline(`$(Base.julia_cmd()) --startup-file=no $(@__FILE__) --trace $script`; stdout=devnull, stderr=trace))
+    # Base.julia_cmd() does not inherit the parent's --project option.
+    project = Base.active_project()
+    cmd = Base.julia_cmd()
+    if project !== nothing
+        cmd = `$cmd --project=$(dirname(project))`
+    end
+    run(pipeline(`$cmd --startup-file=no $(@__FILE__) --trace $script`; stdout=devnull, stderr=trace))
     lines = Set(l for l in eachline(trace) if startswith(l, "precompile("))
     rm(trace)
     isfile(output) && union!(lines, l for l in eachline(output) if startswith(l, "precompile("))

@@ -1,0 +1,1895 @@
+import Julia2Lean.Import.View
+import Julia2Lean.Import.Dispatch
+import Julia2Lean.Import.Function
+import Lean.Elab.PreDefinition.Main
+
+/-!
+# One theorem per method
+
+`summarize` runs a call of a method on unknown arguments, an unknown heap and an unknown rest
+of the stack, and proves what the call does, as a Lean function of the arguments. An argument
+that is an object with a view (`View.lean`) is given as the value `t` it stands for:
+
+* when the machine reads something that depends on `t`, the run splits on `t`'s constructor;
+* a call of the method itself on parts of `t` is closed by the induction hypothesis;
+* any other call uses the theorem of the method it calls, which is proved the first time.
+
+A method can return a number, `nothing`, an immutable value or an object with a view, and it can
+allocate. It can also change the object that is its only argument with a view, if it then returns
+`nothing`; the theorem assumes that no two parts of that object are the same object.
+
+As in `Execute.lean`, the program here is not trusted: the kernel checks each step.
+-/
+
+namespace J2L.Import.Summarize
+
+open Lean Meta Elab
+
+/-! ## What a call returns -/
+
+inductive Returned where
+  | number (ty : Ty)
+  /-- A value given exactly, in the interpreter's terms. -/
+  | raw
+  | nothing
+  | object (view : View)
+  /-- `nothing`, after changing the object that was its argument. -/
+  | update (view : View)
+  deriving Inhabited
+
+structure Outcomes where
+  returned : Returned
+  throws : Bool := false
+  /-- The call allocates: the heap it leaves is the one it got, with more objects. -/
+  allocates : Bool := false
+  /-- At most how many objects, if that does not depend on the arguments. -/
+  count : Option Nat := some 0
+  /-- The call allocates memory for arrays: it needs a tidy heap with room for this many objects. -/
+  memory : Option Nat := none
+  deriving Inhabited
+
+def Returned.type : Returned → Expr
+  | .number ty => ty.E
+  | .raw => mkConst ``Val
+  | .nothing => mkConst ``Unit
+  | .object v | .update v => mkConst v.type
+
+/-- The object that a method changes: its address, and the addresses of all its parts. -/
+abbrev Own := Expr × Expr
+
+/-- `Heap → Val → type → Prop` -/
+def Returned.relation (world : Expr) (own : Option Own) : Returned → MetaM Expr
+  | .number ty => return mkApp3 (mkConst ``IsPrim) world ty.E (← synthInstance (mkApp (mkConst ``JuliaPrim) ty.E))
+  | .raw => return mkConst ``IsVal
+  | .nothing => return mkApp (mkConst ``IsNothing) world
+  | .object v => return mkApp2 (mkConst ``IsObject) (mkConst v.type) (mkConst v.at_)
+  | .update v => do
+    let some (a, parts) := own | throwError "it changes an unknown object"
+    return mkAppN (mkConst ``IsUpdate) #[world, mkConst v.type, mkConst v.owns, a, parts]
+
+def Outcomes.type (o : Outcomes) : Expr :=
+  if o.throws then mkApp2 (mkConst ``Except [0, 0]) (mkConst ``JuliaError) o.returned.type else o.returned.type
+
+def heapSize (heap : Expr) : Expr := mkApp2 (mkConst ``Array.size [0]) objectTy heap
+def grownE (world h h' : Expr) : Expr := mkApp3 (mkConst ``Heap.Grown) world h h'
+def tidyE (world heap : Expr) : Expr := mkApp2 (mkConst ``Heap.Tidy) world heap
+def natLe (a b : Expr) : Expr := mkApp4 (mkConst ``LE.le [0]) (mkConst ``Nat) (mkConst ``instLENat) a b
+def natAdd (a b : Expr) : Expr := mkApp6 (mkConst ``HAdd.hAdd [0, 0, 0]) (mkConst ``Nat) (mkConst ``Nat) (mkConst ``Nat)
+  (mkApp2 (mkConst ``instHAdd [0]) (mkConst ``Nat) (mkConst ``instAddNat)) a b
+/-- `heap.size + n < 2 ^ 21`: the model's address space holds 2 ^ 21 objects. -/
+def roomE (heap : Expr) (n : Nat) : MetaM Expr := do
+  mkAppM ``LT.lt #[natAdd (heapSize heap) (mkNatLit n), ← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 21]]
+
+/-- What the call that starts on `heap` leaves: `Heap → Prop`. -/
+def Outcomes.leaves (o : Outcomes) (world heap : Expr) (own : Option Own) : Expr :=
+  if let (.update _, some (_, parts)) := (o.returned, own) then
+    .lam `heap' heapTy (mkApp4 (mkConst ``Heap.Changed) world heap (.bvar 0) parts) .default else
+  let grown := grownE world heap (.bvar 0)
+  .lam `heap' heapTy (if !o.allocates then mkApp3 (mkConst ``Eq [1]) heapTy (.bvar 0) heap else match o.count with
+    | none => grown
+    | some n => mkAnd grown (natLe (heapSize (.bvar 0)) (natAdd (heapSize heap) (mkNatLit n)))) .default
+
+/-- What holds for the result and the heap of the call: `Except Val Val → Heap → Prop`. -/
+def Outcomes.post (o : Outcomes) (world heap x : Expr) (own : Option Own) : MetaM Expr := do
+  let E ← o.returned.relation world own
+  if o.throws then return mkAppN (mkConst ``GivesOrThrows) #[o.returned.type, world, o.leaves world heap own, E, x]
+  return mkAppN (mkConst ``Gives) #[o.returned.type, o.leaves world heap own, E, x]
+
+/-- The outcomes that both allow, if any. -/
+def Outcomes.join (a b : Outcomes) : Option Outcomes := do
+  let returned ← match a.returned, b.returned with
+    | .number s, .number t => if s.E == t.E then some a.returned else none
+    | .raw, .raw => some .raw
+    | .nothing, .nothing => some .nothing
+    | .object v, .object u | .update v, .update u => if v == u then some a.returned else none
+    | _, _ => none
+  return { returned, throws := a.throws || b.throws, allocates := a.allocates || b.allocates
+           count := do return max (← a.count) (← b.count) }
+
+/-! ## Calls, with their numbers and objects taken out -/
+
+/-- What stood at a position of a call: a payload of a Julia type, or an address. -/
+inductive Item where
+  | payload (type : Expr) (width : Expr) (bits : Expr)
+  | address (a : Expr)
+
+/-- `e` with each payload and address replaced by its position. -/
+partial def callShape (e : Expr) : StateM (Array Item) Expr := do
+  let here (i : Item) : StateM (Array Item) Expr := modifyGet fun s => (.lit (.natVal s.size), s.push i)
+  match e.getAppFnArgs with
+  | (``Val.bits, #[t, n, b]) => return mkApp3 e.getAppFn t n (← here (.payload t n b))
+  | (``Val.obj, #[a]) => return mkApp e.getAppFn (← here (.address a))
+  | (``JType.dt, _) => return e
+  | _ => if e.isApp then return mkAppN e.getAppFn (← e.getAppArgs.mapM callShape) else return e
+
+/-- The call with `xs` at its positions. -/
+partial def fillCall (shape : Expr) (xs : Array Expr) : Expr :=
+  let at_ (i : Expr) := match i with | .lit (.natVal i) => xs[i]! | _ => i
+  match shape.getAppFnArgs with
+  | (``Val.bits, #[t, n, i]) => mkApp3 shape.getAppFn t n (at_ i)
+  | (``Val.obj, #[i]) => mkApp shape.getAppFn (at_ i)
+  | (``JType.dt, _) => shape
+  | _ => if shape.isApp then mkAppN shape.getAppFn (shape.getAppArgs.map (fillCall · xs)) else shape
+
+inductive Slot where
+  | fixed (bits : Expr)
+  /-- Parameter `i`, a number of type `ty`. -/
+  | number (ty : Ty) (i : Nat)
+  | bits (i : Nat)
+  /-- An object that stands for `tree`, a function of the parameters. -/
+  | object (view : View) (tree : Expr)
+  deriving Inhabited
+
+/-- The calls that one theorem is about. -/
+structure Pattern where
+  shape : Expr
+  slots : Array Slot
+  /-- Names and types of what varies. -/
+  params : Array (Name × Expr)
+  deriving Inhabited
+
+/-- A float parameter comes with its actual bits and a proof of what they decode to. -/
+structure FloatEncoding where
+  width : Nat
+  read : Name
+  cover : Name
+  deriving Inhabited
+
+def encoding? : Ty → Option FloatEncoding
+  | .float64 => some ⟨64, ``read64, ``same_float64⟩
+  | .float32 => some ⟨32, ``read32, ``same_float32⟩
+  | _ => none
+
+def FloatEncoding.bits (e : FloatEncoding) : Expr := mkApp (mkConst ``BitVec) (mkNatLit e.width)
+
+def Pattern.floats (p : Pattern) : Array (FloatEncoding × Nat) :=
+  p.slots.filterMap fun
+    | .number ty i => (encoding? ty).map (·, i)
+    | _ => none
+
+def Pattern.withFloats {n : Type → Type} [Monad n] [MonadControlT MetaM n] [MonadLiftT MetaM n] {α : Type} [Inhabited α]
+    (p : Pattern) (ps : Array Expr) (k : Array Expr → Array Expr → n α) : n α := do
+  let floats := p.floats
+  withLocalDeclsDND (floats.map fun (e, _) => (`bits, e.bits)) fun raw => do
+    let hs ← (floats.zip raw).mapM fun ((e, i), b) => do
+      pure (`decoded, ← mkEq (mkApp (mkConst e.read) b) ps[i]!)
+    withLocalDeclsDND hs (k raw)
+
+/-- The call with these parameters, its objects at `addrs` and its floating-point payloads in `raw`. -/
+def Pattern.call (p : Pattern) (ps addrs raw : Array Expr) : Expr := Id.run do
+  let mut xs := #[]
+  let mut k := 0
+  let mut j := 0
+  for s in p.slots do
+    match s with
+    | .fixed b => xs := xs.push b
+    | .number ty i =>
+      if (encoding? ty).isSome then xs := xs.push raw[j]!; j := j + 1
+      else xs := xs.push (ty.stored ps[i]!)
+    | .bits i => xs := xs.push ps[i]!
+    | .object .. => xs := xs.push addrs[k]!; k := k + 1
+  fillCall p.shape xs
+
+def Pattern.objects (p : Pattern) : Array (View × Expr) :=
+  p.slots.filterMap fun | .object v t => some (v, t) | _ => none
+
+structure Summary where
+  pattern : Pattern
+  outcomes : Outcomes
+  /-- The result as a function of the parameters. -/
+  value : Expr
+  thm : Name
+  deriving Inhabited
+
+/-- Theorems about methods that `julia_function` proved, for later commands and files. -/
+initialize summariesExt : SimplePersistentEnvExtension Summary (Array Summary) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := Array.push
+    addImportedFn := fun xss => xss.foldl (init := #[]) (· ++ ·) }
+
+/-! ## The run -/
+
+/-- What is known at a point of the run. -/
+structure Point where
+  world : Expr
+  known : Known := []
+  heap : Expr
+  reads : Array Read := #[]
+  views : Array Viewed := #[]
+  /-- Earlier heaps `h`, each with a proof of `h.Grown world heap`. -/
+  older : Array (Expr × Expr) := #[]
+  /-- A proof of `heap.Tidy world`, if that is known. -/
+  tidy : Option Expr := none
+  /-- At most how many objects were allocated so far. -/
+  count : Option Nat := some 0
+  /-- Proofs of inequalities between addresses and heap sizes. -/
+  sizes : Array Expr := #[]
+  /-- Proofs about lists of addresses: which objects are parts of which. -/
+  parts : Array Expr := #[]
+  /-- For a method that changes its object: a proof that nothing else changed so far. -/
+  changed : Option Expr := none
+  /-- What the method's parameters are on this path. -/
+  params : Array Expr := #[]
+  /-- The induction hypothesis. -/
+  ih : Option Expr := none
+
+def Point.map (c : Point) (f : Expr → Expr) : Point where
+  world := c.world
+  known := c.known.map fun (q, sign, h) => (f q, sign, f h)
+  heap := f c.heap
+  reads := c.reads.map fun r => { r with heap := f r.heap, addr := f r.addr, obj := f r.obj, proof := f r.proof }
+  views := c.views.map fun v =>
+    { v with heap := f v.heap, addr := f v.addr, tree := f v.tree, proof := f v.proof, own := v.own.map fun (s, h) => (f s, f h) }
+  parts := c.parts.map f
+  changed := c.changed.map f
+  older := c.older.map fun (h, e) => (f h, f e)
+  sizes := c.sizes.map f
+  tidy := c.tidy.map f
+  count := c.count
+  params := c.params.map f
+  ih := c.ih.map f
+
+def Point.grown? (c : Point) (heap : Expr) : Option Expr := (c.older.find? (·.1 == heap)).map (·.2)
+
+/-- `h ⊑ c.heap` for the earlier heap `h`. -/
+def Point.kept (c : Point) (h : Expr) : Expr := mkAppN (mkConst ``Heap.Grown.kept) #[c.world, h, c.heap, (c.grown? h).get!]
+/-- A proof that the object is on the current heap. -/
+def Point.readNow (c : Point) (r : Read) : Expr :=
+  if r.heap == c.heap then r.proof else mkApp3 (c.kept r.heap) r.addr r.obj r.proof
+def Point.viewNow (c : Point) (v : Viewed) : Expr :=
+  if v.heap == c.heap then v.proof
+  else mkAppN (mkConst v.view.mono) #[v.heap, c.heap, c.kept v.heap, v.addr, v.tree, v.proof]
+
+/-- `heap` is now `new`, which has at most `n` more objects, by `e : heap.Grown world new`. -/
+def Point.onto (c : Point) (new e : Expr) (n : Option Nat) (sizes : Array Expr) : Point :=
+  let older := c.older.map fun (h, p) => (h, mkAppN (mkConst ``Heap.Grown.trans) #[c.world, h, c.heap, new, p, e])
+  let size := mkApp3 (mkConst ``Heap.Extends.size) c.heap new (mkAppN (mkConst ``Heap.Grown.kept) #[c.world, c.heap, new, e])
+  { c with heap := new, older := older.push (new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new)
+           tidy := c.tidy.map fun t => mkAppN (mkConst ``Heap.Grown.tidy) #[c.world, c.heap, new, e, t]
+           count := do return (← c.count) + (← n), sizes := c.sizes.push size ++ sizes }
+
+structure Run where
+  world : Expr
+  config : Expr
+  choices : Array Expr
+  pattern : Pattern
+  /-- Variables for what is around the call. -/
+  around : Array Expr
+  /-- The heap at the start. -/
+  start : Expr
+  /-- The object that the method changes. -/
+  own : Option Own
+  /-- What the call returns. Until the first path ends this is unknown, and nothing is proved. -/
+  outcomes : Option Outcomes
+  /-- A variable for the function being defined. -/
+  self : Expr
+
+/-- What the run of one method found out so far. -/
+structure Findings where
+  /-- The outcomes that a path had, when they are not the expected ones. -/
+  wanted : Option Outcomes := none
+  /-- The path stopped at a call of the method itself, before anything is known about its result. -/
+  recursion : Bool := false
+  /-- The method calls itself, so the run needs the induction hypothesis. -/
+  recursive : Bool := false
+  /-- The method needs a tidy heap with room for this many objects. -/
+  memory : Option Nat := none
+  /-- The method changes its object. -/
+  changes : Bool := false
+  steps : Nat := 0
+
+structure RunState where
+  /-- `relationFuel world` and the proof of its value, shared by every dispatch. -/
+  fuel : Expr × Expr
+  summaries : Array Summary := #[]
+  /-- Calls that cannot be summarized. -/
+  failed : Std.HashSet Expr := {}
+  active : List Pattern := []
+  /-- A method that is being summarized further out was called. -/
+  mutual_ : Bool := false
+  /-- How many theorems about calls were tried, for their names. -/
+  tried : Nat := 0
+  /-- About the method that is being summarized. -/
+  now : Findings := {}
+
+abbrev X := StateRefT RunState M
+
+/-- The most machine steps in one method, without the calls in it that have their own theorem. -/
+def stepsPerMethod : Nat := 3000
+
+def nanDecls : Array (Name × Expr) := #[(`choice, mkConst ``NaNChoice), (`negative, mkConst ``Bool)]
+
+private def identityReason := "the view does not determine object identity: distinct mutable objects can have the same view"
+
+def listTy (α : Expr) : Expr := mkApp (mkConst ``List [0]) α
+def pairTy (α β : Expr) : Expr := mkApp2 (mkConst ``Prod [0, 0]) α β
+def aroundDecls : Array (Name × Expr) :=
+  let nat := mkConst ``Nat
+  #[(`rest, listTy (mkConst ``Frame)), (`exceptions, listTy (mkConst ``Val)), (`scope, mkConst ``Val),
+    (`sites, listTy (listTy (pairTy nat nat))), (`nextTVar, nat), (`bindings, listTy (pairTy nat nat))]
+
+/-- The start of a call `call` on `heap`, with variables around it. -/
+def startE (world config heap call : Expr) (around : Array Expr) : Expr :=
+  mkAppN (mkConst ``State.mk) #[world, config, heap, around[0]!, around[1]!, around[2]!, call, around[3]!, around[4]!, around[5]!]
+
+/-- `Ends world config (fun around => s) post` -/
+def endsE (world config : Expr) (around : Array Expr) (s post : Expr) : MetaM Expr := do
+  return mkApp4 (mkConst ``Ends) world config (← mkLambdaFVars around s) post
+
+def Run.post (g : Run) (out : Expr) : MetaM Expr := do
+  let some o := g.outcomes | throwError "outcomes unknown"
+  o.post g.world g.start out g.own
+
+/-- What a result `out` at state `s` claims. -/
+def Run.claim (g : Run) (s out : Expr) : MetaM Expr := do endsE g.world g.config g.around s (← g.post out)
+
+/-- Only a decoded float may leave the scope of its existential bits. Keep the bits in the
+machine state and transport the result along the decoding equality. -/
+def decodedResult (g : Run) (s : Expr) (r : Res) (facts : Array Expr) : MetaM Res := do
+  let mut r := r
+  for h in facts do
+    let some (ty, lhs, rhs) := (← inferType h).eq? | continue
+    unless lhs.isAppOf ``read64 || lhs.isAppOf ``read32 do continue
+    let put (x : Expr) := r.out.replace fun a => if a == lhs then some x else none
+    let out := put rhs
+    if out == r.out then continue
+    let P ← withLocalDeclD `x ty fun x => do mkLambdaFVars #[x] (← g.claim s (put x))
+    r := { out, proof := ← mkEqMP (← mkCongrArg P h) r.proof }
+  return r
+
+inductive Evaluated where
+  /-- A normal form, and a proof of equality. -/
+  | done (t proof : Expr)
+  /-- Stuck on the marked comparison `d`. -/
+  | branch (t proof d : Expr)
+  /-- Stuck on the constructor of the variable `x`. -/
+  | variable (x : Expr)
+  /-- Stuck on an object that has a view. -/
+  | object (v : Viewed)
+
+/-- If `e` is stuck on a read from the heap: the read, and a function that takes a value `v` and
+a proof of `read = v` to the term with `v` in its place, and a proof that this is equal to `e`. -/
+partial def stuckRead? (e : Expr) : MetaM (Option (Expr × (Expr → Expr → MetaM (Expr × Expr)))) := do
+  if isHeapRead e then return some (e, fun v h => return (v, h))
+  let e ← kw e
+  match e.getAppFn with
+  | .proj n i s =>
+    let some (read, value) ← stuckRead? s | return none
+    return some (read, fun v h => do
+      let (s', hs) ← value v h
+      let F ← withLocalDeclD `x (← inferType s) fun x => mkLambdaFVars #[x] (mkAppN (.proj n i x) e.getAppArgs)
+      return (F.beta #[s'], ← mkCongrArg F hs))
+  | fn@(.const c _) =>
+    let some (.recInfo r) := (← getEnv).find? c | return none
+    let args := e.getAppArgs
+    let i := r.getMajorIdx
+    let some major := args[i]? | return none
+    let some (read, value) ← stuckRead? major.headBeta | return none
+    return some (read, fun v h => do
+      let (major', hm) ← value v h
+      along fn args i major major' hm)
+  | _ => return none
+where
+  /-- `fn args` with `major'` as argument `i`, by `hm : major = major'`. Arguments after it can be
+  functions of a proof about `major`; they get that proof back from one about `major'`. -/
+  along (fn : Expr) (args : Array Expr) (i : Nat) (major major' hm : Expr) : MetaM (Expr × Expr) := do
+    let head (m : Expr) := mkAppN fn (args[:i].toArray.push m)
+    let extra := args[i+1:].toArray
+    let ty ← inferType major
+    -- `fn args` for `m`, given `e : major = m`.
+    let at_ (m e : Expr) : MetaM Expr := do
+      let mut f := head m
+      for x in extra do
+        let .forallE _ d _ _ ← whnf (← inferType f) | throwError "not a function"
+        let x' ← match ← whnfR d with
+          | .forallE n p _ _ => do
+            if (← isProp p) && !(← sameType p x) then
+              let back ← withLocalDeclD `m ty fun m => do
+                let .forallE _ d _ _ ← whnf (← inferType (head m)) | throwError "not a function"
+                mkLambdaFVars #[m] (← whnfR d).bindingDomain!
+              withLocalDeclD n p fun h => do
+                mkLambdaFVars #[h] (x.beta #[← mkEqMPR (← mkCongrArg back e) h])
+            else pure x
+          | _ => pure x
+        f := mkApp f x'
+      return f
+    let motive ← withLocalDeclD `m ty fun m => do
+      withLocalDeclD `e (← mkEq major m) fun e => do
+        mkLambdaFVars #[m, e] (← mkEq (mkAppN (head major) extra) (← at_ m e))
+    let result ← at_ major' hm
+    let refl ← mkEqRefl (mkAppN (head major) extra)
+    -- Only the kernel can see that `refl` has the type it needs here.
+    return (result, mkAppN (mkConst ``Eq.rec [0, ← getLevel ty]) #[ty, major, motive, refl, major', hm])
+  sameType (p x : Expr) : MetaM Bool := do
+    let .forallE _ d _ _ ← whnfR (← inferType x) | return true
+    return d == p
+
+/-- The term whose constructor `e` waits for. -/
+partial def stuckOn (e : Expr) : MetaM Expr := do
+  let e ← kw e
+  match e.getAppFn with
+  | .proj _ _ s => stuckOn s
+  | .const c _ =>
+    let some (.recInfo r) := (← getEnv).find? c | return e
+    let some major := e.getAppArgs[r.getMajorIdx]? | return e
+    stuckOn major
+  | _ => return e
+
+def sameE (a b : Expr) : MetaM Bool := do
+  return a == b || (Kernel.isDefEq (← getEnv) (← getLCtx) a b) matches .ok true
+
+/-- The variable whose constructor determines `e`, which is stuck, if a view covers it. -/
+def splittable? (c : Point) (e : Expr) : MetaM (Option Expr) := do
+  let b ← stuckOn e
+  unless b.isFVar do return none
+  if (← viewOf? (← inferType b)).isSome then return some b
+  let ty ← whnfR (← inferType b)
+  if ty.isAppOf ``Array then
+    -- The unknown fields of an object that has a view.
+    for r in c.reads do
+      if r.obj.getAppArgs[1]? == some b then
+        for v in c.views do
+          if v.addr == r.addr then
+            if v.tree.isFVar then return some v.tree
+            throwError "it looks inside an object that a call returned"
+  if ty.isAppOf ``Option || ty.isConstOf ``Val then
+    throwError "it reads a field that the view leaves open"
+  return none
+
+/-- Evaluate `e : ty` with what is known about the heap. -/
+partial def evaluate (c : Point) (ty e : Expr) : X Evaluated := go e (rflE ty e)
+where
+  go (e' proof : Expr) : X Evaluated := do
+    let (t, atom) ← (nf ty e').run none
+    let some d := atom | return .done t proof
+    let some part := (t.find? fun e => (stuck? e).isSome).bind stuck? | throwError "nothing is stuck"
+    if let some (read, value) ← stuckRead? (part.replace marked?) then
+      let #[_, _, _, _, _, heap, a] := read.getAppArgs | throwError "not a read"
+      unless ← sameE heap c.heap do throwError "it reads a heap that is not the current one:{indentExpr heap}"
+      let some r ← c.reads.findM? (sameE ·.addr a) | do
+        let some v ← c.views.findM? (sameE ·.addr a) | throwError "it reads an object that nothing is known about:{indentExpr a}"
+        return .object v
+      let (part', h) ← value (mkApp2 (mkConst ``Option.some [0]) objectTy r.obj) (c.readNow r)
+      let F ← withLocalDeclD `x (← inferType part) fun x => do
+        mkLambdaFVars #[x] (t.replace fun e => if (stuck? e).isSome then some x else none)
+      let e'' := F.beta #[part']
+      let h ← mkCongrArg F h
+      return ← go e'' (transE ty e t e'' proof h)
+    if let some x ← splittable? c d then return .variable x
+    let dty ← whnfR (← inferType d)
+    if dty.isAppOf ``Decidable || dty.isConstOf ``Bool then return .branch t proof d
+    throwError "it depends on more than numbers and the shape of objects:{indentExpr (← stuckOn d)}"
+
+/-- Prove `a < b`, `a ≤ b` or `a ≠ b` for addresses and heap sizes. -/
+def bySizes? (c : Point) (goal : Expr) : MetaM (Option Expr) := do
+  let g ← mkFreshExprMVar goal
+  try
+    let some g' ← g.mvarId!.falseOrByContra | return some (← instantiateMVars g)
+    g'.withContext do Lean.Elab.Tactic.Omega.omega (c.sizes.toList ++ (← getLocalHyps).toList) g' {}
+    return some (← instantiateMVars g)
+  catch _ => return none
+
+def mkNotMem (x s : Expr) : MetaM Expr := return mkApp (mkConst ``Not) (← mkAppM ``Membership.mem #[s, x])
+
+/-- `v` on the heap `new`, where its parts `s` are the same by `same`; `h` says that it has these parts. -/
+def _root_.J2L.Import.Viewed.framed (v : Viewed) (new same s h : Expr) : Viewed :=
+  let h := mkAppN (mkConst v.view.frame) #[v.heap, new, v.addr, v.tree, s, same, h]
+  { v with heap := new, proof := mkAppN (mkConst v.view.forget) #[new, v.addr, v.tree, s, h], own := some (s, h) }
+
+/-- `heap` is now `new`, which has `obj` at `b` and is otherwise the same. Keep what is not
+about the object at `b`. -/
+def Point.written (c : Point) (new b obj hb others tidy size : Expr) : MetaM Point := do
+  let mut older := #[]
+  let mut sizes := c.sizes ++ #[← mkAppM ``lt_size #[hb], size]
+  for (h, e) in c.older do
+    let some before ← bySizes? c (← mkAppM ``LE.le #[← mkAppM ``Array.size #[h], b]) | continue
+    older := older.push (h, mkAppN (mkConst ``grown_written) #[c.world, h, c.heap, new, b, e, before, others, tidy])
+  let kept (h : Expr) : Bool := older.any (·.1 == h)
+  let mut reads := #[{ heap := new, addr := b, obj, proof := hb }]
+  for r in c.reads do
+    if r.addr == b then continue
+    if kept r.heap then reads := reads.push r; continue
+    let goal ← mkAppM ``Ne #[r.addr, b]
+    let some ne := (← bySizes? c goal) <|> (← setFact? c.parts goal) | continue
+    reads := reads.push { r with heap := new, proof := mkAppN (mkConst ``kept_written) #[c.heap, new, r.addr, b, r.obj, others, c.readNow r, ne] }
+  let mut views := #[]
+  for v in c.views do
+    if kept v.heap then views := views.push v; continue
+    let some (s, h) := v.own | continue
+    let some apart ← setFact? c.parts (← mkNotMem b s) | continue
+    views := views.push (v.framed new (mkAppN (mkConst ``apart_write) #[c.heap, new, b, s, others, apart]) s h)
+  let changed ← c.changed.bindM fun h => do
+    let s := (← inferType h).appArg!
+    let some mem ← setFact? c.parts (← mkAppM ``Membership.mem #[s, b]) | return none
+    return some (mkAppN (mkConst ``Heap.Changed.write) #[c.world, (← inferType h).getAppArgs[1]!, c.heap, new, s, b, h, mem, others, tidy, size])
+  return { c with heap := new, older := older.push (new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new), sizes, reads, views, changed
+                  tidy := c.tidy.map fun t => mkApp tidy t }
+
+/-- `heap` is now `new`, after a call that changed only the objects at `s`, by `h`. -/
+def Point.called (c : Point) (new s h : Expr) : MetaM Point := do
+  let reads ← c.reads.filterMapM fun r => do
+    let some apart ← setFact? c.parts (← mkNotMem r.addr s) | return none
+    return some { r with heap := new, proof := mkAppN (mkConst ``kept_call) #[c.world, c.heap, new, s, r.addr, r.obj, h, apart, c.readNow r] }
+  let views ← c.views.filterMapM fun v => do
+    let some (s', h') := v.own | return none
+    let disjoint ← withLocalDeclD `x (mkConst ``Nat) fun x => do
+      mkForallFVars #[x] (← mkArrow (← mkAppM ``Membership.mem #[s', x]) (← mkNotMem x s))
+    let some apart ← setFact? c.parts disjoint | return none
+    return some (v.framed new (mkAppN (mkConst ``apart_call) #[c.world, c.heap, new, s', s, h, apart]) s' h')
+  let changed ← c.changed.bindM fun p => do
+    let all := (← inferType p).appArg!
+    let sub ← withLocalDeclD `x (mkConst ``Nat) fun x => do
+      mkForallFVars #[x] (← mkArrow (← mkAppM ``Membership.mem #[s, x]) (← mkAppM ``Membership.mem #[all, x]))
+    let some sub ← setFact? c.parts sub | return none
+    return some (mkAppN (mkConst ``Heap.Changed.call) #[c.world, (← inferType p).getAppArgs[1]!, c.heap, new, all, s, p, sub, h])
+  let size := mkAppN (mkConst ``Heap.Changed.size) #[c.world, c.heap, new, s, h]
+  return { c with heap := new, older := #[(new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new)], reads, views, changed, sizes := c.sizes.push size
+                  tidy := c.tidy.map fun t => mkAppN (mkConst ``Heap.Changed.tidy) #[c.world, c.heap, new, s, h, t] }
+
+def sizeOfE (e : Expr) : MetaM Expr := mkAppM ``SizeOf.sizeOf #[e]
+
+/-- What gets smaller from call to call: the sizes of the values that objects stand for. -/
+def measure (p : Pattern) (ps : Array Expr) : MetaM (Option Expr) := do
+  let mut sum := none
+  for x in ps, (_, ty) in p.params do
+    if (← viewOf? ty).isSome then
+      let s ← sizeOfE x
+      sum := some (← match sum with | none => pure s | some t => mkAppM ``HAdd.hAdd #[t, s])
+  return sum
+
+/-- Equations for the sizes of the constructor applications in `es`. -/
+partial def sizeEquations (e : Expr) : MetaM (Array Expr) := do
+  let .const n _ := e.getAppFn | return #[]
+  let some (.ctorInfo _) := (← getEnv).find? n | return #[]
+  let spec := n ++ `sizeOf_spec
+  unless (← getEnv).contains spec do return #[]
+  let args := e.getAppArgs
+  return #[← mkAppM spec args] ++ (← args.mapM sizeEquations).flatten
+
+/-- The name of the address of object `i` of `n`. -/
+def addressName (n i : Nat) : Name := if n == 1 then `a else Name.mkSimple s!"a{i+1}"
+
+/-- The number of variables and hypotheses in the theorem for `p`. -/
+def Pattern.arity (p : Pattern) (o : Outcomes) : Nat :=
+  p.params.size + 1 + 2 * (p.objects.size + p.floats.size) + (if o.memory.isSome then 2 else 0) +
+    (if o.returned matches .update _ then 2 else 0)
+
+/-- The list `s` of the addresses of the object's parts, and `h : Owns heap a tree s`. -/
+def Pattern.withParts {n : Type → Type} [Monad n] [MonadControlT MetaM n] [MonadLiftT MetaM n] {α : Type}
+    (p : Pattern) (heap : Expr) (addrs ps : Array Expr) (k : Expr → Expr → n α) : n α := do
+  let #[(v, tree)] := p.objects | (throwError "it changes one of several objects, which is not supported yet" : MetaM _)
+  withLocalDeclD `parts (mkApp (mkConst ``List [0]) (mkConst ``Nat)) fun s =>
+    withLocalDeclD `owns (mkAppN (mkConst v.owns) #[heap, addrs[0]!, tree.beta ps, s]) fun h => k s h
+
+/-- The type of the theorem for `p` about results `value ps`, for all parameters. With `less`,
+only for smaller ones: the induction hypothesis. -/
+def Pattern.theorem_ (p : Pattern) (world config : Expr) (o : Outcomes) (value : Array Expr → MetaM Expr) (less : Option Expr := none) : MetaM Expr := do
+  withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => p.withFloats ps fun raw decoded => do
+    let n := p.objects.size
+    withLocalDeclsDND ((Array.range n).map fun i => (addressName n i, mkConst ``Nat)) fun addrs => do
+      let hyps := (p.objects.zip addrs).mapIdx fun i ((v, tree), a) =>
+        (if n == 1 then `h else Name.mkSimple s!"h{i+1}", mkApp3 (mkConst v.at_) heap a (tree.beta ps))
+      let hyps ← match o.memory with
+        | none => pure hyps
+        | some k => pure (hyps ++ #[(`tidy, tidyE world heap), (`room, ← roomE heap k)])
+      let less ← do
+        let some m := less | pure #[]
+        let some m' ← measure p ps | throwError "it calls itself, and none of its arguments is an object with a view"
+        pure #[(`less, ← mkAppM ``LT.lt #[m', m])]
+      let finish (hs : Array Expr) (own : Option Own) : MetaM Expr := withLocalDeclsDND less fun less => do
+        withLocalDeclsDND aroundDecls fun around => do
+          let claim ← endsE world config around (startE world config heap (p.call ps addrs raw) around) (← o.post world heap (← value ps) own)
+          mkForallFVars (ps ++ #[heap] ++ addrs ++ raw ++ decoded ++ hs ++ less) claim
+      withLocalDeclsDND hyps fun hs => do
+        unless o.returned matches .update _ do return ← finish hs none
+        p.withParts heap addrs ps fun s h => finish (hs ++ #[s, h]) (some (addrs[0]!, s))
+
+/-- How a call fits a pattern: its parameters, its objects, and proofs `actual = stored` for
+payloads that are not literally the stored form of a parameter. -/
+structure Fit where
+  params : Array Expr
+  objects : Array Viewed
+  floats : Array Expr
+  /-- The call with its payloads replaced, and a proof that it is the same. -/
+  call : Expr
+  same : Option Expr
+
+/-- A payload as a number of type `ty`, with a proof if both are not the same by evaluation. -/
+def asNumber (ty : Ty) (b : Expr) : MetaM (Expr × Option Expr) := do
+  let (x, h) ← lift ty [] b
+  if ← sameE b (ty.stored x) then return (x, none)
+  return (x, some h)
+
+/-- Does this call belong to `p`? -/
+def Pattern.fit? (p : Pattern) (c : Point) (shape : Expr) (items : Array Item) : MetaM (Option Fit) := do
+  unless p.shape == shape && p.slots.size == items.size do return none
+  for s in p.slots, i in items do
+    if let (.fixed b, .payload _ _ b') := (s, i) then unless b == b' do return none
+  let mut found : Array (Option Expr) := p.params.map fun _ => none
+  let mut objects := #[]
+  let mut bits := #[]
+  let mut raw := #[]
+  let mut decoded := #[]
+  let mut proofs : Array (Nat × Expr) := #[]
+  for s in p.slots, i in items, k in [0:items.size] do
+    match s, i with
+    | .fixed b, _ => bits := bits.push b
+    | .bits i, .payload _ _ b =>
+      found := found.set! i (some b); bits := bits.push b
+    | .number ty i, .payload _ _ b =>
+      if (encoding? ty).isSome then
+        let (x, h) ← lift ty [] b
+        found := found.set! i (some x)
+        bits := bits.push b
+        raw := raw.push b
+        decoded := decoded.push h
+        continue
+      let (x, h) ← asNumber ty b
+      if let some h := h then proofs := proofs.push (k, h)
+      found := found.set! i (some x); bits := bits.push (ty.stored x)
+    | .object view tree, .address a =>
+      let some v := c.views.find? fun v => v.addr == a && v.view == view | return none
+      -- The tree is one parameter, or constructors applied to parameters.
+      let (xs, _, body) ← lambdaMetaTelescope tree
+      unless ← isDefEq body v.tree do return none
+      for x in xs, i in [0:xs.size] do
+        let x' ← instantiateMVars x
+        unless x'.isMVar do found := found.set! i (some x')
+      objects := objects.push v; bits := bits.push a
+    | _, _ => return none
+  let some params := found.mapM id | return none
+  let mut same := none
+  let mut actual := items.map fun | .payload _ _ b => b | .address a => a
+  for (k, h) in proofs do
+    -- Replace one payload at a time.
+    let b := actual[k]!
+    let F ← withLocalDeclD `b (← inferType b) fun x => mkLambdaFVars #[x] (fillCall shape (actual.set! k x))
+    let step ← mkCongrArg F h
+    same := some (← match same with | none => pure step | some h' => mkEqTrans h' step)
+    actual := actual.set! k bits[k]!
+  return some { params, objects, floats := raw ++ decoded, call := fillCall shape bits, same }
+
+/-- The pattern of a call. A general one has a parameter for each number and each object; a
+special one keeps numbers that are known, and what is known about the shape of the objects. -/
+def Pattern.of? (world : Expr) (c : Point) (general : Bool) (shape : Expr) (items : Array Item) : MetaM (Option Pattern) := do
+  let mut params : Array (Name × Expr) := #[]
+  let mut slots := #[]
+  let mut trees : Array (View × Expr × Nat) := #[]
+  let name (i : Nat) := Name.mkSimple s!"x{i+1}"
+  for i in items do
+    match i with
+    | .payload t n b =>
+      if closed b && !general then slots := slots.push (.fixed b); continue
+      match ← tyFor? world t with
+      | some ty => slots := slots.push (.number ty params.size); params := params.push (name params.size, ty.E)
+      | none => slots := slots.push (.bits params.size); params := params.push (name params.size, mkApp (mkConst ``BitVec) n)
+    | .address a =>
+      let some v := c.views.find? (·.addr == a) | return none
+      let mut fields := #[mkConst v.view.type]
+      let mut tree := none
+      unless general do
+        if let some (ctor, args) ← isCtorApp? v.tree then
+          fields ← args.mapM fun x => inferType x
+          tree := some (mkConst ctor.name)
+      trees := trees.push (v.view, tree.getD (.lam `t fields[0]! (.bvar 0) .default), params.size)
+      slots := slots.push (.object v.view default)
+      for f in fields do params := params.push (name params.size, f)
+  -- Trees as functions of all parameters.
+  let mut k := 0
+  for i in [0:slots.size] do
+    if let .object v _ := slots[i]! then
+      let (_, tree, first) := trees[k]!
+      let arity ← if tree.isLambda then pure 1 else pure (← inferType tree).getNumHeadForalls
+      let tree ← withLocalDeclsDND params fun ps => do mkLambdaFVars ps (tree.beta ps[first:first+arity].toArray)
+      slots := slots.set! i (.object v tree)
+      k := k + 1
+  return some { shape, slots, params }
+
+def Pattern.key (p : Pattern) : Expr :=
+  mkAppN p.shape (p.slots.map fun
+    | .fixed b => b
+    | .object _ tree => tree
+    | _ => mkConst `parameter)
+
+/-- What the value of a result depends on first. -/
+inductive Form where
+  | plain
+  | cond (q : Expr)
+  /-- The constructor of a variable. -/
+  | splits (x : Expr)
+
+/-- `z` with its closed numbers and Booleans evaluated. -/
+def tidy (z : Expr) : X Expr := do
+  Meta.transform z (pre := fun e => do
+    if e.hasFVar || e.hasLooseBVars || e.isLit || e.isLambda || e.isSort then return .continue
+    if e.isAppOfArity ``OfNat.ofNat 3 || e.isAppOfArity ``Neg.neg 3 then return .continue
+    let ty ← whnfR (← inferType e)
+    if ty.isConstOf ``Bool then return .done (← kw e)
+    if let some p := prims.find? fun p => ty.isConstOf p.type then
+      if e.isConst then return .done e
+      let .lit (.natVal v) ← kw (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit p.width) (p.toBV e)) | return .continue
+      return .done (← numeral p (if p.signed then (BitVec.ofNat p.width v).toInt else v))
+    return .continue)
+
+/-- Evaluate the result `z` of a call as far as it helps the reader. -/
+partial def headForm (z : Expr) : X (Expr × Form) := do
+  let z ← tidy z.headBeta
+  let ty ← whnfR (← inferType z)
+  if closed z && !ty.isAppOf ``Except then return (z, .plain)
+  match z.getAppFnArgs with
+  | (``ite, #[_, q, inst, a, b]) =>
+    if closed inst then
+      match (← kw inst).getAppFnArgs with
+      | (``Decidable.isTrue, _) => return ← headForm a
+      | (``Decidable.isFalse, _) => return ← headForm b
+      | _ => pure ()
+    return (z, .cond q)
+  | _ =>
+    if let some m ← matchMatcherApp? z then
+      let z' ← whnfCore z
+      if z' != z then return ← headForm z'
+      for x in m.discrs do
+        if x.isFVar && (← viewOf? (← inferType x)).isSome then return (z, .splits x)
+      return (z, .plain)
+    let .const n _ := z.getAppFn | return (z, .plain)
+    if (← isRecursiveDefinition n) || (((← getEnv).find? n) matches some (.ctorInfo _)) then return (z, .plain)
+    let some z' ← unfoldDefinition? z | return (z, .plain)
+    let (z', form) ← headForm z'
+    if ty.isAppOf ``Except || closed z' || form matches .splits _ then return (z', form)
+    return (z, .plain)
+
+/-- The name of the Julia function that a call with this shape calls, as part of a Lean name. -/
+def calleeName (world shape : Expr) : MetaM String := do
+  let unnamed := "call"
+  let (``Control.call, #[f, _]) := shape.getAppFnArgs | return unnamed
+  let (``Val.struct_, #[type, _]) := f.getAppFnArgs | return unnamed
+  let (``JType.dt, #[n, _]) := type.getAppFnArgs | return unnamed
+  let typename ← mkAppM ``GetElem?.getElem? #[mkApp (mkConst ``World.typenames) world, n]
+  let some name ← evalString? (← mkAppM ``Option.map #[mkConst ``TypeNameDef.name, typename]) | return unnamed
+  -- `Base.#promote`, `Main.##count_nodes#16`
+  let parts := ((name.splitOn ".").getLast!.splitOn "#").filter fun s => !s.isEmpty && !s.isNat
+  return (parts.head?.getD unnamed)
+
+/-- Define a function by recursion on a value with a view. -/
+def defineRecursive (name : Name) (type value : Expr) : MetaM Unit := do
+  Term.TermElabM.run' do
+    addPreDefinitions (← getLCtx, ← getLocalInstances) #[
+      { ref := .missing, kind := .def, levelParams := [], modifiers := {}, declName := name, binders := .missing, type, value, termination := .none }]
+
+initialize registerTraceClass `julia.summary
+
+/-- `match x with ...` for a value with a view; `alternatives` has one function per constructor. -/
+def matchE (v : View) (R x : Expr) (alternatives : Array Expr) : MetaM Expr := do
+  let some value := (← getConstInfo v.cases).value? | throwError "`{v.cases}` has no value"
+  Core.betaReduce (value.beta (#[R, x] ++ alternatives))
+
+/-- Record what a path returned and stop, if that is not what was expected. -/
+def expect (g : Run) (o : Outcomes) : X Outcomes := do
+  let joined ← match g.outcomes with
+    | none => pure o
+    | some e =>
+      let some j := e.join o | throwError "it returns different types on different paths"
+      if j.throws == e.throws && j.allocates == e.allocates && j.count == e.count then return e
+      pure j
+  modify fun s => { s with now.wanted := some joined }
+  throwError "outcomes found"
+
+def leafHeap (g : Run) (c : Point) (o : Outcomes) : X Expr := do
+  if o.returned matches .update _ then
+    let some h := c.changed | throwError "it changes an object that is not a part of its argument"
+    return h
+  if o.allocates then
+    let some e := c.grown? g.start | do
+      modify fun s => { s with now.changes := true }
+      throwError "it changes an object that existed before the call, and does more than return nothing"
+    let some n := o.count | return e
+    let some h ← bySizes? c (natLe (heapSize c.heap) (natAdd (heapSize g.start) (mkNatLit n))) | throwError "cannot count the new objects"
+    return ← mkAppM ``And.intro #[e, h]
+  return rflE heapTy c.heap
+
+/-- What is known, for `assemble`. -/
+def Point.found (c : Point) : Found where
+  reads := c.reads.map fun r => { r with heap := c.heap, proof := c.readNow r }
+  views := c.views.map fun v => { v with heap := c.heap, proof := c.viewNow v }
+  others := c.parts
+
+/-- Normal form of an object that has holes. -/
+def objectNf (cfg : Cfg) (e : Expr) : MetaM Expr := do
+  let e ← instantiateMVars e
+  let holes := (← getMVars e).map Expr.mvar
+  let decls ← holes.mapM fun h => return (`hole, ← inferType h)
+  withLocalDeclsDND decls fun xs => do
+    let e := e.replace fun e => (holes.idxOf? e).map (xs[·]!)
+    let e ← (((nf objectTy e).run' none).run cfg).run' {}
+    return e.replaceFVars xs holes
+
+/-- The value that the object at `a` stands for. -/
+def viewed? (c : Point) (a : Expr) : X (Option Viewed) := do
+  if let some v := c.views.find? (·.addr == a) then return some { v with heap := c.heap, proof := c.viewNow v }
+  let some r := c.reads.find? (·.addr == a) | return none
+  let env ← getEnv
+  let views := (juliaViews.getState env).toList.map (·.2)
+  let cfg ← readThe Cfg
+  for v in views do
+    let state ← (Meta.saveState : MetaM _)
+    let hole ← mkFreshExprMVar (mkConst v.type)
+    if let some proof ← assemble views c.found (objectNf cfg) (mkApp3 (mkConst v.at_) c.heap r.addr hole) then
+      let tree ← instantiateMVars hole
+      unless tree.hasExprMVar do
+        return some { heap := c.heap, addr := a, tree, proof := ← instantiateMVars proof, view := v }
+    (state.restore : MetaM _)
+  return none
+
+/-- Does `q` mention an address or a heap? -/
+def aboutAddresses (q : Expr) : MetaM Bool := do
+  (collectFVars {} q).fvarIds.anyM fun x => do
+    let ty ← x.getType
+    return ty.isConstOf ``Nat || ty.isConstOf ``Heap
+
+/-- For a call that changes its object: the object's parts, and a proof that these are all. -/
+def parts (o : Outcomes) (fit : Fit) : X (Array Expr) := do
+  unless o.returned matches .update _ do return #[]
+  let some (s, h) := fit.objects[0]!.own | do
+    modify fun s => { s with now.changes := true }
+    throwError "it changes an object that existed before the call, and does more than return nothing"
+  return #[s, h]
+
+/-- Proofs that the heap is tidy and has room for `k` more objects. -/
+def memory (c : Point) (k : Nat) : X (Array Expr) := do
+  let some before := c.count | throwError "how much memory it allocates depends on its arguments"
+  if let some tidy := c.tidy then
+    if let some room ← bySizes? c (← roomE c.heap k) then return #[tidy, room]
+  modify fun s => { s with now.memory := some (before + k) }
+  throwError "it needs room on the heap"
+
+mutual
+
+/-- Run from the normal-form state `s`. The result's proof is about `s`. -/
+partial def go (g : Run) (c : Point) (s : Expr) : X Res := do
+  let a := s.getAppArgs
+  let control := a[6]!
+  let back := a[3]! == g.around[0]!
+  match control.getAppFnArgs with
+  | (``Control.finished, #[o]) =>
+    match o.getAppFnArgs with
+    | (``Outcome.gap, #[why]) => refuse s m!"it needs something julia2lean does not model: {← evalString why}"
+    | (``Outcome.ub, #[why]) => refuse s m!"it can reach undefined behaviour: {← evalString why}"
+    | _ => throwError "a call ended the machine"
+  | (``Control.returning, #[v]) => if back then return ← returned g c s v
+  | (``Control.unwinding, #[e]) => if back then return ← threw g c s e
+  | (``Control.call, #[f, args]) =>
+    -- With no frame of its own, this is the call that the theorem is about.
+    if !f.isAppOf ``Val.builtin then return ← if back then enter g c s else call g c s
+    let op := f.appArg!
+    if op.isConstOf ``Builtin.muladd_float then
+      refuse s "Julia may fuse muladd or round twice at each call site; the import has no fixed rounding rule"
+    if let some (t, pf) ← floatStep? s op args then return ← next g c s t pf
+    if op.isConstOf ``Builtin.memorynew then
+      if let some r ← emptyMemory? g c s then return r
+    if op.isConstOf ``Builtin._apply_iterate then
+      if let some r ← splat? g c s then return r
+    if !special.contains op.constName! then
+      let ty := mkApp (mkConst ``Result) (mkConst ``BuiltinAction)
+      let siteTy := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Nat) (mkConst ``Nat)
+      let e := mkAppN (mkConst ``builtin) #[a[0]!, a[2]!, a[1]!, op, args, mkApp (mkConst ``List.nil [0]) siteTy]
+      return ← resolve g c s ty e fun c r h => do
+        let (t, pf) ← builtinStep s op args r h
+        next g c s t pf
+  | _ => pure ()
+  resolve g c s stateTy (runE 1 s) fun c t pf => next g c s t pf
+
+/-- `f(args...)` where an argument is an array. -/
+partial def splat? (g : Run) (c : Point) (s : Expr) : X (Option Res) := do
+  let a := s.getAppArgs
+  let some (_, iterate :: f :: args) := a[6]!.appArg!.listLit? | return none
+  unless args.any (·.isAppOfArity ``Val.obj 1) do return none
+  let val := mkConst ``Val
+  let resultTy := mkApp (mkConst ``Result) (mkApp (mkConst ``Option [0]) (listTy val))
+  let direct (x : Expr) : X (Option (Expr × Expr)) := do
+    if let (``Val.obj, #[p]) := x.getAppFnArgs then return ← emptyArray? c p
+    let e := mkApp4 (mkConst ``splatDirect) g.world c.heap a[1]! x
+    let (r, stuck) ← (nf resultTy e).run none
+    let (``Result.ok, #[_, xs]) := r.getAppFnArgs | return none
+    let (``Option.some, #[_, xs]) := xs.getAppFnArgs | return none
+    if stuck.isSome then return none
+    return some (xs, rflE resultTy r)
+  let nil := mkApp (mkConst ``List.nil [0]) val
+  let mut out := nil
+  let mut rest := nil
+  let mut proof := none
+  for x in args.reverse do
+    let some (xs, h) ← direct x | return none
+    let h' ← match proof with
+      | some h => pure h
+      | none => do
+        let ty ← inferType (mkApp4 (mkConst ``splitApply) g.world c.heap a[1]! nil)
+        pure (rflE ty (← kw (mkApp4 (mkConst ``splitApply) g.world c.heap a[1]! nil)))
+    proof := some (mkAppN (mkConst ``splitApply_cons) #[g.world, c.heap, a[1]!, x, rest, xs, out, h, h'])
+    out := ← (nf (listTy val) (← mkAppM ``HAppend.hAppend #[xs, out])).run' none
+    rest := mkApp3 (mkConst ``List.cons [0]) val x rest
+  let some h := proof | return none
+  let t := mkAppN s.getAppFn (a.set! 6 (mkApp2 (mkConst ``Control.call) f out))
+  let step := mkAppN (mkConst ``step_apply) (a[:6].toArray ++ #[iterate, f, rest, out] ++ a[7:].toArray ++ #[h])
+  return some (← next g c s t step)
+
+/-- The array at `p` is empty: `splatDirect world heap config (.obj p) = .ok (some [])`, with a proof. -/
+partial def emptyArray? (c : Point) (p : Expr) : X (Option (Expr × Expr)) := do
+  let some r := c.reads.find? (·.addr == p) | return none
+  let (``HeapObject.mk, #[ty, fields, _, _]) := r.obj.getAppFnArgs | return none
+  let (``JType.dt, #[n, ps]) := ty.getAppFnArgs | return none
+  let some (_, [ref, dims]) := fields.appArg!.listLit? | return none
+  let (``Option.some, #[_, ref]) := ref.getAppFnArgs | return none
+  let (``Option.some, #[_, dims]) := dims.getAppFnArgs | return none
+  let (``Val.struct_, #[rty, ref]) := ref.getAppFnArgs | return none
+  let (``Val.struct_, #[tt, dims]) := dims.getAppFnArgs | return none
+  let (``JType.dt, #[rn, rs]) := rty.getAppFnArgs | return none
+  let some (_, [ptr, mem]) := ref.listLit? | return none
+  let some (_, [dim]) := dims.listLit? | return none
+  let (``Val.bits, #[pt, _, _]) := ptr.getAppFnArgs | return none
+  let (``Val.bits, #[it, _, size]) := dim.getAppFnArgs | return none
+  let (``Val.obj, #[a]) := mem.getAppFnArgs | return none
+  unless closed size do return none
+  unless (← kw (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) size)) == .lit (.natVal 0) do return none
+  let some m := c.reads.find? (·.addr == a) | return none
+  let (``HeapObject.mk, #[mty, mfields, data, _]) := m.obj.getAppFnArgs | return none
+  let (``JType.dt, #[k, qs]) := mty.getAppFnArgs | return none
+  let (``Option.some, #[_, md]) := data.getAppFnArgs | return none
+  let need ← memory c 0
+  let fits ← mkAppM ``LT.lt #[natAdd a (mkNatLit 1), ← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 21]]
+  let some room ← bySizes? { c with sizes := c.sizes ++ need[1:].toArray } fits | return none
+  let partsTy := mkApp (mkConst ``Result) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Nat) (mkConst ``JType))
+  let parts ← (nf partsTy (mkApp2 (mkConst ``memoryParts) c.world mty)).run' none
+  let (``Result.ok, #[_, pair]) := parts.getAppFnArgs | return none
+  let #[_, _, kind, elem] := pair.getAppArgs | return none
+  let true_ := rflE (mkConst ``Bool) (mkConst ``true)
+  let false_ := rflE (mkConst ``Bool) (mkConst ``false)
+  let none_ := rflE (mkApp (mkConst ``Option [0]) (mkConst ``Nat)) (mkApp (mkConst ``Option.none [0]) (mkConst ``Nat))
+  let zero := rflE (mkConst ``Nat) (mkNatLit 0)
+  let nil := mkApp (mkConst ``List.nil [0]) (mkConst ``Val)
+  let data := #[c.world, c.heap, (← readThe Cfg).config, p, n, rn, k, a, kind, ps, rs, qs, elem, pt, it, tt, mfields, md]
+  return some (nil, mkAppN (mkConst ``splat_empty) <| data ++ #[c.readNow r, c.readNow m, false_, true_, false_, rflE partsTy parts, false_, false_, none_, zero, room])
+
+/-- An allocation of memory of length 0. -/
+partial def emptyMemory? (g : Run) (c : Point) (s : Expr) : X (Option Res) := do
+  let a := s.getAppArgs
+  let some (_, [t, n]) := a[6]!.appArg!.listLit? | return none
+  let (``Val.type_, #[t]) := t.getAppFnArgs | return none
+  let (``JType.dt, #[k, ps]) := t.getAppFnArgs | return none
+  let (``Val.bits, #[_, _, n]) := n.getAppFnArgs | return none
+  unless closed t && closed n do return none
+  unless (← kw (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) n)) == .lit (.natVal 0) do return none
+  let need ← memory c 1
+  let eval (e : Expr) : X (Option Expr) := do
+    let (``Result.ok, #[_, r]) := (← kw e).getAppFnArgs | return none
+    return some r
+  let some info ← eval (mkApp2 (mkConst ``typeInfo) g.world t) | return none
+  let (storageE, zeroinitE) ← do
+    let ty := mkApp (mkConst ``Result) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``ElementStorage) (mkConst ``Bool))
+    let (``Result.ok, #[_, r]) := (← (nf ty (mkApp2 (mkConst ``memoryStorage) g.world t)).run' none).getAppFnArgs | return none
+    let (``Prod.mk, #[_, _, x, y]) := r.getAppFnArgs | return none
+    pure (x, y)
+  let true_ := rflE (mkConst ``Bool) (mkConst ``true)
+  let F ← mkLambdaFVars g.around a[3]!
+  let E ← mkLambdaFVars g.around a[4]!
+  let obj (addr : Expr) : X Expr := do
+    (nf objectTy (mkAppN (mkConst ``Import.emptyObject) #[g.world, t, storageE, zeroinitE, addr])).run' none
+  withLocalDeclD `heap heapTy fun new => withLocalDeclD `b (mkConst ``Nat) fun b => do
+    let obj ← obj b
+    withLocalDeclD `he (grownE g.world c.heap new) fun he => do
+      withLocalDeclD `hn (natLe (heapSize new) (natAdd (heapSize c.heap) (mkNatLit 1))) fun hn => do
+        withLocalDeclD `hb (← isRead new b obj) fun hb => do
+          let c' := c.onto new he (some 1) #[hn, ← mkAppM ``lt_size #[hb]]
+          let t' := mkAppN s.getAppFn ((a.set! 2 new).set! 6 (mkApp (mkConst ``Control.returning) (mkApp (mkConst ``Val.obj) b)))
+          let r ← go g { c' with reads := c.reads.push { heap := new, addr := b, obj, proof := hb } } t'
+          if r.out.hasAnyFVar fun x => x == new.fvarId! || x == b.fvarId! then throwError "the result mentions an address"
+          let next ← mkLambdaFVars #[new, b, he, hn, hb] r.proof
+          return some { r with proof := mkAppN (mkConst ``Ends.emptyMemory) #[g.world, g.config, ← g.post r.out, c.heap, k, ps, info, storageE, zeroinitE, F, E,
+            true_, ← mkEqRefl (← mkAppOptM ``Result.ok #[none, info]), true_, ← mkEqRefl (← mkAppOptM ``Result.ok #[none, ← mkAppM ``Prod.mk #[storageE, zeroinitE]]), true_,
+            need[0]!, need[1]!, next] }
+
+/-- Evaluate `e : ty`, splitting the run where the result is not determined, and go on with `k`. -/
+partial def resolve (g : Run) (c : Point) (s ty e : Expr) (k : Point → Expr → Expr → X Res) : X Res := do
+  match ← evaluate c ty e with
+  | .done t pf => k c t pf
+  | .variable x => splitVariable g c s x
+  | .object v => look g c s v
+  | .branch t pf d =>
+    let b ← branchOn c.known t d
+    let side (c : Point) (sign : Bool) (h : Expr) : X Res := do
+      let (e', pf') ← b.decide ty sign h
+      resolve g c s ty e' fun c u pf'' => k c u (transE ty e e' u (transE ty e t e' pf pf') pf'')
+    if let some (sign, h) ← b.known? c.known then return ← side c sign h
+    if ← aboutAddresses b.q then
+      if let some h ← bySizes? c b.q then return ← side c true h
+      if let some h ← bySizes? c (neg b.q) then return ← side c false h
+    splitOn g c s b.q side
+
+/-- Both ways to decide `q`. -/
+partial def splitOn (g : Run) (c : Point) (s q : Expr) (side : Point → Bool → Expr → X Res) : X Res := do
+  let under (sign : Bool) : X Res :=
+    withLocalDeclD `h (if sign then q else neg q) fun h => do
+      let r ← side { c with known := (q, sign, h) :: c.known } sign h
+      if r.out.containsFVar h.fvarId! then throwError "the result mentions a path hypothesis"
+      return { r with proof := ← mkLambdaFVars #[h] r.proof }
+  let [x, y] ← ways g [under true, under false] | throwError "two ways"
+  let S ← mkLambdaFVars g.around s
+  if x.out == y.out then
+    return { x with proof := mkAppN (mkConst ``Ends.both) #[g.world, g.config, S, ← g.post x.out, q, x.proof, y.proof] }
+  let some o := g.outcomes | throwError "outcomes unknown"
+  let (q', hq) ← liftCond (c.known.map (·.2.2)) q
+  let inst ← synthInstance (mkApp (mkConst ``Decidable) q')
+  let P ← withLocalDeclD `z o.type fun z => do mkLambdaFVars #[z] (← g.post z)
+  return { out := mkAppN (mkConst ``ite [1]) #[o.type, q', inst, x.out, y.out]
+           proof := mkAppN (mkConst ``Ends.split) #[g.world, g.config, S, o.type, P, q, q', inst, x.out, y.out, hq, x.proof, y.proof] }
+
+/-- Follow all paths. While nothing is known about the results, a path that needs them is left
+for one that ends without them. -/
+partial def ways (g : Run) (paths : List (X Res)) : X (List Res) := do
+  if g.outcomes.isSome then return ← paths.mapM id
+  for p in paths do
+    try discard p catch e =>
+      unless (← get).now.recursion do throw e
+      modify fun s => { s with now.recursion := false }
+  modify fun s => { s with now.recursion := true }
+  throwError "it always calls itself"
+
+/-- Split on the constructor of the variable `x`, and go on from `s`. -/
+partial def splitVariable (g : Run) (c : Point) (s x : Expr) : X Res := do
+  let some v ← viewOf? (← inferType x) | throwError "no view"
+  let .inductInfo info ← getConstInfo v.type | throwError "not an inductive type"
+  let deps := (← collectForwardDeps #[x] false).filter (· != x)
+  let path (ctor : Name) (k : Array Expr → Array Expr → Res → X Res) : X Res := do
+    forallTelescope (← inferType (mkConst ctor)) fun xs _ => do
+      let value := mkAppN (mkConst ctor) xs
+      let rec copies (i : Nat) (new : Array Expr) : X Res := do
+        if h : i < deps.size then
+          let ty := (← inferType deps[i]).replaceFVars (#[x] ++ deps[:i].toArray) (#[value] ++ new)
+          withLocalDeclD (← deps[i].fvarId!.getUserName) ty fun d => copies (i + 1) (new.push d)
+        else
+          let subst (e : Expr) : Expr := e.replaceFVars (#[x] ++ deps) (#[value] ++ new)
+          -- What was read from the object while the constructor was unknown is not needed any more.
+          let addrs := c.views.filterMap fun w => if w.tree == x then some w.addr else none
+          let c := { c with reads := c.reads.filter fun r => !addrs.contains r.addr }
+          k xs new (← go g (c.map subst) (subst s))
+      copies 0 #[]
+  let results ← ways g <| info.ctors.map fun ctor => path ctor fun xs new r => do
+    if new.any fun d => r.out.containsFVar d.fvarId! then throwError "the result mentions a hypothesis"
+    return { out := ← mkLambdaFVars xs r.out, proof := ← mkLambdaFVars (xs ++ new) r.proof }
+  let some o := g.outcomes | throwError "outcomes unknown"
+  let out ← matchE v o.type x (results.toArray.map (·.out))
+  let motive ← mkLambdaFVars #[x] (← mkForallFVars deps (← g.claim s out))
+  let proof := mkAppN (mkConst (v.type ++ `casesOn) [0]) (#[motive, x] ++ results.toArray.map (·.proof) ++ deps)
+  return { out, proof }
+
+/-- Look at the object that `v` is about: use what the view says about it, and go on from `s`. -/
+partial def look (g : Run) (c : Point) (s : Expr) (v : Viewed) : X Res := do
+  let views := (juliaViews.getState (← getEnv)).toList.map (·.2)
+  let proof := c.viewNow v
+  let proof ← if (← isCtorApp? (← whnf v.tree)).isSome then pure ((v.own.map (·.2)).getD proof)
+    else pure (mkAppN (mkConst v.view.object) #[c.heap, v.addr, v.tree, proof])
+  let out ← IO.mkRef (none : Option Expr)
+  let outside ← getLCtx
+  let goal : X Expr := do
+    let some out ← out.get | throwError "no result"
+    g.claim s out
+  let proof ← takeApart views (← inferType proof) proof goal {} fun f => do
+    let reads ← f.reads.mapM fun r => do
+      let obj ← (nf objectTy r.obj).run' none
+      return { r with obj, heap := c.heap, proof := mkApp2 (mkConst ``id [0]) (← isRead c.heap r.addr obj) r.proof }
+    let sizes ← reads.mapM fun r => mkAppM ``lt_size #[r.proof]
+    let c := { c with parts := c.parts ++ f.others }
+    let r ← go g { c with reads := c.reads ++ reads, views := c.views ++ f.views, sizes := c.sizes ++ sizes } s
+    let r ← decodedResult g s r f.others
+    if r.out.hasAnyFVar fun x => !outside.contains x then
+      if f.views.any fun v => v.addr.isFVar && r.out.containsFVar v.addr.fvarId! then throwError identityReason
+      throwError "its result depends on something that the view leaves open"
+    out.set (some r.out)
+    return r.proof
+  let some out ← out.get | throwError "no result"
+  return { out, proof }
+
+/-- One step from `s` to `t`, with its proof. -/
+partial def next (g : Run) (c : Point) (s t pf : Expr) : X Res := do
+  if (← get).now.steps ≥ stepsPerMethod then refuse s m!"it takes more than {stepsPerMethod} interpreter steps"
+  modify fun s => { s with now.steps := s.now.steps + 1 }
+  let h ← if g.outcomes.isSome then lemma_ (eqE stateTy (runE 1 s) t) pf else pure pf
+  let r ← arrive g c s t
+  let states := #[← mkLambdaFVars g.around s, ← mkLambdaFVars g.around t]
+  return { r with proof := mkAppN (mkConst ``Ends.step) (#[g.world, g.config] ++ states ++ #[← g.post r.out, ← mkLambdaFVars g.around h, r.proof]) }
+
+/-- At `t`, reached from `s`. Forget how a new heap was built. -/
+partial def arrive (g : Run) (c : Point) (s t : Expr) : X Res := do
+  let heap := t.getAppArgs[2]!
+  if heap == c.heap then return ← number g c s t
+  match heap.getAppFnArgs with
+  | (``Array.push, #[_, old, obj]) =>
+    unless old == c.heap do throwError "two allocations in one step"
+    let size ← mkAppM ``Array.size #[old]
+    withLocalDeclD `heap heapTy fun new => withLocalDeclD `b (mkConst ``Nat) fun b => do
+      let subst (e : Expr) : Expr := e.replace fun e => if e == heap then some new else if e == size then some b else none
+      withLocalDeclD `hb (← isRead new b obj) fun hb => withLocalDeclD `he (grownE g.world old new) fun he => do
+        withLocalDeclD `hs (← mkEq size b) fun hs => do
+          withLocalDeclD `hn (← mkEq (heapSize new) (natAdd size (mkNatLit 1))) fun hn => do
+            let c' := c.onto new he (some 1) #[hs, hn, ← mkAppM ``lt_size #[hb]]
+            let t' := subst t
+            let r ← number g { c' with reads := c.reads.push { heap := new, addr := b, obj, proof := hb } } s t'
+            if r.out.hasAnyFVar fun x => x == new.fvarId! || x == b.fvarId! then throwError "the result mentions an address"
+            let C ← mkLambdaFVars #[new, b] (← g.claim t' r.out)
+            let ordinary := rflE (mkConst ``Bool) (mkConst ``true)
+            let proof ← mkLambdaFVars #[new, b, hb, he, hs, hn] r.proof
+            return { r with proof := mkAppN (mkConst ``allocated) #[g.world, old, obj, C, ordinary, proof] }
+  | (``Array.set!, #[_, old, b, obj]) =>
+    unless old == c.heap do throwError "two writes in one step"
+    let some r₀ := c.reads.find? (·.addr == b) | throwError "it writes to an unknown object"
+    withLocalDeclD `heap heapTy fun new => do
+      let others ← withLocalDeclD `a (mkConst ``Nat) fun a => do
+        mkForallFVars #[a] (← mkArrow (← mkAppM ``Ne #[a, b]) (← mkEq (← readE new a) (← readE old a)))
+      withLocalDeclD `hb (← isRead new b obj) fun hb => withLocalDeclD `ho others fun ho => do
+        withLocalDeclD `ht (← mkArrow (tidyE g.world old) (tidyE g.world new)) fun ht => do
+          withLocalDeclD `hs (← mkEq (heapSize new) (heapSize old)) fun hs => do
+            let c' ← c.written new b obj hb ho ht hs
+            let t' := t.replace fun e => if e == heap then some new else none
+            let r ← number g c' s t'
+            if r.out.containsFVar new.fvarId! then throwError "the result mentions a heap"
+            let C ← mkLambdaFVars #[new] (← g.claim t' r.out)
+            let ordinary := rflE (mkConst ``Bool) (mkConst ``true)
+            let proof ← mkLambdaFVars #[new, hb, ho, ht, hs] r.proof
+            return { r with proof := mkAppN (mkConst ``written) #[g.world, old, b, r₀.obj, obj, C, c.readNow r₀, ordinary, proof] }
+  | _ => throwError "unsupported change to the heap"
+
+/-- At `t`. If it returns a computed number, put that in readable form, and go on for every
+number in its place. -/
+partial def number (g : Run) (c : Point) (s t : Expr) : X Res := do
+  let control := t.getAppArgs[6]!
+  let (``Control.returning, #[v]) := control.getAppFnArgs | go g c t
+  let (``Val.bits, #[type, _, b]) := v.getAppFnArgs | go g c t
+  if closed b || b.isFVar then return ← go g c t
+  let returning (b : Expr) := mkAppN t.getAppFn (t.getAppArgs.set! 6 (mkApp control.appFn! (mkApp v.appFn! b)))
+  let ty? ← tyFor? g.world type
+  if (ty?.bind encoding?).isSome then return ← go g c t
+  let known := c.known.map (·.2.2)
+  let (b₁, h₁) ← continue_.readable? s type b
+  let (x, b', h) ← match ty? with
+    | none => pure (b₁, b₁, h₁)
+    | some ty =>
+      let (x, h₂) ← lift ty known b₁
+      pure (x, ty.stored x, ← mkEqTrans h₁ h₂)
+  let simple := x.isFVar || !x.hasFVar || (ty? matches some .bool) || (x.isApp && x.getAppArgs.all (·.isFVar))
+  let r ← if simple then go g c (returning b') else
+    withLocalDeclD `v (← inferType x) fun y => do
+      let stored := match ty? with | some ty => ty.stored y | none => y
+      let r ← go g c (returning stored)
+      return { out := r.out.replaceFVar y x, proof := (← mkLambdaFVars #[y] r.proof).beta #[x] }
+  if b == b' then return r
+  let G ← withLocalDeclD `b (← inferType b) fun y => do mkLambdaFVars (#[y] ++ g.around) (returning y)
+  let same ← withLocalDeclD `b (← inferType b) fun y => do
+    let F ← mkLambdaFVars #[y] (returning y)
+    mkLambdaFVars g.around (mkAppN (mkConst ``congrArg [1, 1]) #[← inferType b, stateTy, b, b', F, h])
+  return { r with proof := mkAppN (mkConst ``Ends.at_) #[g.world, g.config, G.beta #[b], G.beta #[b'], ← g.post r.out, same, r.proof] }
+
+/-- The call returned `v`. -/
+partial def returned (g : Run) (c : Point) (_s v : Expr) : X Res := do
+  let allocates := c.heap != g.start
+  let count := c.count
+  let o? : Option (Outcomes × Expr × Expr) ← do
+    match v.getAppFnArgs with
+    | (``Val.bits, #[type, _, b]) =>
+      if let some ty ← tyFor? g.world type then
+        let (x, h) ← lift ty (c.known.map (·.2.2)) b
+        let represents ← if (encoding? ty).isSome then mkAppM ``And.intro #[← mkEqRefl type, h]
+          else mkCongrArg v.appFn! h
+        pure (some ({ returned := .number ty, allocates, count }, x, represents))
+      else pure none
+    | (``Val.struct_, _) =>
+      let nothing := mkApp (mkConst ``nothingVal) g.world
+      if let (some (a, s), true) := (g.own, ← sameE v nothing) then
+        let view := g.pattern.objects[0]!.1
+        let hole ← mkFreshExprMVar (mkConst view.type)
+        let some proof ← assemble [view] c.found (objectNf (← readThe Cfg)) (mkAppN (mkConst view.owns) #[c.heap, a, hole, s])
+          | throwError "the object it changes no longer fits its view, or has other parts"
+        let h ← mkAppM ``And.intro #[rflE (mkConst ``Val) v, ← instantiateMVars proof]
+        return ← finish { returned := .update view } (← instantiateMVars hole) h
+      if ← sameE v nothing then pure (some ({ returned := .nothing, allocates, count }, mkConst ``Unit.unit, rflE (mkConst ``Val) v)) else pure none
+    | (``Val.obj, #[a]) =>
+      let some w ← viewed? c a | throwError "it returns an object that no view covers"
+      let returned := Returned.object w.view
+      let p ← withLocalDeclD `a (mkConst ``Nat) fun b => do
+        mkLambdaFVars #[b] (mkAnd (← mkEq v (mkApp (mkConst ``Val.obj) b)) (mkApp3 (mkConst w.view.at_) c.heap b w.tree))
+      let h := mkApp4 (mkConst ``Exists.intro [1]) (mkConst ``Nat) p a (← mkAppM ``And.intro #[rflE (mkConst ``Val) v, w.proof])
+      pure (some ({ returned, allocates, count }, w.tree, h))
+    | _ => pure none
+  let (o, x, h) := o?.getD ({ returned := .raw, allocates, count }, v, rflE (mkConst ``Val) v)
+  if g.own.isSome then throwError "it changes its argument and returns a value, which is not supported yet"
+  finish o x h
+where finish (o : Outcomes) (x h : Expr) : X Res := do
+  let e ← expect g o
+  let E ← e.returned.relation g.world g.own
+  let H := e.leaves g.world g.start g.own
+  let hh ← leafHeap g c e
+  let h := mkApp2 (mkConst ``id [0]) (mkApp3 E c.heap v x).headBeta h
+  let ok := mkApp3 (mkConst ``Except.ok [0, 0]) (mkConst ``Val) (mkConst ``Val) v
+  let α := e.returned.type
+  let post := if e.throws then mkAppN (mkConst ``Gives.ok') #[α, g.world, H, E, x, c.heap, v, hh, h]
+    else mkAppN (mkConst ``Gives.ok) #[α, H, E, x, c.heap, v, hh, h]
+  let out := if e.throws then mkApp3 (mkConst ``Except.ok [0, 0]) (mkConst ``JuliaError) α x else x
+  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, ok, c.heap, post] }
+
+/-- The call threw `v`. -/
+partial def threw (g : Run) (c : Point) (s v : Expr) : X Res := do
+  let a := s.getAppArgs
+  unless a[4]!.appArg! == g.around[1]! do throwError "it leaves old exceptions behind"
+  let typeName := mkApp2 (mkConst ``typeNameOf) g.world v
+  let named ← if v.isFVar then simpWith c.known typeName else pure { expr := typeName }
+  let some name ← evalString? named.expr | throwError "it throws a mutable object"
+  let error := match errorNames.find? (·.2 == name) with
+    | some (c, _) => mkConst c
+    | none => mkApp (mkConst ``JuliaError.other) (mkStrLit name)
+  let some e := g.outcomes | do
+    -- The other paths say what it returns.
+    modify fun s => { s with now.recursion := true }
+    throwError "it always throws"
+  unless e.throws do
+    let allocates := e.allocates || c.heap != g.start
+    let count := do return max (← e.count) (← c.count)
+    modify fun s => { s with now.wanted := some { e with throws := true, allocates, count } }
+    throwError "outcomes found"
+  if g.own.isSome then throwError "it can throw after changing its argument, which is not supported yet"
+  let α := e.returned.type
+  let E ← e.returned.relation g.world none
+  let hh ← leafHeap g c e
+  let h ← named.getProof' typeName
+  let post := mkAppN (mkConst ``Gives.error) #[α, g.world, e.leaves g.world g.start none, E, c.heap, error, v, hh, h]
+  let out := mkApp3 (mkConst ``Except.error [0, 0]) (mkConst ``JuliaError) α error
+  let r := mkApp3 (mkConst ``Except.error [0, 0]) (mkConst ``Val) (mkConst ``Val) v
+  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, r, c.heap, post] }
+
+/-- The machine is about to call a Julia function. -/
+partial def call (g : Run) (c : Point) (s : Expr) : X Res := do
+  let a := s.getAppArgs
+  let aroundIsPlain := a[5]! == g.around[2]! && a[7]! == g.around[3]! && a[8]! == g.around[4]! && a[9]! == g.around[5]!
+  unless aroundIsPlain do return ← enter g c s
+  let (shape, items) := (callShape a[6]!).run #[]
+  if let some fit ← g.pattern.fit? c shape items then return ← recur g c s fit
+  if let some p := (← get).active.find? (·.shape == shape) then
+    if (← p.fit? c shape items).isSome then
+      modify fun s => { s with mutual_ := true }
+      throwError "it is part of a mutual recursion"
+  let use (m : Summary) (fit : Fit) : X Res := do
+    let more ← match m.outcomes.memory with
+      | none => pure #[]
+      | some k => memory c k
+    let more := more ++ (← parts m.outcomes fit)
+    let callee := mkAppN (mkConst m.thm) (g.choices ++ fit.params ++ #[c.heap] ++ fit.objects.map (·.addr) ++ fit.floats ++ fit.objects.map c.viewNow ++ more)
+    after g c s fit m.outcomes callee (m.value.beta fit.params)
+  for m in (← get).summaries ++ summariesExt.getState (← getEnv) do
+    if let some fit ← m.pattern.fit? c shape items then return ← use m fit
+  for general in [true, false] do
+    let some p ← Pattern.of? g.world c general shape items | break
+    let key := p.key
+    if (← get).failed.contains key then continue
+    if let some m ← summarize? g.world p then
+      let some fit ← p.fit? c shape items | throwError "a call does not fit its own pattern"
+      return ← use m fit
+    if (← get).mutual_ then
+      modify fun s => { s with mutual_ := false }
+      break
+    modify fun s => { s with failed := s.failed.insert key }
+    trace[julia.summary] "no theorem for{indentExpr a[6]!}"
+  enter g c s
+
+/-- A call of the method itself: use the induction hypothesis. -/
+partial def recur (g : Run) (c : Point) (s : Expr) (fit : Fit) : X Res := do
+  let some o := g.outcomes | do
+    modify fun s => { s with now.recursion := true }
+    throwError "it always calls itself"
+  if o.count.any (· > 0) then
+    modify fun s => { s with now.wanted := some { o with count := none } }
+    throwError "each level allocates"
+  if o.memory.isSome then throwError "each level needs room on the heap"
+  let some ih := c.ih | do
+    modify fun s => { s with now.recursive := true }
+    throwError "it needs the induction hypothesis"
+  let some small ← measure g.pattern fit.params | throwError "it calls itself, and none of its arguments is an object with a view"
+  let some large ← measure g.pattern c.params | throwError "no measure"
+  let less ← mkAppM ``LT.lt #[small, large]
+  let equations := (← (c.params ++ fit.params).mapM fun x => (sizeEquations x : MetaM _)).flatten
+  let some h ← bySizes? { c with sizes := equations } less | throwError "it calls itself with arguments that are not smaller:{indentExpr less}"
+  let callee := mkAppN ih (fit.params ++ #[c.heap] ++ fit.objects.map (·.addr) ++ fit.floats ++ fit.objects.map c.viewNow ++ (← parts o fit) ++ #[h])
+  after g c s fit o callee (g.self.beta fit.params)
+
+/-- Go on after a call that gives `z`, by the theorem `callee` about it. -/
+partial def after (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcomes) (callee z : Expr) : X Res := do
+  if let some same := fit.same then
+    -- The call with its payloads in the form that the theorem uses.
+    let s' := mkAppN s.getAppFn (s.getAppArgs.set! 6 fit.call)
+    let r ← after g c s' { fit with same := none } o callee z
+    let F ← withLocalDeclD `call (mkConst ``Control) fun x => mkLambdaFVars #[x] (mkAppN s.getAppFn (s.getAppArgs.set! 6 x))
+    let h ← mkLambdaFVars g.around (← mkCongrArg F same)
+    let (S, S') := (← mkLambdaFVars g.around s, ← mkLambdaFVars g.around s')
+    return { r with proof := mkAppN (mkConst ``Ends.at_) #[g.world, g.config, S, S', ← g.post r.out, h, r.proof] }
+  let (z, form) ← headForm z
+  match form with
+  | .splits x => return ← splitVariable g c s x
+  | .cond q => if o.throws then
+      let b ← simpWith c.known q
+      let same ← b.getProof' q
+      let decided (c : Point) (sign : Bool) (h : Expr) : X Res := do
+        let h ← mkAppM ``Eq.mpr #[← if sign then pure same else mkCongrArg (mkConst ``Not) same, h]
+        let #[_, _, inst, x, y] := z.getAppArgs | throwError "not a condition"
+        let eq ← mkAppOptM (if sign then ``ite_eq_left else ``ite_eq_right) #[some q, some inst, some h, none, some x, some y]
+        let z' := if sign then x else y
+        let P ← withLocalDeclD `z o.type fun z => do
+          mkLambdaFVars #[z] (← endsE g.world g.config g.around (startE g.world g.config c.heap fit.call g.around) (← o.post g.world c.heap z none))
+        after g c s fit o (← mkEqMP (← mkCongrArg P eq) callee) z'
+      if b.expr.isConstOf ``True then return ← decided c true (mkConst ``True.intro)
+      if b.expr.isConstOf ``False then return ← decided c false (mkConst ``not_false)
+      if let some (_, sign, h) := c.known.find? (·.1 == b.expr) then return ← decided c sign h
+      return ← splitOn g c s b.expr decided
+  | .plain => pure ()
+  let a := s.getAppArgs
+  let around := g.around
+  let F ← mkLambdaFVars around a[3]!
+  let exceptions ← mkLambdaFVars around a[4]!
+  let #[f, args] := a[6]!.getAppArgs | throwError "not a call"
+  let own := if o.returned matches .update _ then fit.objects[0]?.bind fun v => v.own.map fun (s, _) => (v.addr, s) else none
+  let E ← o.returned.relation g.world own
+  let α := o.returned.type
+  let H := o.leaves g.world c.heap own
+  let withHeap (heap control : Expr) (e : Option Expr := none) : Expr :=
+    let a := (a.set! 2 heap).set! 6 control
+    mkAppN s.getAppFn (match e with | none => a | some e => a.set! 4 (mkApp3 (mkConst ``List.cons [0]) (mkConst ``Val) e a[4]!))
+  let returning (v : Expr) := mkApp (mkConst ``Control.returning) v
+  -- `k c heap` proves the claim about the state after the call, for the heap it leaves.
+  let onHeap (body : Expr → MetaM Expr) (k : Point → Expr → X (Expr × Expr)) : X (Expr × Expr) := do
+    if let some (_, s) := own then
+      return ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `he (H.beta #[heap]) fun he => do
+        let (out, pf) ← k (← c.called heap s he) heap
+        if out.containsFVar heap.fvarId! then throwError "the result mentions a heap"
+        return (out, ← mkLambdaFVars #[heap, he] pf)
+    if o.allocates then
+      return ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `he (H.beta #[heap]) fun he => do
+        let c' := if o.count.isNone then c.onto heap he none #[] else
+          c.onto heap (.proj ``And 0 he) o.count #[.proj ``And 1 he]
+        let (out, pf) ← k c' heap
+        if out.containsFVar heap.fvarId! then throwError "the result mentions a heap"
+        return (out, ← mkLambdaFVars #[heap, he] pf)
+    let (out, pf) ← k c c.heap
+    let C ← withLocalDeclD `heap heapTy fun heap => do mkLambdaFVars #[heap] (← instantiateMVars (← body heap))
+    return (out, mkAppN (mkConst ``same_heap) #[c.heap, C.replace fun e => if e.isConstOf `J2L.Import.outHere then some out else none, pf])
+  let outHere := mkConst `J2L.Import.outHere
+  -- The claim about the state after the call, before `out` is known.
+  let claim (heap control : Expr) (e : Option Expr := none) : MetaM Expr := g.claim (withHeap heap control e) outHere
+  let fix (out e : Expr) : Expr := e.replace fun e => if e == outHere then some out else none
+  let finish (x : Expr) (wrap : Expr → Expr) : X Res := do
+    let forAll (heap : Expr) : MetaM Expr := withLocalDeclD `v (mkConst ``Val) fun v => do
+      mkForallFVars #[v] (← mkArrow (mkApp3 E heap v x) (← claim heap (returning v)))
+    let (out, pf) ← onHeap forAll fun c heap => do
+      let valueClaim : MetaM Expr := withLocalDeclD `v (mkConst ``Val) fun v => do mkLambdaFVars #[v] (← claim heap (returning v))
+      let exactly (v : Expr) (k : Expr → X Res) : X (Expr × Expr) := do
+        let v' ← (nf (mkConst ``Val) v).run' none
+        let r ← k (withHeap heap (returning v'))
+        return (r.out, mkAppN (mkConst ``same_val) #[v, fix r.out (← valueClaim), r.proof])
+      match o.returned with
+      | .number ty =>
+        let v ← mkAppOptM ``JuliaPrim.val #[some ty.E, none, some g.world, some x]
+        let some e := encoding? ty | exactly v (number g c s)
+        withLocalDeclD `bits e.bits fun bits => do
+          let eq ← mkEq (mkApp (mkConst e.read) bits) x
+          withLocalDeclD `decoded eq fun h => do
+            let v ← (nf (mkConst ``Val) (mkApp (← kw v).appFn! bits)).run' none
+            let t := withHeap heap (returning v)
+            let r ← decodedResult g t (← go g c t) #[h]
+            if r.out.containsFVar bits.fvarId! then throwError nanReason
+            return (r.out, mkApp4 (mkConst e.cover) g.world x (fix r.out (← valueClaim)) (← mkLambdaFVars #[bits, h] r.proof))
+      | .raw => exactly x (number g c s)
+      | .nothing => exactly (mkApp (mkConst ``nothingVal) g.world) (go g c)
+      | .update view =>
+        let some (a, s) := own | throwError "it changes an unknown object"
+        withLocalDeclD `h (mkAppN (mkConst view.owns) #[heap, a, x, s]) fun h => do
+          let proof := mkAppN (mkConst view.forget) #[heap, a, x, s, h]
+          let c := { c with views := c.views.push { heap, addr := a, tree := x, proof, view, own := some (s, h) } }
+          let v ← (nf (mkConst ``Val) (mkApp (mkConst ``nothingVal) g.world)).run' none
+          let r ← go g c (withHeap heap (returning v))
+          let C := fix r.out (← valueClaim)
+          return (r.out, mkAppN (mkConst ``same_update) #[g.world, α, mkConst view.owns, a, s, heap, x, C, ← mkLambdaFVars #[h] r.proof])
+      | .object view =>
+        withLocalDeclD `a (mkConst ``Nat) fun a => withLocalDeclD `h (mkApp3 (mkConst view.at_) heap a x) fun h => do
+          let c := { c with views := c.views.push { heap, addr := a, tree := x, proof := h, view } }
+          let r ← go g c (withHeap heap (returning (mkApp (mkConst ``Val.obj) a)))
+          if r.out.containsFVar a.fvarId! then throwError identityReason
+          return (r.out, mkAppN (mkConst ``same_object) #[α, mkConst view.at_, heap, x, fix r.out (← valueClaim), ← mkLambdaFVars #[a, h] r.proof])
+    return { out, proof := mkAppN (wrap out) #[callee, pf] }
+  let common (out : Expr) : MetaM (Array Expr) := do
+    return #[g.world, g.config, ← g.post out, α, H, E, c.heap, f, args, F, exceptions]
+  if !o.throws then
+    let r ← finish z fun _ => mkConst ``call_ok
+    let #[callee, pf] := r.proof.getAppArgs | throwError "proof"
+    return { r with proof := mkAppN (mkConst ``call_ok) ((← common r.out) ++ #[z, callee, pf]) }
+  match z.getAppFnArgs with
+  | (``Except.ok, #[_, _, x]) =>
+    let r ← finish x fun _ => mkConst ``call_ok'
+    let #[callee, pf] := r.proof.getAppArgs | throwError "proof"
+    return { r with proof := mkAppN (mkConst ``call_ok') ((← common r.out) ++ #[z, x, ← mkEqRefl z, callee, pf]) }
+  | (``Except.error, #[_, _, e]) =>
+    let ex := mkConst ``Val
+    let named (v : Expr) : MetaM Expr := do
+      mkEq (mkApp2 (mkConst ``typeNameOf) g.world v) (← mkAppM ``Option.some #[mkApp (mkConst ``JuliaError.typeName) e])
+    let unwinding (v : Expr) := mkApp (mkConst ``Control.unwinding) v
+    let forAll (heap : Expr) : MetaM Expr := withLocalDeclD `v ex fun v => do
+      mkForallFVars #[v] (← mkArrow (← named v) (← claim heap (unwinding v) (some v)))
+    let (out, pf) ← onHeap forAll fun c heap => withLocalDeclD `v ex fun v => do
+      let q ← named v
+      withLocalDeclD `hv q fun hv => do
+        let r ← go g { c with known := (q, true, hv) :: c.known } (withHeap heap (unwinding v) (some v))
+        return (r.out, ← mkLambdaFVars #[v, hv] r.proof)
+    return { out, proof := mkAppN (mkConst ``call_error) ((← common out) ++ #[z, e, ← mkEqRefl z, callee, pf]) }
+  | _ => throwError "a result that is neither a value nor an exception:{indentExpr z}"
+
+/-- Go into the method that is called. -/
+partial def enter (g : Run) (c : Point) (s : Expr) : X Res := do
+  let a := s.getAppArgs
+  let (w, heap) := (a[0]!, a[2]!)
+  let #[f, args] := a[6]!.getAppArgs | throwError "not a call"
+  let resultTy (α : Expr) := mkApp (mkConst ``Result) α
+  let typesTy := resultTy (listTy (mkConst ``JType))
+  let all := mkApp3 (mkConst ``List.cons [0]) (mkConst ``Val) f args
+  let types ← mkAppM ``List.mapM #[mkApp2 (mkConst ``dispatchType) w heap, all]
+  resolve g c s typesTy types fun c ts h₁ => do
+    unless ts.isAppOf ``Result.ok && closed ts do throwError "the types of the arguments are not known"
+    let ts := ts.appArg!
+    let idsTy := resultTy (listTy (mkConst ``Nat))
+    resolve g c s idsTy (mkApp3 (mkConst ``candidateMethods) w heap f) fun c ids h₂ => do
+      unless ids.isAppOf ``Result.ok do refuse s "a method table is missing"
+      let ids := ids.appArg!
+      let (r, h₃) ← mostSpecificLemma s w ids ts
+      let pair := r.getAppArgs
+      let (id, params) := (pair[2]!, pair[3]!)
+      let hd := mkAppN (mkConst ``dispatch_of) #[w, heap, f, args, ts, ids, r, h₁, h₂, h₃]
+      let frameTy := resultTy (mkConst ``Frame)
+      resolve g c s frameTy (mkAppN (mkConst ``makeFrame) #[w, heap, id, f, args, params]) fun c fr hf => do
+        unless fr.isAppOf ``Result.ok do
+          let (``Result.gap, #[_, why]) := fr.getAppFnArgs | throwError "no frame"
+          refuse s m!"it needs something julia2lean does not model: {← evalString why}"
+        let frame := fr.appArg!
+        let frames := mkApp3 (mkConst ``List.cons [0]) (mkConst ``Frame) frame a[3]!
+        let t := mkAppN (mkConst ``State.mk) ((a.set! 3 frames).set! 6 (mkConst ``Control.running))
+        let true_ := rflE (mkConst ``Bool) (mkConst ``true)
+        let false_ := rflE (mkConst ``Bool) (mkConst ``false)
+        next g c s t <| mkAppN (mkConst ``step_call) (a[:6].toArray ++ #[f, args] ++ a[7:].toArray ++
+          #[id, params, frame, true_, hd, false_, hf])
+
+/-- `mostSpecific w ids ts = .ok (some r)`, proved once. -/
+partial def mostSpecificLemma (s w ids ts : Expr) : X (Expr × Expr) := do
+  let e := mkApp3 (mkConst ``mostSpecific) w ids ts
+  if let some r := (← getThe St).dispatches[e]? then return r
+  let (fuel, hf) := (← get).fuel
+  let ty ← inferType e
+  let search (candidates : Expr) : X (Expr × Expr) := do
+    let query := mkApp4 (mkConst ``mostSpecificAt) w candidates ts fuel
+    let ok ← (nf ty query).run' none
+    let (``Result.ok, #[_, some_]) := ok.getAppFnArgs | refuse s "no method matches the call"
+    let (``Option.some, #[_, r]) := some_.getAppFnArgs | refuse s "no method matches the call"
+    let proof := mkAppN (mkConst ``mostSpecific_of) #[w, ids, ts, fuel, r, hf, ← mkEqRefl ok]
+    return (r, ← lemma_ (← mkEq e ok) proof)
+  let candidates ← (nf (listTy (mkConst ``Nat)) (mkApp2 (mkConst ``withCode) w ids)).run' none
+  let (r, h) ← if candidates == ids then search ids else do
+    let saved ← Meta.saveState
+    try search candidates catch ex =>
+      if ex.isRuntime then throw ex
+      saved.restore
+      search ids
+  modifyThe St fun s => { s with dispatches := s.dispatches.insert e (r, h) }
+  return (r, h)
+
+/-- Prove a theorem for the calls of `p`, if that is possible. -/
+partial def summarize? (world : Expr) (p : Pattern) : X (Option Summary) := do
+  let before ← get
+  try
+    let m ← summarize world p none
+    modify fun s => { s with summaries := s.summaries.push m }
+    return some m
+  catch e =>
+    trace[julia.summary] "{e.toMessageData}"
+    if e.isRuntime then throw e
+    return none
+  finally modify fun s => { s with active := before.active, now := before.now }
+
+/-- Prove a theorem for the calls of `p`. The function in it is called `name` if there is one. -/
+partial def summarize (world : Expr) (p : Pattern) (name : Option Name) : X Summary :=
+  withLCtx {} {} <| withLocalDeclsDND nanDecls fun choices => do
+    let config := mkAppN (mkConst ``withNaNs) (#[world] ++ choices)
+    withTheReader Cfg (fun cfg => { cfg with config }) (summarizeWith world config choices p name)
+
+partial def summarizeWith (world config : Expr) (choices : Array Expr) (p : Pattern) (name : Option Name) : X Summary := do
+  let n := (← get).tried + 1
+  modify fun s => { s with active := p :: s.active, now := {}, tried := n }
+  let selfName ← match name with
+    | some name => pure name
+    | none => do
+      let base := (← readThe Cfg).base ++ Name.mkSimple (← calleeName world p.shape)
+      let taken := (← getEnv).contains (base ++ `_run) || (← getEnv).contains base
+      pure (if taken then base.appendAfter s!"_{n}" else base)
+  let run (o : Option Outcomes) (recursive : Bool) : X (Expr × Expr) := do
+    let selfTy ← withLocalDeclsDND p.params fun ps => mkForallFVars ps (match o with | some o => o.type | none => mkConst ``Unit)
+    withLocalDeclD `self selfTy fun self => withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => do
+      withLocalDeclsDND (p.objects.map fun _ => (`a, mkConst ``Nat)) fun addrs => p.withFloats ps fun raw decoded => do
+        withLocalDeclsDND ((p.objects.zip addrs).map fun ((v, tree), a) => (`h, mkApp3 (mkConst v.at_) heap a (tree.beta ps))) fun hs => do
+          let views := (p.objects.zip (addrs.zip hs)).map fun ((view, tree), a, proof) =>
+            { heap, addr := a, tree := tree.beta ps, proof, view : Viewed }
+          let m ← measure p ps
+          let ihTy ← match (if recursive then o else none), m with
+            | some o, some m => p.theorem_ world config o (fun ps => return mkAppN self ps) (less := some m)
+            | _, _ => pure (mkConst ``True)
+          let more ← match (← get).now.memory with
+            | none => pure #[]
+            | some k => pure #[(`tidy, tidyE world heap), (`room, ← roomE heap k)]
+          let changes := (← get).now.changes
+          let withParts (k : Option (Expr × Expr) → X (Expr × Expr)) : X (Expr × Expr) :=
+            if changes then p.withParts heap addrs ps fun s h => k (some (s, h)) else k none
+          withLocalDeclsDND more fun more => withParts fun own => withLocalDeclD `ih ihTy fun ih => withLocalDeclsDND aroundDecls fun around => do
+            let views := match own with
+              | some own => views.map fun v => { v with own := some own }
+              | none => views
+            let g : Run := { world, config, choices, pattern := p, around, start := heap, outcomes := o, self, own := own.map fun (s, _) => (addrs[0]!, s) }
+            let changed := own.map fun (s, _) => mkApp3 (mkConst ``Heap.Changed.refl) world heap s
+            let c : Point := {
+              world, heap, views, changed
+              older := #[(heap, mkApp2 (mkConst ``Heap.Grown.refl) world heap)]
+              params := ps, tidy := more[0]?, sizes := more[1:].toArray
+              ih := if recursive then some ih else none }
+            let s := startE world config heap (p.call ps addrs raw) around
+            let r ← decodedResult g s (← enter g c s) decoded
+            let used (x : Expr) := r.out.containsFVar x.fvarId!
+            if addrs.any used then throwError identityReason
+            if raw.any used || choices.any used then throwError nanReason
+            let value ← mkLambdaFVars (#[self] ++ ps) r.out
+            let parts := match own with
+              | some (s, h) => #[s, h]
+              | none => #[]
+            let proof ← mkLambdaFVars (#[self] ++ ps ++ #[heap] ++ addrs ++ raw ++ decoded ++ hs ++ more ++ parts ++ #[ih]) r.proof
+            return (value, proof)
+  let rec attempt (o : Option Outcomes) (n : Nat) : X (Outcomes × Expr × Expr) := do
+    let state ← getThe St
+    let recursive := (← get).now.recursive
+    let memory := (← get).now.memory
+    let changes := (← get).now.changes
+    let r ← try some <$> run o recursive catch e => do
+      if (← get).now.wanted.isNone && (← get).now.recursive == recursive && (← get).now.memory == memory && (← get).now.changes == changes then throw e
+      pure none
+    if let (some o, some r) := (o, r) then return ({ o with memory := (← get).now.memory }, r)
+    if n > 0 && ((← get).now.changes != changes || (← get).now.wanted.isNone && o.isNone && (← get).now.memory != memory) then
+      modify fun s => { s with now.recursion := false, now.steps := 0 }
+      return ← attempt none (n - 1)
+    let some o := (← get).now.wanted <|> o | throwError "it never returns"
+    if n == 0 then throwError "its outcomes are unclear"
+    modifyThe St fun s => { s with count := max s.count state.count }
+    modify fun s => { s with now.wanted := none, now.recursion := false, now.steps := 0 }
+    attempt (some o) (n - 1)
+  let (o, value, proof) ← attempt none 40
+  let recursive := (← get).now.recursive
+  -- The caller may go on to fill in a new object, and a view does not say everything about it.
+  if name.isNone && !recursive && o.returned matches .object _ then throwError "it returns an object"
+  let thm := selfName ++ `_run
+  let add (type value : Expr) : X Unit := withOptions (Elab.async.set · false) do
+    addDecl (.thmDecl { name := thm, levelParams := [], type := ← mkForallFVars choices (← instantiateMVars type),
+                        value := ← mkLambdaFVars choices (← instantiateMVars value) })
+  let selfTy ← withLocalDeclsDND p.params fun ps => mkForallFVars ps o.type
+  let unused := mkApp (mkConst ``Inhabited.default [1]) selfTy
+  let done : X Summary := do
+    let value ← if recursive || name.isSome then pure (mkConst selfName) else instantiateMVars (value.beta #[mkConst selfName])
+    return { pattern := p, outcomes := o, value, thm }
+  if !recursive then
+    -- The variable for the function does not occur.
+    let value := value.bindingBody!.lowerLooseBVars 1 1
+    if name.isSome then
+      addDef selfName selfTy value
+      enableRealizationsForConst selfName
+    let result (ps : Array Expr) : MetaM Expr := return if name.isSome then mkAppN (mkConst selfName) ps else value.beta ps
+    let type ← p.theorem_ world config o fun ps => result ps
+    let pf ← withLocalDeclD `self selfTy fun self => do
+      forallBoundedTelescope type (p.arity o) fun xs _ => do
+        let body ← instantiateMVars (proof.beta (#[self] ++ xs ++ #[mkConst ``True.intro]))
+        let body := if body.containsFVar self.fvarId! then body.replaceFVar self unused else body
+        mkLambdaFVars xs body
+    add type pf
+    return ← done
+  defineRecursive selfName selfTy (value.beta #[mkConst selfName])
+  let f := mkConst selfName
+  let type ← p.theorem_ world config o fun ps => return mkAppN f ps
+  let k := p.arity o
+  let pf ← forallBoundedTelescope type k fun xs _ => do
+    let some m ← (measure p xs[:p.params.size].toArray : MetaM _) | throwError "no measure"
+    let nat := mkConst ``Nat
+    let motive ← withLocalDeclD `n nat fun n => forallBoundedTelescope type k fun ys claim => do
+      let some m' ← measure p ys[:p.params.size].toArray | throwError "no measure"
+      mkLambdaFVars #[n] (← mkForallFVars ys (← mkArrow (← mkEq m' n) claim))
+    let step ← withLocalDeclD `n nat fun n => do
+      let ihnTy ← withLocalDeclD `m nat fun m => do mkForallFVars #[m] (← mkArrow (← mkAppM ``LT.lt #[m, n]) (motive.beta #[m]))
+      withLocalDeclD `ih ihnTy fun ihn => forallBoundedTelescope type k fun ys claim => do
+        let ps := ys[:p.params.size].toArray
+        let some mys ← measure p ps | throwError "no measure"
+        withLocalDeclD `hm (← mkEq mys n) fun hm => do
+          let ihTy ← p.theorem_ world config o (fun ps => return mkAppN f ps) (less := some mys)
+          let ih ← forallBoundedTelescope ihTy (some (k + 1)) fun zs _ => do
+            let less := zs[k]!
+            let some mzs ← measure p zs[:p.params.size].toArray | throwError "no measure"
+            let less ← mkAppM ``Nat.lt_of_lt_of_eq #[less, hm]
+            mkLambdaFVars zs (mkAppN ihn (#[mzs, less] ++ zs[:k].toArray ++ #[← mkEqRefl mzs]))
+          let raw := proof.beta (#[f] ++ ys ++ #[ih])
+          let out := value.beta (#[f] ++ ps)
+          let P ← withLocalDeclD `z o.type fun z => do
+            let around := claim.getAppArgs
+            let own := if o.returned matches .update _ then some (ys[p.params.size + 1]!, ys[k - 2]!) else none
+            mkLambdaFVars #[z] (mkAppN claim.getAppFn (around.set! 3 (← o.post world ys[p.params.size]! z own)))
+          let some unfold ← getUnfoldEqnFor? selfName (nonRec := true) | throwError "no equation for {selfName}"
+          let eq := mkApp2 (mkConst ``id [0]) (← mkEq (mkAppN f ps) out) (mkAppN (mkConst unfold) ps)
+          mkLambdaFVars (#[n, ihn] ++ ys ++ #[hm]) (← mkEqMPR (← mkCongrArg P eq) raw)
+    let whole := mkAppN (mkConst ``Nat.strongRecOn [0]) #[motive, m, step]
+    mkLambdaFVars xs (mkAppN whole (xs ++ #[← mkEqRefl m]))
+  add type pf
+  done
+
+end
+
+/-! ## The command -/
+
+/-- `julia_function f (t : Tree) (n : Int64) := world v` defines the readable function `f` for
+the Julia function `v` of `world`, and proves `f.agrees`. Write `v [x, y]` to say how the
+arguments are stored, for types that have no standard form; objects are at the addresses `a`, or
+`a1`, `a2` and so on if there are several. -/
+syntax (name := juliaFunction) "julia_function " ident bracketedBinder* " := " ident term:max (term:max)? : command
+
+/-- The variables of `julia_function` name the parameters of a theorem, so none is unused. -/
+@[unused_variables_ignore_fn] def ignoreVariables : Lean.Linter.IgnoreFunction := fun _ stack _ =>
+  stack.any fun (s, _) => s.isOfKind ``juliaFunction
+
+/-- A call returns a value representing `x`, or unwinds with an exception of the given Julia type. -/
+def _root_.J2L.CallReturnsOrThrows {α : Type} [JuliaPrim α] (w : World) (f : Val) (args : List Val)
+    (heap : Heap) (z : Except JuliaError α) (heap' : Heap) (cfg : J2L.Config := J2L.Config.forWorld w) : Prop :=
+  match z with
+  | .ok x => ∃ v, CallReturns w f args heap v heap' cfg ∧ JuliaPrim.represents w x v
+  | .error e => ∃ v, typeNameOf w v = some e.typeName ∧ ∀ k : Around, ∃ n, run n (k.calling w heap f args cfg) =
+      { k.returning w heap' v cfg with exceptions := v :: k.exceptions, control := .unwinding v }
+
+theorem returns_or_throws_of {w : World} {cfg : J2L.Config} {f : Val} {args : List Val} {heap : Heap}
+    {α : Type} [JuliaPrim α] {z : Except JuliaError α} {H : Heap → Prop}
+    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (GivesOrThrows w H (IsPrim w) z)) :
+    ∃ heap', CallReturnsOrThrows w f args heap z heap' cfg ∧ H heap' := by
+  obtain ⟨_, heap', ⟨hh, hv⟩, hr⟩ := h
+  refine ⟨heap', ?_, hh⟩
+  cases z <;> obtain ⟨v, rfl, he⟩ := hv
+  · exact ⟨v, he, fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings⟩
+  · exact ⟨v, fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings, he⟩
+
+theorem _root_.J2L.CallReturnsOrThrows.closed {w : World} {f : Val} {args : List Val} {heap : Heap}
+    {α : Type} [JuliaPrim α] {z : Except JuliaError α} {H : Heap → Prop}
+    (h : ∃ heap', CallReturnsOrThrows w f args heap z heap' ∧ H heap') :
+    ∃ enough, ∀ fuel, enough ≤ fuel → J2L.Ends w z (runOn w heap fuel f args).outcome ∧ H (runOn w heap fuel f args).heap := by
+  obtain ⟨heap', hr, hh⟩ := h
+  cases z with
+  | ok x =>
+    obtain ⟨v, h, hv⟩ := hr
+    obtain ⟨n, hn⟩ := h.closed
+    refine ⟨n, fun fuel hf => ?_⟩
+    obtain ⟨ho, he⟩ := hn fuel hf
+    rw [ho, he]
+    exact ⟨hv, hh⟩
+  | error e =>
+    obtain ⟨v, hv, h⟩ := hr
+    obtain ⟨n, hn⟩ := h (.none w)
+    refine ⟨n + 1, fun fuel hf => ?_⟩
+    obtain ⟨m, rfl⟩ := Nat.le.dest hf
+    have h₁ : run (n + 1) ((Around.none w).calling w heap f args) =
+        { (Around.none w).returning w heap' v with exceptions := [v], control := .finished (.threw v) } := by
+      rw [run_add, hn]; rfl
+    unfold runOn
+    rw [run_add, h₁, run_finished m _ (.threw v) rfl]
+    exact ⟨⟨v, rfl, hv⟩, hh⟩
+
+/-- Statement and proof about the interpreter's call `f args`, from the summary `m`. -/
+def agreement (m : Summary) (world f : Expr) (args : Array Expr → Array Expr → Expr) : MetaM (Expr × Expr) := do
+  let k := m.pattern.arity m.outcomes
+  forallBoundedTelescope (← getConstInfo m.thm).type (nanDecls.size + k) fun all _ => do
+    let choices := all[:nanDecls.size].toArray
+    let config := mkAppN (mkConst ``withNaNs) (#[world] ++ choices)
+    let xs := all[nanDecls.size:].toArray
+    let ps := xs[:m.pattern.params.size].toArray
+    let heap := xs[ps.size]!
+    let start := ps.size + 1 + m.pattern.objects.size
+    let addrs := xs[ps.size + 1 : start].toArray
+    let floats := m.pattern.floats
+    let raw := xs[start : start + floats.size].toArray
+    let decoded := xs[start + floats.size : start + 2 * floats.size].toArray
+    let binders := choices ++ xs[:start].toArray ++ xs[start + 2 * floats.size:].toArray
+    let ran := mkAppN (mkConst m.thm) all
+    let x := m.value.beta ps
+    let α := m.outcomes.returned.type
+    let mut args := args ps addrs
+    for ((_, i), b) in floats.zip raw do
+      let x := ps[i]!
+      let v ← mkAppOptM ``JuliaPrim.val #[none, none, some world, some x]
+      let actual := mkApp (← kw v).appFn! b
+      args := args.replace fun t => if t == v then some actual else none
+    if m.outcomes.throws && !(m.outcomes.returned matches .number _) then
+      throwError "a method that can throw must return a number or a Boolean"
+    let (binders, proof) ← match m.outcomes.returned, m.outcomes.allocates with
+      | .number _, _ => do
+        let inst ← synthInstance (mkApp (mkConst ``JuliaPrim) α)
+        let thm := if m.outcomes.throws then ``returns_or_throws_of else ``returns_represented_of
+        pure (binders, mkAppN (mkConst thm) #[world, config, f, args, heap, α, inst, x, m.outcomes.leaves world heap none, ran])
+      | .nothing, false => pure (binders, mkAppN (mkConst ``returns_nothing_of) #[world, config, f, args, heap, x, ran])
+      | .object v, _ => pure (binders, mkAppN (mkConst ``returns_object_of) #[world, config, f, args, heap, α, mkConst v.at_, x, m.outcomes.leaves world heap none, ran])
+      | .update v, _ => do
+        let (s, own) := (xs[k - 2]!, xs[k - 1]!)
+        -- That the object has these parts says more than its view.
+        let view := xs[start + 2 * floats.size]!
+        let ran := ran.replaceFVar view (mkAppN (mkConst v.forget) #[heap, addrs[0]!, m.pattern.objects[0]!.2.beta ps, s, own])
+        let H := m.outcomes.leaves world heap (some (addrs[0]!, s))
+        pure (binders.erase view, mkAppN (mkConst ``returns_update_of) #[world, config, f, args, heap, α, mkConst v.owns, addrs[0]!, s, x, H, ran])
+      | _, _ => throwError "a result of this kind has no readable statement yet"
+    let mut proof := proof
+    for ((e, i), (b, h)) in (floats.zip (raw.zip decoded)).reverse do
+      let C ← withLocalDeclD `v (mkConst ``Val) fun v => do
+        let p := (← inferType proof).replace fun t =>
+          if t.isAppOfArity ``Val.bits 3 && t.appArg! == b then some v else none
+        mkLambdaFVars #[v] p
+      proof := mkApp4 (mkConst e.cover) world ps[i]! C (← mkLambdaFVars #[b, h] proof)
+    return (← mkForallFVars binders (← Core.betaReduce (← inferType proof)), ← mkLambdaFVars binders proof)
+
+/-- If `name` only calls a recursive helper: its equation with `name` in place of the helper, so
+that the reader sees the recursion. The equation is proved by cases on the value it splits on. -/
+partial def recursionEquation? (name : Name) : MetaM (Option (Expr × Expr)) := do
+  let some value := (← getConstInfo name).value? | return none
+  lambdaTelescope value fun ps body => do
+    let .const helper _ := body.getAppFn | return none
+    if helper == name || !(← isRecursiveDefinition helper) then return none
+    let args := body.getAppArgs
+    let some unfold ← getUnfoldEqnFor? helper (nonRec := true) | return none
+    let some (_, _, rhs) := (← instantiateForall (← inferType (mkConst unfold)) args).eq? | return none
+    -- `helper args'` is `name ps'` if `args'` is `args` for other parameters.
+    let fold (e : Expr) : MetaM (Option Expr) := do
+      if !e.isAppOfArity helper args.size then return none
+      let (xs, _, _) ← forallMetaTelescope (← inferType (mkConst name))
+      let pattern := args.map (·.replaceFVars ps xs)
+      unless ← (pattern.zip e.getAppArgs).allM fun (p, a) => isDefEq p a do return none
+      let e' ← instantiateMVars (mkAppN (mkConst name) xs)
+      return if e'.hasExprMVar then none else some e'
+    let failed ← IO.mkRef false
+    let rhs ← Meta.transform rhs (pre := fun e => do
+      if e.getAppFn.isConstOf helper && e.getAppNumArgs == args.size then
+        if let some e' ← fold e then return .continue e'
+        failed.set true
+      return .continue)
+    if ← failed.get then return none
+    let claim ← mkEq (mkAppN (mkConst name) ps) rhs
+    return some (← mkForallFVars ps claim, ← mkLambdaFVars ps (← prove claim))
+where
+  /-- By `rfl` once every value that is split on is a constructor. -/
+  prove (claim : Expr) : MetaM Expr := do
+    let g ← mkFreshExprSyntheticOpaqueMVar claim
+    close g.mvarId!
+    instantiateMVars g
+  close (g : MVarId) : MetaM Unit := g.withContext do
+    let some (_, lhs, rhs) := (← g.getType).eq? | throwError "not an equation"
+    let rhs ← whnfCore rhs
+    if let some m ← matchMatcherApp? rhs then
+      if let some x := m.discrs.find? (·.isFVar) then
+        for s in ← g.cases x.fvarId! do close s.mvarId
+        return
+    g.assign (← mkEqRefl lhs)
+
+@[command_elab juliaFunction] def elabJuliaFunction : Command.CommandElab := fun stx => do
+  let `(julia_function $name $bs* := $world $f $[$stored]?) := stx | throwUnsupportedSyntax
+  let name := (← getCurrNamespace) ++ name.getId
+  if (← getEnv).contains name then throwError "`{name}` is already declared"
+  let ms ← Command.runTermElabM fun _ => withOptions (Elab.async.set · false) <| Term.elabBinders bs fun ps => do
+    let world := mkConst (← realizeGlobalConstNoOverload world)
+    let f ← instantiateMVars (← Term.elabTermEnsuringType f (mkConst ``Val))
+    let .lit (.natVal globals) ← kw (mkApp (mkConst ``globalObjects) world) | throwError "Julia's global objects cannot be counted"
+    let views ← ps.mapM fun x => do viewOf? (← inferType x)
+    let objects := (ps.zip views).filterMap fun (x, v) => v.map (x, ·)
+    withLocalDeclsDND (objects.mapIdx fun i _ => (addressName objects.size i, mkConst ``Nat)) fun addrs => do
+      let args ← match stored with
+        | some stored => instantiateMVars (← Term.elabTermEnsuringType stored (mkApp (mkConst ``List [0]) (mkConst ``Val)))
+        | none => mkListLit (mkConst ``Val) (← ps.toList.mapM fun x => do
+            if let some i := objects.findIdx? (·.1 == x) then return mkApp (mkConst ``Val.obj) addrs[i]!
+            mkAppOptM ``JuliaPrim.val #[none, none, some world, some x])
+      let args ← Term.levelMVarToParam args
+      let call := mkApp2 (mkConst ``Control.call) f args
+      let run : X (Array Summary × Expr × Expr) := do
+        let call ← (nf (mkConst ``Control) call).run' none
+        let (shape, items) := (callShape call).run #[]
+        let slots ← items.mapM fun
+          | .address a => do
+            let some i := addrs.idxOf? a | throwError "an object that is not an argument"
+            return .object objects[i]!.2 (← mkLambdaFVars ps objects[i]!.1)
+          | .payload type _ b => do
+            if closed b then return .fixed b
+            if let some i := ps.idxOf? b then return .bits i
+            let some ty ← tyFor? world type | throwError "cannot read{indentExpr b}"
+            let some i := ps.findIdx? fun x => ty.stored x == b | throwError "cannot read{indentExpr b}"
+            return .number ty i
+        let params ← ps.mapM fun x => return (← x.fvarId!.getUserName, ← inferType x)
+        let m ← summarize world { shape, slots, params } (some name)
+        let argsOf ← mkLambdaFVars (ps ++ addrs) args
+        let (type, value) ← withLCtx {} {} <| agreement m world f fun ps addrs => argsOf.beta (ps ++ addrs)
+        return ((← get).summaries.push m, type, value)
+      let start : M (Array Summary × Expr × Expr) := do
+        let limit := mkApp (mkConst ``relationFuel) world
+        let fuel ← kw limit
+        let hf ← lemma_ (← mkEq limit fuel) (← mkEqRefl fuel)
+        run.run' { fuel := (fuel, hf) }
+      let ((ms, type, value), _) ← (start.run { world, base := name, globals, maxSteps := stepsPerMethod, unknownParts := true }).run {}
+      let general := name ++ `agreesWithNaNs
+      addDecl (.thmDecl { name := general, levelParams := [], type, value })
+      let cfg := mkApp (mkConst ``Config.forWorld) world
+      let defaults := #[mkApp (mkConst ``Config.nanChoice) cfg, mkApp (mkConst ``Config.negativeDefaultNaN) cfg]
+      let type := (← instantiateForall type defaults).replace fun t =>
+        if t.isAppOfArity ``withNaNs 3 then some cfg else none
+      addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type, value := mkAppN (mkConst general) defaults })
+      let bound := match ms.back?.bind (·.outcomes.memory) with
+        | none => ""
+        | some k => s!"\n\n`heap.size + {k} < 2 ^ 21` leaves room for {k} more objects below the interpreter's limit of about \
+            two million objects. `heap.Tidy` requires each shared empty memory on the heap to have the form the runtime allocates."
+      let action := if ms.back!.outcomes.throws then "returns the value or throws the type of exception" else "returns what"
+      addDocStringCore (name ++ `agrees) s!"On any heap that holds the arguments, and whatever frames wait for it, the unmodified \
+        interpreter's call {action} `{name}` says.{bound}"
+      -- The same for a call that starts the machine.
+      let (type, value) ← forallTelescope type fun xs claim => do
+        let h := mkAppN (mkConst (name ++ `agrees)) xs
+        let o := ms.back!.outcomes
+        let pf ← match o.returned with
+          | .number ty =>
+            if o.throws then mkAppM ``CallReturnsOrThrows.closed #[h]
+            else if (encoding? ty).isSome then mkAppM ``CallReturns.closed_represented #[h]
+            else if o.allocates then mkAppM ``CallReturns.closed_grown #[← mkAppM ``returns_grown_of #[h]]
+            else mkAppM ``CallReturns.closed #[← mkAppM ``returns_of #[h]]
+          | _ => mkAppM (if claim.isAppOf ``CallReturns then ``CallReturns.closed else
+              if claim.appArg!.bindingBody!.isAppOf ``And then ``CallReturns.closed_grown else ``CallReturns.closed_object) #[h]
+        return (← mkForallFVars xs (← Core.betaReduce (← inferType pf)), ← mkLambdaFVars xs pf)
+      addDecl (.thmDecl { name := name ++ `runs, levelParams := [], type, value })
+      let axioms ← collectAxioms (name ++ `agrees)
+      unless axioms.all (· ∈ [``propext, ``Classical.choice, ``Quot.sound]) do
+        throwError "`{name}.agrees` depends on the axioms {axioms}"
+      let addEquation (n : Name) (eq? : Option (Expr × Expr)) : TermElabM Expr := do
+        let (type, value) ← match eq? with
+          | some equation => pure equation
+          | none => do
+            let some unfold ← getUnfoldEqnFor? n (nonRec := true) | throwError "no equation for {n}"
+            pure ((← getConstInfo unfold).type, mkConst unfold)
+        addDecl (.thmDecl { name := n ++ `eq, levelParams := [], type, value })
+        return type
+      let type ← addEquation name (← recursionEquation? name)
+      let mut hints := ""
+      for helper in type.getUsedConstants do
+        if helper != name && name.isPrefixOf helper && (← isRecursiveDefinition helper) then
+          discard <| addEquation helper none
+          hints := hints ++ s!"\nUse `#check @{helper}.eq` to see the recursive cases of `{helper}`."
+      let equation ← forallTelescope type fun _ e => return (← ppExpr e).pretty
+      if !hints.isEmpty then addDocStringCore (name ++ `eq) hints.trimAscii.toString
+      addDocStringCore name s!"What the Julia function computes (`{name}.eq`):\n```\n{equation}\n```{hints}\n`{name}.agrees` ties it to the interpreter."
+      logInfo m!"{equation}{hints}"
+      return ms
+  for m in ms do modifyEnv (summariesExt.addEntry · m)
+
+end J2L.Import.Summarize

@@ -1,0 +1,29 @@
+name = "package_laws"
+defaultTargets = ["Laws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "wrapper"
+path = "project/src/wrapper.jl"
+
+[[input_file]]
+name = "project"
+path = "project/Project.toml"
+
+[[input_file]]
+name = "manifest"
+path = "project/Manifest.toml"
+
+[[input_dir]]
+name = "toy"
+path = "Toy"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["wrapper", "project", "manifest", "toy"]
+
+[[lean_lib]]
+name = "Laws"

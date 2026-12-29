@@ -2,6 +2,7 @@ import Lean.Elab.Tactic.BVDecide
 import Std.Tactic.BVDecide
 import Julia2Lean.Import.Files
 import Julia2Lean.Import.Method
+import Julia2Lean.Import.View
 
 /-!
 # `refute`: find an input that breaks a law
@@ -22,6 +23,8 @@ open Lean.Meta.Tactic.BVDecide
 def width? (ty : Expr) : Option (Nat × Name × Bool) := do
   let .const n _ := ty | none
   if n == ``Bool then return (1, n, false)
+  if n == ``Float then return (64, n, false)
+  if n == ``Float32 then return (32, n, false)
   let p ← Import.prims.find? (·.type == n)
   return (p.width, n, p.signed)
 
@@ -33,6 +36,9 @@ def number (signed : Bool) (width bits : Nat) : Int :=
 def ofBits (ty : Expr) (bits : Nat) : MetaM Expr := do
   let some (w, n, signed) := width? ty | throwError "refute: unsupported type {ty}"
   if n == ``Bool then return toExpr (bits == 1)
+  -- Keep the input bits in the term even when the kernel identifies two NaNs.
+  if n == ``Float then return mkApp (mkConst ``Float.ofBits) (toExpr bits.toUInt64)
+  if n == ``Float32 then return mkApp (mkConst ``Float32.ofBits) (toExpr bits.toUInt32)
   let k := number signed w bits
   if k < 0 then mkAppM ``Neg.neg #[← mkNumeral ty k.natAbs] else mkNumeral ty k.natAbs
 
@@ -41,13 +47,97 @@ def constants (e : Expr) : List Nat :=
   ((e.foldlM (m := StateM (List Nat)) (init := ()) fun _ e => do
     if let some n := e.rawNatLit? then modify (n :: ·)).run []).2.eraseDups
 
-def samples (ty : Expr) (constants : List Nat) (count : Nat) : MetaM (List Expr) := do
-  let some (w, _) := width? ty | throwError "refute: unsupported type {ty}"
+/-- Both signs of zero, infinity, the largest finite value, the smallest subnormal and
+the smallest normal, plus NaN, small numbers, constants from the law and random bits. -/
+def floatSamples (w : Nat) (constants literals : List Nat) (count seed : Nat) : List Nat := Id.run do
+  let sign := 2 ^ (w - 1)
+  let normal := 2 ^ (if w == 64 then 52 else 23)
+  let inf := sign - normal
+  let one := sign / 2 - normal
+  let two := one + normal
+  let three := two + normal / 2
+  let nan := inf + normal / 2
+  let edges := [0, sign, nan, sign + nan, nan + 1, one, sign + one, inf, sign + inf,
+                inf - 1, sign + inf - 1, 1, sign + 1, normal, sign + normal,
+                two, sign + two, three, sign + three, one - 1, one + 1]
+  let near := constants.flatMap fun c =>
+    [if w == 64 then (Float.ofNat c).toBits.toNat else (Float32.ofNat c).toBits.toNat, c]
+  if count ≤ edges.length then return edges.take count
+  let fixed := (edges ++ literals ++ near.filter (· < 2 ^ w)).eraseDups.take
+    (max (edges.length + literals.length) (count - count / 6) |>.min count)
+  let mut rng := mkStdGen seed
+  let mut random := []
+  for _ in [fixed.length:count] do
+    let (x, next) := randNat rng 0 (2 ^ w - 1)
+    rng := next
+    random := x :: random
+  return fixed ++ random
+
+def samples (ty : Expr) (constants literals : List Nat) (count : Nat) (seed := 0) : MetaM (List Expr) := do
+  let some (w, n, _) := width? ty | throwError "refute: unsupported type {ty}"
   if w == 1 then return ← [0, 1].mapM (ofBits ty)
+  if n == ``Float || n == ``Float32 then
+    return ← (floatSamples w constants literals count seed).mapM (ofBits ty)
   let h := 2 ^ (w - 1)
   let near := constants.flatMap fun c => [c, c + 1, c - 1, 2 ^ w - c]
   let all := ([0, 1, 2 ^ w - 1, h - 1, h, 2, 3] ++ near ++ [h / 2, h / 2 + 1, h - 2, h + 1] ++ List.range 200).filter (· < 2 ^ w) |>.eraseDups
   (all.take count).mapM (ofBits ty)
+
+/-- Grow two layers over the leaves. Cycle through the field samples rather than
+taking a Cartesian product at every node, and offset siblings to vary the shape. -/
+private def inputSamples (ty : Expr) (nums : List Nat) (literals : List (Name × Nat))
+    (count seed : Nat) : MetaM (List Expr) := do
+  let primitive := fun t k => samples t nums
+    (literals.filterMap fun (n, b) => if t.isConstOf n then some b else none) k seed
+  let some view ← Import.viewOf? ty | return ← primitive ty count
+  let ctors := (← getConstInfoInduct view.type).ctors
+  let n := max 3 (min 12 (count / (2 * ctors.length)))
+  let mut trees := #[]
+  let mut children := #[]
+  for depth in [:3] do
+    let mut batches := #[]
+    for ctor in ctors do
+      let fields ← forallTelescope (← getConstInfoCtor ctor).type fun xs _ => xs.mapM inferType
+      if fields.contains ty != (depth > 0) then continue
+      let mut columns := #[]
+      let mut child := 0
+      for t in fields do
+        if t == ty then
+          columns := columns.push (children, child)
+          child := child + 1
+        else
+          columns := columns.push ((← primitive t n).toArray, 0)
+      let batch := (Array.range (if fields.isEmpty then 1 else n)).map fun i =>
+        let stride := if i % 4 < 2 then 1 else 0
+        mkAppN (mkConst ctor) (columns.map fun (xs, offset) => xs[(i + stride * offset) % xs.size]!)
+      batches := batches.push batch
+    if batches.isEmpty then break
+    children := #[]
+    for i in [:n] do
+      for batch in batches do
+        if let some t := batch[i]? then children := children.push t
+    trees := trees ++ children
+  if trees.isEmpty then throwError "refute: no finite sample of {ty}"
+  return trees.toList
+
+/-- Read the kernel's bits, including its unique encoding of NaN. -/
+def valueBits? (w : Nat) (n : Name) (v : Expr) : MetaM (Option Nat) := do
+  let bits :=
+    if n == ``Float then mkApp (mkConst ``UInt64.toNat) (mkApp (mkConst ``Float.toBits) v)
+    else if n == ``Float32 then mkApp (mkConst ``UInt32.toNat) (mkApp (mkConst ``Float32.toBits) v)
+    else mkApp2 (mkConst ``BitVec.toNat) (mkNatLit w) (mkApp (mkConst (n ++ `toBitVec)) v)
+  let .ok bits := Kernel.whnf (← getEnv) (← getLCtx) bits | return none
+  return bits.rawNatLit?
+
+/-- A decimal literal is one candidate, not its mantissa and exponent separately. -/
+def floatLiterals (e : Expr) : MetaM (List (Name × Nat)) := do
+  e.foldlM (init := []) fun found v => do
+    let a := if v.isAppOfArity ``Neg.neg 3 then v.appArg! else v
+    let (``OfScientific.ofScientific, #[ty, _, _, _, _]) := a.getAppFnArgs | return found
+    let some (w, n, _) := width? ty | return found
+    unless (n == ``Float || n == ``Float32) && !v.hasLooseBVars do return found
+    let some bits ← valueBits? w n v | return found
+    return (n, bits) :: found
 
 /-- `call`, an imported function on numerals whose body is a loop: its value `some v`, if the
 loop ends soon, with a proof of `call = some v`. -/
@@ -75,26 +165,30 @@ where
   literal (ty r : Expr) : MetaM Expr := do
     let some (w, n, _) := width? ty | return r
     if w == 1 then return r
-    let .ok bits := Kernel.whnf (← getEnv) (← getLCtx) (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit w) (mkApp (mkConst (n ++ `toBitVec)) r)) | return r
-    let some k := bits.rawNatLit? | return r
+    let some k ← valueBits? w n r | return r
     ofBits ty k
 
 /-- The calls of imported functions in `e` whose arguments have no variables, innermost first. -/
-def importedCalls (e : Expr) : MetaM (Array (Expr × JuliaMethod)) := do
+def importedCalls (e : Expr) (replay := false) : MetaM (Array (Expr × JuliaMethod)) := do
   let methods := juliaMethods.getState (← getEnv)
-  let rec go (e : Expr) (found : Array (Expr × JuliaMethod)) : Array (Expr × JuliaMethod) :=
+  let rec go (e : Expr) (found : Array (Expr × JuliaMethod)) (applied := false) : Array (Expr × JuliaMethod) :=
     let found := match e with
-      | .app f a => go a (go f found)
+      | .app f a => go a (go f found true)
       | .lam _ d b _ | .forallE _ d b _ => go b (go d found)
-      | .mdata _ b | .proj _ _ b => go b found
+      | .mdata _ b => go b found applied
+      | .proj _ _ b => go b found
       | _ => found
-    match e.getAppFn with
+    if applied then found else match e.getAppFn.consumeMData with
     | .const c _ => match methods.find? c with
-      | some m => if !e.hasLooseBVars && !e.hasFVar && !found.any (·.1 == e) then found.push (e, m) else found
+      | some m => if found.any (·.1 == e) then found else found.push (e, m)
       | none => found
     | _ => found
   -- A function without all its arguments is not a call.
-  (go e #[]).filterM fun (e, _) => return !(← whnf (← inferType e)).isForall
+  (go e #[]).filterM fun (e, m) => do
+    if e.hasLooseBVars || e.hasFVar || (← whnf (← inferType e)).isForall then
+      if replay then throwError "refute: could not run `{m.call}` in Julia: it is not applied to concrete arguments"
+      return false
+    return true
 
 /-- Is `body` false at `vs`, by evaluation? If so, a proof. -/
 def disprove? (body : Expr) (vs : Array Expr) : MetaM (Option Expr) := do
@@ -122,13 +216,54 @@ partial def bySamples (tys : List (List Expr)) (body : Expr) (vs : Array Expr) :
       if let some r ← bySamples tys body (vs.push v) then return some r
     return none
 
-/-- `e` with the definitions of the imported functions in it. -/
-partial def unfoldImported (e : Expr) : MetaM Expr := do
-  let methods := juliaMethods.getState (← getEnv)
+/-- Inline primitive methods to expose their loops. Keep recursive functions by name:
+the compiler can run them but cannot compile their unfolded recursors. -/
+def unfoldImported (e : Expr) : MetaM Expr := do
   let env ← getEnv
-  return e.replace fun e => match e with
-    | .const c _ => if methods.contains c then (env.find? c).bind (·.value?) else none
-    | _ => none
+  let methods := juliaMethods.getState env
+  let views := juliaViews.getState env
+  let rec hasView : Expr → Bool
+    | .forallE _ ty b _ => views.contains ty.getAppFn.constName || hasView b
+    | _ => false
+  return e.replace fun e => do
+    let .const c _ := e | none
+    guard (methods.contains c)
+    let info ← env.find? c
+    guard (!hasView info.type)
+    info.value?
+
+/-- Compiled evaluation filters the Cartesian product. Only `disprove?` can certify a
+counterexample: in particular, compiled arithmetic may keep a different NaN payload. -/
+unsafe def byFloatSamples (values : List (List Expr)) (body : Expr) : MetaM (Option (Array Expr × Expr)) := do
+  let columns := values.map List.toArray
+  -- At high arity a Cartesian product would be enormous. Each column still
+  -- visits its entire edge set, followed by independently seeded random bits.
+  let product := columns.length ≤ 3
+  let predicate ← withLocalDeclD `i (mkConst ``Nat) fun i => do
+    let mut index := i
+    let mut args := #[]
+    for col in columns do
+      let size := mkNatLit col.size
+      let pos := mkApp2 (mkConst ``Nat.mod) index size
+      let xs ← mkArrayLit (← inferType col[0]!) col.toList
+      args := args.push (← mkAppM ``Array.getD #[xs, pos, col[0]!])
+      if product then index := mkApp2 (mkConst ``Nat.div) index size
+    let limited := Import.limitLoops (← getEnv) (mkRawNatLit 2000) (← unfoldImported body)
+    let p := limited.instantiateRev args
+    let some inst ← synthInstance? (mkApp (mkConst ``Decidable) p) |
+      throwError "refute: Lean cannot decide this law on samples. Use a Boolean comparison for types without DecidableEq."
+    mkLambdaFVars #[i] (mkApp2 (mkConst ``Decidable.decide) p inst)
+  let holds ← evalExpr (Nat → Bool) (← mkArrow (mkConst ``Nat) (mkConst ``Bool)) predicate
+  let trials := columns.foldl (fun n col => if product then n * col.size else max n col.size) 1
+  for i in [0:trials] do
+    if holds i then continue
+    let mut index := i
+    let mut vs := #[]
+    for col in columns do
+      vs := vs.push col[index % col.size]!
+      if product then index := index / col.size
+    if let some h ← disprove? body vs then return some (vs, h)
+  return none
 
 def bySolver (tys : Array Expr) (body : Expr) : TermElabM (Option (Array Expr × Expr)) := do
   let decls := tys.mapIdx fun i ty => (Name.mkSimple s!"x{i}", ty)
@@ -149,60 +284,141 @@ def bySolver (tys : Array Expr) (body : Expr) : TermElabM (Option (Array Expr ×
 
 /-! ## Asking Julia -/
 
-/-- A numeral as Julia code of the same type. -/
-def juliaNumber (ty v : Expr) : MetaM (Option String) := do
+/-- Preserve raw inputs and the actual result of each inner Julia call. Ordinary
+Lean computations have the kernel's one encoding for NaN. -/
+partial def argumentBits? (w : Nat) (n : Name) (v : Expr) : MetaM (Option Nat) := do
+  -- Reduce projections and matches, but stop before `ofBits` erases the payload.
+  let v ← withCanUnfoldPred (fun _ c => pure (c.name ∉ [``Float.ofBits, ``Float32.ofBits,
+    ``Float.abs, ``Float32.abs, ``Float.neg, ``Float32.neg, ``Neg.neg])) (whnf v)
+  if v.isAppOf ``Float.ofBits || v.isAppOf ``Float32.ofBits then
+    let toNat := if w == 64 then ``UInt64.toNat else ``UInt32.toNat
+    return (← Import.kw (mkApp (mkConst toNat) v.appArg!)).rawNatLit?
+  if v.isAppOf ``Neg.neg || v.isAppOf ``Float.neg || v.isAppOf ``Float32.neg then
+    return (← argumentBits? w n v.appArg!).map (Nat.xor · (2^(w-1)))
+  if v.isAppOf ``Float.abs || v.isAppOf ``Float32.abs then
+    return (← argumentBits? w n v.appArg!).map (· % 2^(w-1))
+  valueBits? w n v
+
+/-- The Julia argument and the corresponding argument to the checked run. -/
+def juliaNumber (ty v : Expr) : MetaM (Option (String × Expr)) := do
   let some (w, n, signed) := width? ty | return none
   if n == ``Bool then
     let .ok v := Kernel.whnf (← getEnv) (← getLCtx) v | return none
-    return some (if v.isConstOf ``Bool.true then "true" else "false")
-  let .ok bits := Kernel.whnf (← getEnv) (← getLCtx) (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit w) (mkApp (mkConst (n ++ `toBitVec)) v)) | return none
-  let some bits := bits.rawNatLit? | return none
+    if v.isConstOf ``Bool.true then return some ("true", v)
+    if v.isConstOf ``Bool.false then return some ("false", v)
+    return none
+  if n == ``Float || n == ``Float32 then
+    let some bits ← argumentBits? w n v | return none
+    return some (Import.floatArgument w bits, Import.rawArgument w bits)
+  let some bits ← valueBits? w n v | return none
   let k := number signed w bits
-  if n == ``Int64 then return some (if k == -2 ^ 63 then "typemin(Int64)" else toString k)
-  return some s!"{n}({k})"
+  if n == ``Int64 then return some ((if k == -2 ^ 63 then "typemin(Int64)" else toString k), v)
+  return some (s!"{n}({k})", v)
+
+/-- Preorder tokens for Julia and the corresponding constructor expression for the reader. -/
+private partial def treeText (v : Expr) (nested := false) : MetaM (String × String) := do
+  let ty ← inferType v
+  if let some (w, n, signed) := width? ty then
+    if n == ``Bool then
+      let some (s, _) ← juliaNumber ty v | throwError "refute: expected a Boolean, got {v}"
+      return (if s == "true" then "1" else "0", s)
+    if n == ``Float || n == ``Float32 then
+      let some b ← argumentBits? w n v | throwError "refute: expected a float, got {v}"
+      let x := if w == 64 then Float.ofBits b.toUInt64 else (Float32.ofBits b.toUInt32).toFloat
+      if x.isNaN then return (toString b, "NaN")
+      if x.isInf then return (toString b, if x < 0.0 then "-Inf" else "Inf")
+      if x == 0.0 then return (toString b, if b == 0 then "0.0" else "-0.0")
+      -- Lean prints only six fractional digits. Keep the bits if rounding changes the value.
+      if let .inr decimal := JsonNumber.fromFloat? x then
+        let y := decimal.toFloat
+        if (if w == 64 then y else y.toFloat32.toFloat) == x then
+          let text := toString decimal
+          return (toString b, if text.contains '.' then text else text ++ ".0")
+      return (toString b, Import.floatArgument w b)
+    let some b ← valueBits? w n v | throwError "refute: expected an integer, got {v}"
+    let s := toString (number signed w b)
+    return (s, s)
+  let v ← whnf v
+  let .const name _ := v.getAppFn | throwError "refute: expected a constructor, got {v}"
+  let ctor ← getConstInfoCtor name
+  let fields ← v.getAppArgs.mapM (treeText · true)
+  let wire := ",".intercalate (toString ctor.cidx :: fields.toList.map Prod.fst)
+  let text := " ".intercalate (ctor.name.getString! :: fields.toList.map Prod.snd)
+  return (wire, if nested && !fields.isEmpty then s!"({text})" else text)
+
+/-- Reinsert a NaN that Julia actually returned, including successful loops and
+methods that can throw. Outer calls receive these bits, not a fresh NaN. -/
+private partial def nanResult (ty : Expr) (raw : Nat) : MetaM Expr := do
+  match ty.getAppFnArgs with
+  | (``Option, #[t]) => mkSome t (← nanResult t raw)
+  | (``Except, #[err, t]) => return mkApp3 (mkConst ``Except.ok [0, 0]) err t (← nanResult t raw)
+  | _ => ofBits ty raw
 
 /-- How long Julia may take for the calls of a counterexample, in seconds. -/
 def patience : Nat := 20
 
 /-- What Julia says about each call of an imported function in `p`: a line of text. -/
-unsafe def askJulia (p : Expr) : TermElabM (Array MessageData) := do
+unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM (Array MessageData) := do
   let mut lines := #[]
-  for (e, m) in ← importedCalls p do
-    let arguments ← e.getAppArgs.toList.mapM fun a => do juliaNumber (← inferType a) a
-    let some arguments := arguments.mapM id | do
-      lines := lines.push m!"could not run `{m.call}` in Julia: an argument did not reduce to a number or Boolean"
-      continue
-    let call := s!"{m.call}({", ".intercalate arguments})"
-    let inLean ← do
-      let some value := (← getConstInfo m.name).value? | continue
-      evalExpr String (mkConst ``String) (← mkAppM ``JuliaText.text #[(Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta e.getAppArgs])
+  let mut results : Std.HashMap Expr Expr := {}
+  for (e, m) in ← importedCalls (← Core.betaReduce p) true do
+    let actual := e.replace results.get?
+    let mut arguments := #[]
+    let mut names := #[]
+    let mut rawArgs := #[]
+    for a in actual.getAppArgs do
+      let ty ← inferType a
+      if let some view ← Import.viewOf? ty then
+        let (wire, text) ← treeText a
+        arguments := arguments.push s!"Main.J2LImport.treeinput({repr view.type.toString},\"{wire}\")"
+        let vars := trees.filter (·.1 == a)
+        names := names.push (if vars.size == 1 then vars[0]!.2.toString else text)
+      else
+        let some (arg, bits) ← juliaNumber ty a |
+          throwError "could not run `{m.call}` in Julia: an argument did not reduce to a number or Boolean"
+        arguments := arguments.push arg
+        names := names.push arg
+        rawArgs := rawArgs.push bits
+    let call := s!"{m.call}({", ".intercalate arguments.toList})"
+    let treeCall := rawArgs.size != arguments.size
+    let result ← if treeCall then pure actual else do
+      let some value := (← getConstInfo m.name).value? | throwError "`{m.name}` has no value"
+      pure ((Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta actual.getAppArgs)
+    let inLean ← evalExpr String (mkConst ``String) (← mkAppM ``JuliaText.text #[result])
     let folder := (← findOLean m.module).parent.getD "."
     let original ← IO.FS.readFile (folder / "path")
     let source := folder / "source" / (System.FilePath.mk original).fileName.getD "source.jl"
-    let (cmd, args) ← Import.juliaCommand
+    let (cmd, args) ← Import.juliaCommand (← IO.FS.readFile (folder / "project"))
     let translator ← Import.translatorFolder
     let args := args ++ #["--startup-file=no", (translator / "import.jl").toString, "--call", source.toString, original, call]
-    let done ← try Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd args }] 1 patience IO.checkCanceled
-      catch _ => pure {}
-    let line := match done.find? `julia with
-      | some (some f) =>
-        if f.exitCode == 0 then f.stdout.trimAscii.toString else ""
-      | some none => "does not end"
-      | none => ""
-    if line.isEmpty then lines := lines.push m!"{said call inLean} (computed in Lean, because Julia could not run)"
-    else if line == inLean then lines := lines.push m!"{said call line}"
-    else throwError "{m.name} disagrees with Julia: {said call line} in Julia, and {said call inLean} in Lean"
+    let done ← Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd args }] 1 patience IO.checkCanceled
+    let some (some f) := done.find? `julia | throwError "Julia did not finish {call} within {patience} seconds"
+    let line := f.stdout.trimAscii.toString
+    if f.exitCode != 0 then throwError "Julia could not run {call} (exit {f.exitCode}): {f.stderr}"
+    if line.isEmpty then throwError "Julia gave no result for {call}"
+    let agrees ← if !treeCall then Import.compareText m.name (pure rawArgs) line inLean
+      else if inLean == "NaN" || inLean == "NaN32" then pure (Import.nanBits? line inLean).isSome
+      else pure (line == inLean)
+    unless agrees do
+      throwError "{m.name} disagrees with Julia: {said call line} in Julia, and {said call inLean} in Lean"
+    let mut shown := inLean
+    if let some raw := Import.nanBits? line inLean then
+      let w := if inLean == "NaN" then 64 else 32
+      shown := Import.floatArgument w raw
+      results := results.insert e (← nanResult (← inferType e) raw)
+    let display := s!"{m.call}({", ".intercalate names.toList})"
+    lines := lines.push m!"{said display shown}"
   return lines
 where
   said (call result : String) : String :=
     if result == "does not end" then s!"{call} does not end within {patience} seconds"
     else if result.startsWith "throws" then s!"{call} {result}" else s!"{call} = {result}"
 
-/-- The leading variables of `e` with a number type, and the rest. -/
-partial def peel (e : Expr) (vars : Array (Name × Expr)) : Array (Name × Expr) × Expr :=
-  match e with
-  | .forallE n ty b _ => if (width? ty).isSome then peel b (vars.push (n, ty)) else (vars, e)
-  | _ => (vars, e)
+/-- The leading variables with a primitive type or a registered view, and the rest. -/
+partial def peel (e : Expr) (vars : Array (Name × Expr)) : MetaM (Array (Name × Expr) × Expr) := do
+  if let .forallE n ty b _ := e then
+    if (width? ty).isSome || (← Import.viewOf? ty).isSome then return ← peel b (vars.push (n, ty))
+  return (vars, e)
 
 syntax (name := refute) "refute" : tactic
 
@@ -216,19 +432,35 @@ syntax (name := refute) "refute" : tactic
     | none => do
       let hyps ← (← getLCtx).foldlM (init := #[]) fun hs d => return if d.isImplementationDetail then hs else hs.push d.toExpr
       instantiateMVars (← mkForallFVars hyps target)
-  let (vars, body) := peel (← zetaReduce all) #[]
-  if vars.isEmpty then throwError "refute: the goal is not a law about integers or Booleans"
-  let count := match vars.size with | 1 => 300 | 2 => 40 | 3 => 12 | 4 => 6 | _ => 3
-  let numerals := constants (← unfoldImported body)
-  let values ← vars.toList.mapM fun (_, ty) => samples ty numerals count
-  let found ← match ← bySamples values body #[] with
+  let (vars, body) ← peel (← zetaReduce all) #[]
+  if vars.isEmpty then throwError "refute: the goal is not a law about numbers, Booleans or registered views"
+  let sampleOnly := vars.any fun (_, ty) => (width? ty).isNone || ty.isConstOf ``Float || ty.isConstOf ``Float32
+  let count := match vars.size with
+    | 1 => if sampleOnly then 96 else 300
+    | 2 => 40
+    | 3 => if sampleOnly then 24 else 12
+    | 4 => if sampleOnly then 96 else 6
+    | _ => if sampleOnly then 96 else 3
+  let unfolded ← unfoldImported body
+  let numerals := constants unfolded
+  let literals ← if sampleOnly then floatLiterals unfolded else pure []
+  let values ← vars.toList.mapIdxM fun i (_, ty) => inputSamples ty numerals literals count i
+  let found ← match ← if sampleOnly then byFloatSamples values body else bySamples values body #[] with
     | some r => pure (some r)
-    | none => try bySolver (vars.map (·.2)) body catch _ =>
-      throwError "refute: small and extreme values satisfy this law, and the SAT solver cannot decide it"
+    | none => do
+      if sampleOnly then throwError "refute: the sampled inputs give no counterexample"
+      try bySolver (vars.map (·.2)) body catch _ =>
+        throwError "refute: small and extreme values satisfy this law, and the SAT solver cannot decide it"
   let some (vs, h) := found | throwError "refute: small and extreme values satisfy this law, and the SAT solver finds no counterexample"
-  let inputs := MessageData.joinSep ((vars.zip vs).toList.map fun ((n, _), v) => m!"{n.eraseMacroScopes} = {v}") ", "
-  let calls ← askJulia (body.instantiateRev vs)
-  let report := m!"{inputs}{MessageData.joinSep (calls.toList.map fun c => m!"\n{c}") ""}"
+  let mut inputs := #[]
+  let mut trees := #[]
+  for (n, ty) in vars, v in vs do
+    let name := n.eraseMacroScopes
+    let (_, text) ← treeText v
+    if (width? ty).isNone then trees := trees.push (v, name)
+    inputs := inputs.push m!"{name} = {text}"
+  let calls ← askJulia (body.instantiateRev vs) trees
+  let report := m!"{MessageData.joinSep inputs.toList ", "}{MessageData.joinSep (calls.toList.map fun c => m!"\n{c}") ""}"
   unless negated.isSome do throwError "this law is false: {report}"
   logInfo m!"counterexample: {report}"
   goal.assign (← withLocalDeclD `h all fun x => do mkLambdaFVars #[x] (mkApp h (mkAppN x vs)))

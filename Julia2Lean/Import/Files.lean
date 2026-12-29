@@ -17,10 +17,10 @@ namespace J2L.Import
 open Lean System
 
 /-- The command that runs Julia: `$JULIA`, or `julia +1.13.3`. -/
-def juliaCommand : IO (String × Array String) := do
+def juliaCommand (project : String) : IO (String × Array String) := do
   let words := ((← IO.getEnv "JULIA").getD "julia +1.13.3").splitOn " " |>.filter (· ≠ "")
   match words with
-  | cmd :: args => return (cmd, args.toArray)
+  | cmd :: args => return (cmd, args.toArray.push s!"--project={project}")
   | [] => throw <| IO.userError "the environment variable JULIA is empty"
 
 /-- The folders above `p`, nearest first. -/
@@ -72,43 +72,114 @@ def lexicalPath (path : FilePath) : FilePath :=
     | _, _ => part :: parts
   mkFilePath parts.reverse
 
-/-- What `lakefile.toml` says about `module` and the Julia file it reads. -/
-inductive Tracking where
-  /-- Lake builds `module` again when the Julia file changes. -/
-  | tracked
-  /-- Lake builds `module` and does not know about the Julia file. -/
-  | untracked
-  /-- Lake does not build `module`, so nothing about it can become stale. -/
-  | notBuilt
+open Lake.Toml
 
-open Lake.Toml in
-def tracking (lakefile project julia : FilePath) (module : Name) : IO Tracking := do
-  let input := Parser.mkInputContext (← IO.FS.readFile lakefile) lakefile.toString
-  let .ok config ← (loadToml input).toBaseIO | throw <| IO.userError s!"{lakefile} is not valid"
-  let targets := (tables config `input_file).map (true, ·) ++ (tables config `input_dir).map (false, ·)
-  let inputs : Array String := targets.filterMap fun (isFile, target) => do
+private def toml (path : FilePath) : IO Table := do
+  let input := Parser.mkInputContext (← IO.FS.readFile path) path.toString
+  let .ok config ← (loadToml input).toBaseIO | throw <| IO.userError s!"{path} is not valid TOML"
+  return config
+
+private def tables (config : Table) (kind : Name) : Array Table :=
+  match config.find? kind with
+  | some (.array _ values) => values.filterMap fun | .table _ t => some t | _ => none
+  | _ => #[]
+
+private def strings (table : Table) (key : Name) : Array String :=
+  match table.find? key with
+  | some (.string _ s) => #[s]
+  | some (.array _ values) => values.filterMap fun | .string _ s => some s | _ => none
+  | _ => #[]
+
+structure LakeInput where
+  name : String
+  path : FilePath
+  dir : Bool
+
+/-- Each library or executable that builds the module has its own `needs`. -/
+structure LakeInputs where
+  root : FilePath
+  targets : Array LakeInput
+  needs : Array (Array String)
+
+def lakeInputs (root : FilePath) (module : Name) : IO LakeInputs := do
+  let config ← toml (root / "lakefile.toml")
+  let targets := (tables config `input_file).map (false, ·) ++ (tables config `input_dir).map (true, ·)
+  let targets := targets.filterMap fun (dir, target) => do
     let name ← (strings target `name)[0]?
-    let path := lexicalPath (project / (((strings target `path)[0]?).getD name : String))
-    guard (if isFile then path == julia else (foldersAbove julia).contains path && !target.contains `filter)
-    return name
+    guard (!target.contains `filter)
+    let path := lexicalPath (root / ((strings target `path)[0]?.getD name : String))
+    return LakeInput.mk name path dir
   let owners := (tables config `lean_lib ++ tables config `lean_exe).filter fun target =>
     -- `Laws.*` and `Laws.+` in `globs` mean the modules below `Laws`.
     let globs := (strings target `globs).map fun g => ((g.dropSuffix ".*").toString.dropSuffix ".+").toString
     let roots := strings target `roots ++ strings target `root
     let roots := if roots.isEmpty then strings target `name else roots
     (roots ++ globs).any fun r => r.toName.isPrefixOf module
-  if owners.isEmpty then return .notBuilt
-  return if owners.all fun target => (strings target `needs).any inputs.contains then .tracked else .untracked
-where
-  tables (config : Table) (kind : Name) : Array Table :=
-    match config.find? kind with
-    | some (.array _ values) => values.filterMap fun | .table _ t => some t | _ => none
-    | _ => #[]
-  strings (table : Table) (key : Name) : Array String :=
-    match table.find? key with
-    | some (.string _ s) => #[s]
-    | some (.array _ values) => values.filterMap fun | .string _ s => some s | _ => none
-    | _ => #[]
+  return { root, targets, needs := owners.map (strings · `needs) }
+
+/-- The manifest must be named explicitly. An input directory may contain many projects. -/
+def LakeInputs.project? (i : LakeInputs) : IO (Option FilePath) := do
+  let mut project := none
+  for t in i.targets do
+    unless !t.dir && t.path.fileName == some "Manifest.toml" && i.needs.any (·.contains t.name) do continue
+    if project.isSome && project != t.path.parent then
+      throw <| IO.userError "more than one Manifest.toml in `needs`: choose one Julia project per library"
+    project := t.path.parent
+  return project
+
+private def inputPath (root path : FilePath) : String := Id.run do
+  let mut up := ""
+  for dir in root :: foldersAbove root do
+    if let some rest := path.toString.dropPrefix? (dir.toString.push FilePath.pathSeparator) then
+      return up ++ rest.toString
+    up := up ++ "../"
+  return path.toString
+
+/-- Reuse targets that exist but are missing from `needs`. -/
+def LakeInputs.instructions (i : LakeInputs) (paths : Array (FilePath × Bool)) : String := Id.run do
+  let mut declarations := ""
+  let mut missing := false
+  let mut names := i.needs[0]?.getD #[]
+  for (path, dir) in paths do
+    let covers (t : LakeInput) := (t.path == path && t.dir == dir) ||
+      (t.dir && path.fileName != some "Manifest.toml" && (foldersAbove path).contains t.path)
+    if i.needs.all (fun ns => i.targets.any fun t => covers t && ns.contains t.name) && !i.needs.isEmpty then continue
+    missing := true
+    let p := inputPath i.root path
+    let name := ((i.targets.find? covers).map (·.name)).getD (path.fileName.getD p)
+    if !(i.targets.any covers) then
+      declarations := declarations ++ s!"[[input_{if dir then "dir" else "file"}]]\nname = {repr name}\n"
+      if p != name then declarations := declarations ++ s!"path = {repr p}\n"
+      declarations := declarations ++ "\n"
+    if !names.contains name then names := names.push name
+  if !missing then return ""
+  return s!"Add the missing inputs to lakefile.toml:\n\n{declarations}In the library's [[lean_lib]] or [[lean_exe]]:\n\nneeds = {repr names.toList}"
+
+/-- A package can load itself even when its manifest omits `path = "."`.
+Track its source directories separately because Lake can build inside the package. -/
+def developmentRoots (project : FilePath) : IO (Array FilePath) := do
+  let manifest ← toml (project / "Manifest.toml")
+  let deps := match manifest.find? `deps with
+    | some (.table _ t) => t
+    | _ => manifest  -- format 1
+  let mut roots := #[]
+  let mut isPackage := (← toml (project / "Project.toml")).contains `name
+  for name in deps.keys do
+    for dep in tables deps name do
+      if let some path := (strings dep `path)[0]? then
+        let root := lexicalPath (project / (path : String))
+        if root == project then isPackage := true
+        else if !roots.contains root then roots := roots.push root
+  if isPackage then
+    for dir in #[project / "src", project / "ext"] do
+      if (← dir.isDir) && !roots.contains dir then roots := roots.push dir
+  return roots
+
+structure JuliaProject where
+  /-- Julia's `--project` argument, also used by sample calls and `refute`. -/
+  arg : String := "@stdlib"
+  files : Array FilePath := #[]
+  roots : Array FilePath := #[]
 
 /-! ## Processes -/
 
@@ -180,6 +251,13 @@ partial def runJobs (jobs : Array Job) (atOnce seconds : Nat) (cancelled : IO Bo
 /-- Hash of the files at `paths`, in this order. -/
 def hashFiles (paths : Array FilePath) (seed : UInt64) : IO UInt64 :=
   paths.foldlM (init := seed) fun h p => return mixHash h (hash (← IO.FS.readBinFile p))
+
+def JuliaProject.fingerprint (p : JuliaProject) : IO UInt64 := do
+  let mut files := p.files
+  for root in p.roots do
+    files := files ++ (← (← root.walkDir).filterM fun f => return !(← f.isDir))
+  files := files.qsort (·.toString < ·.toString)
+  hashFiles files (hash (p.arg, files.map (·.toString)))
 
 def translatorHash (folder : FilePath) : IO UInt64 := do
   let files := (← folder.readDir).map (·.path) |>.filter (·.extension == some "jl") |>.qsort (·.toString < ·.toString)

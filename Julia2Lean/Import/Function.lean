@@ -48,8 +48,10 @@ def Results.leaf (r : Results) (facts : Facts) (o : Expr) : MetaM (Expr × Expr)
   | (``Outcome.returned, #[v]) =>
     let (``Val.bits, #[_, _, p]) := v.getAppFnArgs | throwError "it returns something other than a number"
     let (x, h) ← lift r.ty facts p
-    let f ← withLocalDeclD `p (← inferType p) fun q => mkLambdaFVars #[q] (mkApp o.appFn! (mkApp v.appFn! q))
-    done (if r.throws then mkApp3 (mkConst ``Except.ok [0,0]) (mkConst ``JuliaError) r.ty.E x else x) (← mkCongrArg f h)
+    let represents ← match r.ty with
+      | .float64 | .float32 => mkAppM ``And.intro #[← mkEqRefl v.getAppArgs[0]!, h]
+      | _ => mkCongrArg v.appFn! h
+    done (if r.throws then mkApp3 (mkConst ``Except.ok [0,0]) (mkConst ``JuliaError) r.ty.E x else x) represents
   | (``Outcome.threw, #[e]) =>
     let some name ← evalString? (mkApp2 (mkConst ``typeNameOf) r.world e) | throwError "it throws a mutable object"
     let error := match errorNames.find? (·.2 == name) with
@@ -82,10 +84,27 @@ structure Tree where
   v : Expr
   h : Expr
 
+/-- The machine gets arbitrary bits, including noncanonical NaNs. Only their
+decoded value may occur in the readable function. -/
+structure Input where
+  param : Expr
+  raw : Expr
+  value : Expr
+  decoded : Expr
+  cover : Option Name
+
+def readableInputs (inputs : Array Input) (e : Expr) : Expr :=
+  inputs.foldl (init := e) fun e i =>
+    if i.cover.isNone then e else e.replace fun a => if a == i.decoded then some i.param else none
+
+def nanReason := "its result may depend on the sign or payload of a NaN, which Julia does not fix; test `isnan` first"
+
 structure Ctx where
   results : Results
   base : Name
   found : Array LoopInfo
+  inputs : Array Input
+  choices : Array Expr
 
 structure Loop where
   /-- The step as a function of all variables, and as an argument for `whileLoop`. -/
@@ -167,11 +186,14 @@ theorem decide_congr' {q q' : Prop} [Decidable q] [Decidable q'] (h : q ↔ q') 
 def Ty.load (t : Ty) (x : Expr) : Expr :=
   match t with
   | .int p => p.ofBV x
+  | .float64 => mkApp (mkConst ``read64) x
+  | .float32 => mkApp (mkConst ``read32) x
   | .bool => x
 
 /-- The machine's loop variable `e` as a readable value `y`, with a proof of `t.load e = y`. -/
 def readVariable (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
   match t with
+  | .float64 | .float32 => lift t facts e
   | .int p =>
     let (y, h) ← lift t facts e
     return (y, ← castEq (p.ofBV e) y (← mkCongrArg (mkConst (p.type ++ `ofBitVec)) h))
@@ -312,10 +334,42 @@ def renameBinders (e : Expr) : List Name → Expr
     | .lam _ d b i => .lam n d (renameBinders b ns) i
     | _ => e
 
+theorem canonical64 (b : BitVec 64) (h : ¬(read64 b).isNaN = true) :
+    b = (read64 b).toBits.toBitVec :=
+  (read64_bits b (by rw [float_nan_bits]; exact h)).symm
+
+theorem canonical32 (b : BitVec 32) (h : ¬(read32 b).isNaN = true) :
+    b = (read32 b).toBits.toBitVec :=
+  (read32_bits b (by rw [float_nan_bits32]; exact h)).symm
+
+theorem not_true_of_false {b : Bool} (h : b = false) : ¬ b = true := by simp [h]
+
+/-- On the non-NaN branch, a bit inspection can use the decoded float's bits.
+Leave already decoded occurrences alone, so the rewrite cannot repeat itself. -/
+def guardedBits? (h e : Expr) : MetaM (Option (Expr × Expr)) := do
+  let p ← inferType h
+  let (``Eq, #[_, test, v]) := (p.not?.getD p).getAppFnArgs | return none
+  let (f, #[decoded]) := test.getAppFnArgs | return none
+  unless f == ``Float.isNaN || f == ``Float32.isNaN do return none
+  let (g, #[b]) := decoded.getAppFnArgs | return none
+  unless g == ``read64 || g == ``read32 do return none
+  let hn ← if p.not?.isSome && v.isConstOf ``Bool.true then pure h else
+    if p.not?.isNone && v.isConstOf ``Bool.false then mkAppM ``not_true_of_false #[h] else return none
+  let hb := mkApp2 (mkConst (if f == ``Float.isNaN then ``canonical64 else ``canonical32)) b hn
+  let some (_, _, b') := (← inferType hb).eq? | return none
+  let replace (x : Expr) := e.replace fun a =>
+    if a == decoded then some a else if a == b then some x else none
+  let e' := replace b'
+  if e' == e then return none
+  let motive ← withLocalDeclD `b (← inferType b) fun x => mkLambdaFVars #[x] (replace x)
+  return some (e', ← mkCongrArg motive hb)
+
 mutual
 
 /-- A readable value for the machine's result `e` inside the loops `levels`. -/
 partial def tree (facts : Facts) (levels : List Level) (e : Expr) : BuildM Tree := do
+  if let h :: _ := facts then
+    if let some (e', he) ← guardedBits? h e then return ← transport e' he
   match e.getAppFnArgs with
   | (``ite, #[_, .app (.const ``Not _) q, inst, a, b]) =>
     let h ← mkAppOptM ``ite_flip #[none, some q, some inst, none, some a, some b]
@@ -390,10 +444,23 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   let (ends, value, pass) ← withLocalDeclsDND ((variableNames info live []).zip leanTys.toArray) fun ys =>
     withLocalDeclsDND raw fun xs => do
       let vars := (live.zip (tys.zip ys)).foldl (init := xs) fun vars (i, ty, y) =>
-        vars.set! i (match ty with | .int p => p.toBV y | .bool => y)
+        vars.set! i (match ty with | .int p => p.toBV y | .bool => y | _ => xs[i]!)
       let t ← tree facts (level :: levels) (← reduceProjections (body.beta #[tupleE (types.zip vars.toList)]))
-      return (t.ends, ← mkLambdaFVars ys t.v, ← mkLambdaFVars (ys ++ xs) t.h)
+      -- A raw NaN payload need not round-trip through Lean's Float. Abstract only
+      -- its decoded value, keeping the proof quantified over every raw payload.
+      let value := (live.zip (tys.zip ys)).foldl (init := t.v) fun v (i, ty, y) =>
+        match ty with
+        | .float64 | .float32 =>
+          let decoded := ty.load xs[i]!
+          v.replace fun a => if a == decoded then some y else none
+        | _ => v
+      return (t.ends, ← mkLambdaFVars ys value, ← mkLambdaFVars (ys ++ xs) t.h)
   -- The step takes the values it uses from outside the loop as parameters.
+  let ctx ← read
+  let value := readableInputs ctx.inputs value
+  if ctx.choices.any (fun x => value.containsFVar x.fvarId!) ||
+      ctx.inputs.any (fun i => i.cover.isSome && value.containsFVar i.raw.fvarId!) then
+    throwError nanReason
   let lctx ← getLCtx
   let params := ((collectFVars {} value).fvarIds.qsort fun a b => (lctx.get! a).index < (lctx.get! b).index).map mkFVar
   let value := renameBinders value (variableNames info live (params.toList.map fun p => (lctx.get! p.fvarId!).userName)).toList
@@ -404,7 +471,8 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   if let some l := (← get).find? fun l => (env.find? l.name).any (·.value! == definition) then
     name := l.name
   else addDef name (← inferType definition) definition
-  let step ← withLocalDeclD `x Y fun y => mkLambdaFVars #[y] (mkAppN (mkConst name) (params ++ (projections leanTys y).toArray))
+  let actual := params.map fun p => ((ctx.inputs.find? (·.param == p)).map (·.decoded)).getD p
+  let step ← withLocalDeclD `x Y fun y => mkLambdaFVars #[y] (mkAppN (mkConst name) (actual ++ (projections leanTys y).toArray))
   let stepTy := mkApp2 (mkConst ``Sum [0,0]) Y Z
   let hstep ← withLocalDeclD `x X fun x => do
     let comps := (projections types x).toArray
@@ -419,7 +487,7 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   let before ← do
     let some init := live.mapM fun i => info.init[i]! | pure none
     if init.any fun e => e.hasAnyFVar fun f => !lctx.contains f then pure none else
-    let some init := (init.zip tys).mapM fun (e, ty) => (match ty with | .int _ => some e | .bool => loadedBool? e) | pure none
+    let some init := (init.zip tys).mapM fun (e, ty) => (match ty with | .bool => loadedBool? e | _ => some e) | pure none
     let ys ← (init.zip tys).mapM fun (e, ty) => return (← readVariable ty facts e).1
     pure (some (tupleE (leanTys.zip ys.toList)))
   modify (·.set! number { name, step, combinator, Y, before := if ends then before else none })
@@ -458,50 +526,102 @@ def resultsOf (world out : Expr) : MetaM Results := do
     if let (``Outcome.returned, #[v]) := o.getAppFnArgs then
       let tag ← match v.getAppFnArgs with
         | (``Val.bits, #[tag, _, _]) | (``Val.struct_, #[tag, _]) => pure tag
-        | _ => throwError "it returns something other than an integer or a Bool"
+        | _ => throwError "it returns something other than a number or a Bool"
       unless tags.contains tag do tags := tags.push tag
   let some tag := tags[0]? | throwError "it never returns a value"
   if tags.size > 1 then
     throwError "it returns different types on different paths: {", ".intercalate (← tags.mapM (typeName world)).toList}"
-  let some ty ← tyFor? world tag | throwError "it returns a value of type {← typeName world tag}, and only integers of up to 64 bits and Bool are supported"
+  let some ty ← tyFor? world tag | throwError "it returns a value of type {← typeName world tag}, and only integers of up to 64 bits, Float32, Float64 and Bool are supported"
   return { world, ty, throws := outs.any (·.isAppOf ``Outcome.threw) }
 
 /-- Constants that only make sense inside the interpreter. -/
 def isEncoding (n : Name) : Bool :=
   n.getPrefix == ``BitVec || n.getPrefix == ``Val || n.getPrefix == ``JType || n.getString! ∈ ["toBitVec", "ofBitVec", "toNat"]
 
-/-- Define `name`, the readable form of the call of `f` in `world` with arguments `params`,
-and prove `name.agrees`. Returns the names of the functions defined. -/
+/-- Turn the theorem about raw bits into one about every Julia representative
+of each readable argument. Integer and Boolean arguments have a unique encoding. -/
+def coverInputs (w : Expr) (inputs : Array Input) (type h : Expr) : MetaM (Expr × Expr) := do
+  let mut type := type
+  let mut h := h
+  for i in inputs.reverse do
+    h ← mkLambdaFVars #[i.raw] h
+    if let some cover := i.cover then
+      let motive ← withLocalDeclD `v (mkConst ``Val) fun v => do
+        let p := type.replace fun a =>
+          if a == i.value then some v else if a == i.decoded then some i.param else none
+        mkLambdaFVars #[i.param, v] p
+      h := mkApp3 (mkConst cover) w motive h
+      type ← Core.betaReduce (← inferType h)
+    else type ← mkForallFVars #[i.param] type
+  return (type, h)
+
+/-- Define `name` and prove its agreement for all NaN choices, then specialize
+that proof to the interpreter's default `callIn`. -/
 def defineFunction (name : Name) (params : Array Expr) (world f : Expr) (maxSteps : Nat) : MetaM (Array Name) := do
-  let args ← mkListLit (mkConst ``Val) (← params.toList.mapM fun x => do
+  let decls : Array (Name × Expr) ← params.mapM fun x => do
     let ty ← inferType x
-    return mkApp4 (mkConst ``JuliaPrim.val) ty (← synthInstance (mkApp (mkConst ``JuliaPrim) ty)) world x)
+    let raw := if ty.isConstOf ``Float then mkApp (mkConst ``BitVec) (mkNatLit 64)
+      else if ty.isConstOf ``Float32 then mkApp (mkConst ``BitVec) (mkNatLit 32) else ty
+    return (((← getLCtx).get! x.fvarId!).userName, raw)
+  withLocalDeclsDND (#[(`choice, mkConst ``NaNChoice), (`negative, mkConst ``Bool)] ++ decls) fun xs => do
+    let choices := xs.extract 0 2
+    let inputs ← params.mapIdxM fun j x => do
+      let ty ← inferType x
+      let v := mkApp4 (mkConst ``JuliaPrim.val) ty (← synthInstance (mkApp (mkConst ``JuliaPrim) ty)) world x
+      unless ty.isConstOf ``Float || ty.isConstOf ``Float32 do
+        return ({ param := x, raw := x, value := v, decoded := x, cover := none } : Input)
+      let wide := ty.isConstOf ``Float
+      let raw := xs[j+2]!
+      return { param := x, raw, value := mkApp (← kw v).appFn! raw,
+               decoded := mkApp (mkConst (if wide then ``read64 else ``read32)) raw,
+               cover := some (if wide then ``allFloat64 else ``allFloat32) }
+    let config := mkApp3 (mkConst ``withNaNs) world xs[0]! xs[1]!
+    defineRaw name params inputs choices world config f maxSteps
+where
+ defineRaw (name : Name) (params : Array Expr) (inputs : Array Input) (choices : Array Expr)
+     (world config f : Expr) (maxSteps : Nat) : MetaM (Array Name) := do
+  let args ← mkListLit (mkConst ``Val) (inputs.toList.map (·.value))
   let proof := name ++ `_run
-  let (r, found) ← execute proof params world f args maxSteps
+  let raw := choices ++ inputs.map (·.raw)
+  let (r, found) ← execute proof raw world config f args maxSteps
   let results ← resultsOf world r.out
-  let (t, loops) ← ((tree [] [] r.out).run { results, base := name, found }).run #[]
+  let (t, loops) ← ((tree [] [] r.out).run { results, base := name, found, inputs, choices }).run #[]
   let R := results.type
   let type := if t.ends then R else mkApp (mkConst ``Option [0]) R
-  addDef name (← mkForallFVars params type) (← mkLambdaFVars params t.v)
+  let body := readableInputs inputs t.v
+  if choices.any (fun x => body.containsFVar x.fvarId!) ||
+      inputs.any (fun i => i.cover.isSome && body.containsFVar i.raw.fvarId!) then
+    throwError nanReason
+  addDef name (← mkForallFVars params type) (← mkLambdaFVars params body)
   let defined := #[name] ++ loops.foldl (init := #[]) fun ns l => if ns.contains l.name then ns else ns.push l.name
   for n in defined do
     let value := (← getConstInfo n).value!
     if (value.find? fun e => e.isConst && isEncoding e.constName!).isSome then
       throwError "its result has no readable form yet. In the interpreter's terms, it is{indentExpr value}"
-  let run := mkAppN (mkConst proof) params
-  let value := mkAppN (mkConst name) params
+  let run := mkAppN (mkConst proof) raw
+  let value := mkAppN (mkConst name) (inputs.map (·.decoded))
   let inst ← results.inst
   let some_ (ty x : Expr) := mkApp2 (mkConst ``Option.some [0]) ty x
   let result := if t.ends then some_ R value else value
   let h := mkAppN (mkConst (if results.throws then ``agrees else ``agrees_ok))
-    #[results.ty.E, inst, world, f, args, r.out, result, run, t.h]
+    #[results.ty.E, inst, world, f, args, r.out, config, result, run, t.h]
   let E := mkApp2 (mkConst ``Except [0,0]) (mkConst ``JuliaError) results.ty.E
   let ok := mkApp2 (mkConst ``Except.ok [0,0]) (mkConst ``JuliaError) results.ty.E
   let claim := if results.throws then result else if t.ends then some_ E (mkApp ok value) else
     mkAppN (mkConst ``Option.map [0,0]) #[R, E, ok, value]
-  let statement := mkAppN (mkConst ``Agrees) #[results.ty.E, inst, world, f, args, claim]
-  addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type := ← mkForallFVars params statement,
-                      value := ← mkLambdaFVars params (mkApp2 (mkConst ``id [0]) statement h) })
+  let statement := mkAppN (mkConst ``AgreesWith) #[results.ty.E, inst, world, config, f, args, claim]
+  let (statement, h) ← coverInputs world inputs statement (mkApp2 (mkConst ``id [0]) statement h)
+  let general := name ++ `agreesWithNaNs
+  addDecl (.thmDecl { name := general, levelParams := [], type := ← mkForallFVars choices statement,
+                      value := ← mkLambdaFVars choices h })
+  let cfg := mkApp (mkConst ``Config.forWorld) world
+  let ordinary := statement.replace fun e => match e.getAppFnArgs with
+    | (``AgreesWith, #[ty, inst, w, _, f, args, result]) =>
+      some (mkAppN (mkConst ``Agrees) #[ty, inst, w, f, args, result])
+    | _ => none
+  let specialized := mkApp2 (mkConst general) (mkApp (mkConst ``Config.nanChoice) cfg)
+    (mkApp (mkConst ``Config.negativeDefaultNaN) cfg)
+  addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type := ordinary, value := specialized })
   return defined
 
 end J2L.Import

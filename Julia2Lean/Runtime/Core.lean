@@ -17,10 +17,13 @@ inductive Layout where
 
 /-- The contents of a memory region: initialized bytes, and the references held in
 pointer slots, both keyed by byte offset. An absent byte was never written; an absent
-slot is a NULL reference. -/
+slot is a NULL reference. `addresses` holds each stored `Ptr` that points at an object
+(`isAddress`), keyed by the offset of its eight-byte word: those bytes spell an address,
+so reading them as numbers depends on where Julia places the object. -/
 structure Cells where
   bytes : IdMap UInt8 := .empty
   refs : IdMap Val := .empty
+  addresses : IdMap Nat := .empty
   deriving Inhabited
 
 /-- src/genericmemory.c: how a `GenericMemory` stores element `i`, from the
@@ -74,13 +77,54 @@ abbrev Heap := Array HeapObject
 object at heap address `a`, or the fields of the mutable object there (the address
 `pointer_from_objref` gives), start at `memoryAddress a` and must fit in a window of
 `memoryWindow` bytes; the layout of entry `i` of `World.dataTypes` is at
-`layoutAddress i`. The regions never overlap, so pointer comparisons between
-different objects behave as for separate allocations; the numeric values are a choice
-(Julia's real addresses differ from run to run). -/
+`layoutAddress i`. The regions never overlap, so pointers to different objects differ.
+These values only identify what a `Ptr` points at. Julia's real addresses differ from
+run to run, so the number a program sees comes from `Config.addressNumber`. -/
 def memoryWindow : Nat := 2^41
 def layoutBase : Nat := 2^62
 def memoryAddress (a : Nat) : Nat := (a + 1) * memoryWindow
 def layoutAddress (i : Nat) : Nat := layoutBase + 64 * i
+
+/-- The translator writes the `i`-th distinct pointer of the session's C globals that it
+does not export as `opaqueBase + 16 * i`. The bytes of this constant do not occur in a run
+of small integer fields, so `initialHeap` recognises the words that hold one. -/
+def opaqueBase : Nat := 0x15a5a5a0000
+def isOpaque (p : Nat) : Bool := opaqueBase ≤ p && p < opaqueBase + 2^16
+
+/-- How far before an object a pointer still counts as pointing at that object, as in
+`pointer(a) - 1 + i`. -/
+def pointerSlack : Nat := 2^13
+
+/-- What the value of a `Ptr` stands for. -/
+inductive Pointee where
+  /-- A number the program made, such as `C_NULL`. -/
+  | raw
+  /-- Something in the Julia session that was not exported (`opaqueBase`). -/
+  | session
+  /-- `offset` bytes from `memoryAddress a`. -/
+  | object (a : Nat) (offset : Int)
+  /-- `offset` bytes from `layoutAddress i`. -/
+  | layout (i offset : Nat)
+
+def pointee (p : Nat) : Pointee :=
+  if isOpaque p then .session
+  else if p + pointerSlack < memoryWindow || 2^63 ≤ p then .raw
+  else if layoutBase ≤ p then .layout ((p - layoutBase) / 64) ((p - layoutBase) % 64)
+  else
+    let a := (p + pointerSlack) / memoryWindow - 1
+    .object a (Int.ofNat p - Int.ofNat (memoryAddress a))
+
+/-- Whether the value `p` of a `Ptr` stands for an address rather than a plain number. -/
+def isAddress (p : Nat) : Bool :=
+  match pointee p with
+  | .raw => false
+  | _ => true
+
+/-- Whether `t` is `Ptr{T}` for some `T`. -/
+def isPointerType (w : World) (t : JType) : Bool :=
+  match t with
+  | .dt n [.ty _] => n == w.wk.ptr
+  | _ => false
 
 /-- The heap object and byte offset that address `p` points into, if any. -/
 def memoryOfAddress (p : Nat) : Option (Nat × Nat) :=
@@ -152,6 +196,10 @@ inductive AtomicOrder where
   | unspecified | nonAtomic | unordered | monotonic | acquire | release | acqRel | seqCst
   deriving DecidableEq, Inhabited
 
+/-- The gap of a run without `Config.addressChoice` that needs a numeric address. -/
+def addressChoiceGap : String :=
+  "the result depends on where Julia places an object in memory, which differs from run to run"
+
 inductive TargetArch where
   | aarch64 | x86_64 | unknown
   deriving DecidableEq, Inhabited
@@ -195,6 +243,12 @@ structure Config where
   `OutOfMemoryError`. The real limit depends on the machine. Values above
   `memoryWindow` (2 TiB) act as `memoryWindow`, the default. -/
   maxAllocation : Nat := 2^41
+  /-- Where objects lie in memory, which differs from run to run of Julia. A seed picks
+  one placement (`AddressLayout.start`), used for every number made from a pointer and
+  for the identity hash of every mutable struct the call allocates; seeds `2k` and `2k+1`
+  place any two objects in opposite orders. `none` makes each such number the gap
+  `addressChoiceGap`. -/
+  addressChoice : Option Nat := none
   deriving Inhabited
 
 def Config.forWorld (w : World) : Config :=
@@ -203,6 +257,115 @@ def Config.forWorld (w : World) : Config :=
     targetArch := if w.arch == "aarch64" then .aarch64 else if w.arch == "x86_64" then .x86_64 else .unknown
     atomicException := w.typenames.findKey? (fun d => d.name == "Core.ConcurrencyViolationError")
     outOfMemoryException := w.typenames.findKey? (fun d => d.name == "Core.OutOfMemoryError") }
+
+/-- src/support/hashing.c:int64hash, which src/support/hashing.h:inthash applies to
+addresses on 64-bit targets. -/
+def int64Hash (key : Nat) : Nat :=
+  let x := UInt64.ofNat key
+  let x := (~~~x) + (x <<< 21)
+  let x := (x ^^^ (x >>> 24)) * 265
+  let x := (x ^^^ (x >>> 14)) * 21
+  let x := x ^^^ (x >>> 28)
+  (x + (x <<< 31)).toNat
+
+/-! ## Placements of objects in memory
+
+A placement divides user-space addresses from `base` on into `slotCount` windows and
+gives each object, and each `DataType` layout, a window of its own. The seed permutes the
+windows (`slot * multiplier + shift`, reversed for an odd seed) and moves each object
+inside its window by a multiple of the alignment Julia guarantees every object of its
+kind: 8 bytes for heap objects (src/julia_internal.h:jl_gc_szclass_align8 gives strings
+no more) and 4 for layouts (src/datatype.c:jl_get_layout). -/
+
+namespace AddressLayout
+
+def base : Nat := 2^42
+def windowSize : Nat := 2^26
+def slotCount : Nat := 2^20
+/-- Heap object `a` has slot `a` below this; layout `i` has slot `slotCount - 1 - i`. -/
+def objectSlots : Nat := slotCount - 2^15
+
+def multiplier (seed : Nat) : Nat := int64Hash (seed / 2) % (slotCount / 2) * 2 + 1
+def shift (seed : Nat) : Nat := int64Hash (seed / 2) / slotCount % slotCount
+def mirror (seed n count : Nat) : Nat := if seed % 2 == 0 then n else count - 1 - n
+
+/-- The address of what has slot `slot`. -/
+def start (seed slot : Nat) : Nat :=
+  let window := mirror seed ((slot * multiplier seed + shift seed) % slotCount) slotCount
+  let moved := mirror seed (int64Hash (int64Hash (seed / 2) + slot) % 1024) 1024
+  base + windowSize * window + (if slot < objectSlots then 8 else 4) * moved
+
+/-- The slot whose window is `window`. Newton's iteration doubles the number of correct low
+bits of the multiplier's inverse, which starts at 3 and must reach the 20 of `slotCount`. -/
+def slotAt (seed window : Nat) : Nat :=
+  let m := multiplier seed
+  let inverse := (List.range 3).foldl (fun x _ => x * (slotCount + 2 - m * x % slotCount) % slotCount) m
+  (mirror seed window slotCount + slotCount - shift seed) * inverse % slotCount
+
+end AddressLayout
+
+/-- Whether this placement gives every use of a string constant an address of its own, and
+types with equal layouts one layout address. Julia fixes neither for the model: the
+runtime does not know which equal constants are one object, or which layouts
+src/datatype.c:jl_get_layout found in its cache. -/
+def Config.alternateSharing (cfg : Config) : Bool :=
+  match cfg.addressChoice with
+  | some seed => seed / 2 % 2 == 1
+  | none => false
+
+def sessionAddressGap : String :=
+  "the address of an object that existed before the call and was not recorded"
+
+/-- The number Julia code reads from a `Ptr` whose value is `p`. -/
+def Config.addressNumber (cfg : Config) (p : Nat) : Result Nat :=
+  let limit := "the address of an object past the first million, or past 64 MiB into an object"
+  match pointee p, cfg.addressChoice with
+  | .raw, _ => .ok p
+  | .session, _ => .gap sessionAddressGap
+  | _, none => .gap addressChoiceGap
+  | .object a offset, some seed =>
+    if a < AddressLayout.objectSlots && offset < Int.ofNat (AddressLayout.windowSize - pointerSlack) then
+      .ok (Int.ofNat (AddressLayout.start seed a) + offset).toNat
+    else .gap limit
+  | .layout i offset, some seed =>
+    if i < AddressLayout.slotCount - AddressLayout.objectSlots then
+      .ok (AddressLayout.start seed (AddressLayout.slotCount - 1 - i) + offset)
+    else .gap limit
+
+/-- The value of the `Ptr` that Julia code makes from the number `n`; the inverse of
+`Config.addressNumber`. -/
+def Config.numberPointer (cfg : Config) (n : Nat) : Result Nat :=
+  let unknown := "a pointer made from a number that is not the address of an object in this call"
+  match pointee n, cfg.addressChoice with
+  | .raw, none => .ok n
+  | .session, _ => .gap sessionAddressGap
+  | _, none => .gap addressChoiceGap
+  | kind, some seed =>
+    if AddressLayout.base ≤ n && n < AddressLayout.base + AddressLayout.windowSize * AddressLayout.slotCount then
+      let slot := AddressLayout.slotAt seed ((n - AddressLayout.base) / AddressLayout.windowSize)
+      let offset := Int.ofNat n - Int.ofNat (AddressLayout.start seed slot)
+      if slot < AddressLayout.objectSlots then .ok (Int.ofNat (memoryAddress slot) + offset).toNat
+      else if 0 ≤ offset && offset < 64 then
+        .ok (layoutAddress (AddressLayout.slotCount - 1 - slot) + offset.toNat)
+      else .gap unknown
+    else match kind with
+      | .raw => .ok n
+      | _ => .gap unknown
+
+/-- The value of a `Ptr` moved by `delta` bytes: 64-bit wrapping arithmetic on addresses.
+Without a chosen placement a pointer can only move around the object it points at. -/
+def Config.movePointer (cfg : Config) (p : Nat) (delta : Int) : Result Nat :=
+  if delta == 0 then .ok p
+  else
+    let moved := fun (address : Nat) => ((Int.ofNat address + delta) % 2^64).toNat
+    match cfg.addressChoice with
+    | some _ => do cfg.numberPointer (moved (← cfg.addressNumber p))
+    | none => match pointee p, pointee (moved p) with
+      | .raw, .raw => .ok (moved p)
+      | .session, _ | _, .session => .gap sessionAddressGap
+      | .object a _, .object b _ => if a == b then .ok (moved p) else .gap addressChoiceGap
+      | .layout i _, .layout j _ => if i == j then .ok (moved p) else .gap addressChoiceGap
+      | _, _ => .gap addressChoiceGap
 
 /-- src/jltypes.c:jl_datatype_type field order: the metadata field of a `DataType`,
 `UnionAll` or `TypeVar` that symbol `symbol` names. Looked up by the symbol's name,

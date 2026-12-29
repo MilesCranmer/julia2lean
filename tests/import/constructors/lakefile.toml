@@ -1,0 +1,14 @@
+name = "tree_constructors"
+defaultTargets = ["PackageExists"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[lean_lib]]
+name = "Package"
+globs = ["Package.+"]
+
+[[lean_lib]]
+name = "PackageExists"
+roots = ["PackageView", "PackageBuild", "PackageFunctions", "PackageExists"]

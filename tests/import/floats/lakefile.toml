@@ -1,0 +1,36 @@
+name = "floatlaws"
+defaultTargets = ["FloatLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "numbers.jl"
+
+[[input_file]]
+name = "large.jl"
+
+[[input_file]]
+name = "simd.jl"
+
+[[input_file]]
+name = "choices.jl"
+
+[[lean_lib]]
+name = "Choices"
+needs = ["simd.jl", "choices.jl"]
+
+[[lean_lib]]
+name = "Large"
+needs = ["large.jl"]
+
+[[lean_lib]]
+name = "Proofs"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["numbers.jl"]
+
+[[lean_lib]]
+name = "FloatLaws"

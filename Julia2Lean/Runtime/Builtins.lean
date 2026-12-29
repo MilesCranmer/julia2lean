@@ -44,8 +44,18 @@ def paramValue (vars : List TVar) : TParam → Result Val
   | .ty t => .ok (.type_ t)
   | .val v => .ok v
 
+/-- The value of `t.layout` for entry `i` of `World.dataTypes`. Under
+`Config.alternateSharing`, types with equal layouts share the first one's. -/
+def layoutPointer (w : World) (cfg : Config) (i : Nat) (layout : Option Val) : Nat :=
+  match layout with
+  | none => 0
+  | some l =>
+    if cfg.alternateSharing then
+      layoutAddress ((w.dataTypes.findIdx? fun (_, info) => info.layout.any (egal l)).getD i)
+    else layoutAddress i
+
 /-- src/builtins.c:jl_f_getfield. Only exported DataType metadata is observable. -/
-def typeField (w : World) (t : JType) (symbol : Nat) : Result Val :=
+def typeField (w : World) (cfg : Config) (t : JType) (symbol : Nat) : Result Val :=
   match typeFieldRole w symbol with
   | some role => match t with
     | .dt n ps => match w.typenames[n]? with
@@ -67,7 +77,7 @@ def typeField (w : World) (t : JType) (symbol : Nat) : Result Val :=
           | some (_, info) => .ok info.flags
           | none => .gap "unexported DataType metadata: flags"
         | 13 => match dataTypeInfo w t with
-          | some (i, info) => .ok (ptrVal w (if info.layout.isSome then layoutAddress i else 0))
+          | some (i, info) => .ok (ptrVal w (layoutPointer w cfg i info.layout))
           | none => .gap "unexported DataType metadata: layout"
         | _ => .gap s!"unmodelled DataType field: {(w.symbols[symbol]?).getD "?"}"
     | .unionAll v b => match role with
@@ -123,7 +133,7 @@ def checkFieldOrder (w : World) (cfg : Config) (operation : String)
     else pure ()
 
 /-- src/datatype.c:jl_get_nth_field_checked. Read a resolved field index. -/
-def fieldValue (w : World) (heap : Heap) (v : Val) (t : JType) (i : Nat) : Result Val := do
+def fieldValue (w : World) (heap : Heap) (cfg : Config) (v : Val) (t : JType) (i : Nat) : Result Val := do
   match v with
   | .struct_ _ fs =>
     match fs[i]? with | some f => pure f | none => raise w w.wk.undefRefError []
@@ -136,7 +146,7 @@ def fieldValue (w : World) (heap : Heap) (v : Val) (t : JType) (i : Nat) : Resul
     match t with
     | .dt n _ => match w.typenames[n]? with
       | some d => match d.fieldNames[i]? with
-        | some name => typeField w valueType name
+        | some name => typeField w cfg valueType name
         | none => .gap "missing type metadata field name"
       | none => .gap "missing meta-type declaration"
     | _ => .gap "invalid meta-type"
@@ -164,34 +174,133 @@ def getField (w : World) (heap : Heap) (cfg : Config) (v key : Val)
   let fields ← fieldTypes w t
   let i ← fieldIndex w "getfield" v t fields.length key
   checkFieldOrder w cfg "getfield" false t i order
-  fieldValue w heap v t i
+  fieldValue w heap cfg v t i
 
-/-- src/builtins.c:jl_f_setfield. Immutable writes throw before field lookup. -/
-def setField (w : World) (heap : Heap) (cfg : Config) (v key x : Val)
-    (order : AtomicOrder := .nonAtomic) : Result (Val × Heap) := do
+/-- src/builtins.c:jl_egal compares pointer bits. Different allocations can
+reuse the same address: the model keeps heap entries even after Julia could
+have reclaimed them. Equal string literals may also share one backing store. -/
+def pointersUnknown (heap : Heap) (p q : Nat) : Bool :=
+  match pointee p, pointee q with
+  | .raw, .raw | .session, .session => false
+  | .raw, _ => p != 0
+  | _, .raw => q != 0
+  | .object a _, .object b _ =>
+    a != b || ((heap[a]?).bind (·.memory)).any (·.readOnly)
+  | .layout i _, .layout j _ => i != j
+  | _, _ => true
+
+mutual
+  /-- Whether `a === b` compares pointers with `pointersUnknown`. -/
+  def identityUnknown (w : World) (heap : Heap) (a b : Val) : Bool :=
+    match a, b with
+    | .bits s _ x, .bits t _ y =>
+      isPointerType w s && isPointerType w t && pointersUnknown heap x.toNat y.toNat
+    | .struct_ _ xs, .struct_ _ ys => identityUnknowns w heap xs ys
+    | .svec xs, .svec ys => identityUnknowns w heap xs ys
+    | _, _ => false
+  termination_by structural a
+
+  def identityUnknowns (w : World) (heap : Heap) (xs ys : List Val) : Bool :=
+    match xs, ys with
+    | x::xs, y::ys => identityUnknown w heap x y || identityUnknowns w heap xs ys
+    | _, _ => false
+  termination_by structural xs
+end
+
+/-- src/builtins.c:jl_egal, Julia's `===`. -/
+def identical (w : World) (heap : Heap) (cfg : Config) (a b : Val) : Result Bool :=
+  match cfg.addressChoice.isNone && identityUnknown w heap a b with
+  | true => .gap addressChoiceGap
+  | false => .ok (egal (canonicalVal w heap cfg a) (canonicalVal w heap cfg b))
+
+inductive BuiltinAction where
+  | value (value : Val) (heap : Heap)
+  | call (f : Val) (args : List Val) (heap : Heap)
+  /-- A C function's result, with the binding objects created so far (`State.bindings`). -/
+  | foreign (value : Val) (heap : Heap) (bindings : List (Nat × Nat))
+
+private inductive FieldWrite where
+  | set
+  | swap
+  | replace (expected : Val) (failure : AtomicOrder)
+
+/-- src/jltypes.c:jl_apply_cmpswap_type. `old` has the field's declared type,
+even when its value has a more specific type. -/
+private def cmpSwapResult (w : World) (heap : Heap) (ft : JType) (old : Val) (ok : Bool) : Result Val := do
+  let names ← tupleVal w heap [.sym (← symbolId w "old"), .sym (← symbolId w "success")]
+  let types := JType.dt w.wk.tuple [.ty ft, .ty (.dt w.wk.bool [])]
+  pure (.struct_ (.dt w.wk.namedTuple [.val names, .ty types]) [old, boolVal w ok])
+
+/-- src/builtins.c:jl_f_setfield, jl_f_swapfield, jl_f_replacefield and
+src/datatype.c:swap_nth_field, replace_nth_field. Only the desired value must
+have the field type. No other task can intervene between the read and write. -/
+private def writeField (w : World) (heap : Heap) (cfg : Config) (op : FieldWrite) (v key x : Val)
+    (order : AtomicOrder := .nonAtomic) : Result BuiltinAction := do
+  let operation := match op with
+    | .set => "setfield!"
+    | .swap => "swapfield!"
+    | .replace .. => "replacefield!"
   if let .module_ _ := v then return ← errorResult w "cannot assign variables in other modules"
   let t ← typeOf w heap v
-  let n ← match t with | .dt n _ => pure n | _ => .gap "setfield on non-DataType"
+  let n ← match t with | .dt n _ => pure n | _ => .gap "field write on non-DataType"
   let d ← match w.typenames[n]? with | some d => pure d | none => .gap "missing mutable type declaration"
   if d.kind == .special then return ← .gap "mutation of a native runtime object"
   if d.kind != .struct_ true then
-    return ← errorResult w ("setfield!: immutable struct of type " ++ shortTypeName d.name ++ " cannot be changed")
+    return ← errorResult w (operation ++ ": immutable struct of type " ++ shortTypeName d.name ++ " cannot be changed")
   match v with
   | .obj a => match heap[a]? with
-    | none => .gap "invalid address in setfield"
+    | none => .gap "invalid address in field write"
     | some obj =>
-      let i ← fieldIndex w "setfield!" v t obj.fields.size key
+      let i ← fieldIndex w operation v t obj.fields.size key
       if d.constFields.contains (i+1) then
         let symbol ← match d.fieldNames[i]? with | some n => pure n | none => .gap "missing const field name"
         let name ← match w.symbols[symbol]? with | some s => pure s | none => .gap "missing const field symbol"
-        return ← errorResult w ("setfield!: const field ." ++ name ++ " of type " ++
+        return ← errorResult w (operation ++ ": const field ." ++ name ++ " of type " ++
           shortTypeName d.name ++ " cannot be changed")
-      checkFieldOrder w cfg "setfield!" true t i order
+      checkFieldOrder w cfg operation true t i order
+      if let .replace _ failure := op then checkFieldOrder w cfg operation false t i failure
       let fs ← fieldTypes w t
       let ft ← match fs[i]? with | some t => pure t | none => .gap "missing declared field type"
-      if !(← isa w heap x ft) then typeError w "setfield!" ft x
-      else pure (x,heap.set! a { obj with fields := obj.fields.set! i (some x), unexported := obj.unexported.filter (·.1 != i) })
+      if !(← isa w heap x ft) then return ← typeError w operation ft x
+      let store := fun () => heap.set! a { obj with
+        fields := obj.fields.set! i (some x), unexported := obj.unexported.filter (·.1 != i) }
+      match op with
+      | .set => pure (.value x (store ()))
+      | .swap =>
+        match ← obj.field i with
+        | some old => pure (.value old (store ()))
+        -- swap_nth_field exchanges first, so a catch block observes the new value.
+        | none => pure (.call (.builtin .throw) [← exceptionVal w w.wk.undefRefError []] (store ()))
+      | .replace expected _ =>
+        let some old ← obj.field i | raise w w.wk.undefRefError []
+        let ok ← identical w heap cfg old expected
+        pure (.value (← cmpSwapResult w heap ft old ok) (if ok then store () else heap))
   | _ => .gap "mutable value was not allocated on heap"
+
+/-- src/builtins.c:jl_f_replacefield. An omitted failure order inherits the
+success order verbatim. `AtomicOrder` follows the ordering of src/julia_atomics.h. -/
+private def replaceField (w : World) (heap : Heap) (cfg : Config) (v key expected x : Val)
+    (successOrder failureOrder : Option Val := none) : Result BuiltinAction := do
+  let success ← match successOrder with
+    | none => pure AtomicOrder.nonAtomic
+    | some o => atomicOrder w cfg "replacefield!" true true o
+  let failure ← match failureOrder with
+    | none => pure success
+    | some o => atomicOrder w cfg "replacefield!" true false o
+  if failure.ctorIdx > success.ctorIdx then return ← atomicError w cfg "invalid atomic ordering"
+  writeField w heap cfg (.replace expected failure) v key x success
+
+/-- src/runtime_intrinsics.c:jl_atomic_pointerref and src/julia.h:MAX_POINTERATOMIC_SIZE
+on 64-bit systems. The read itself is the same as `pointerref` at index one. -/
+private def atomicPointerRef (w : World) (heap : Heap) (cfg : Config) (p order : Val) : Result Val := do
+  let op := "atomic_pointerref"
+  let (ety, _, _) ← ptrArg w op p
+  let _ ← atomicOrder w cfg op true false order
+  if !typeEgal [] ety (.dt w.wk.any []) then
+    let (size, _, _) ← pointerStride w op ety
+    if size &&& (size - 1) != 0 || size > 16 then
+      return ← errorResult w "atomic_pointerref: invalid pointer for atomic operation"
+  pointerRef w heap cfg p (intVal w 1) (intVal w 1) (atomic := true)
 
 /-- src/builtins.c:jl_f_isdefined and jl_f_isdefinedglobal on a module:
 src/module.c:jl_boundp, following imports when `imports` holds. The ordering defaults to
@@ -220,7 +329,7 @@ def isDefined (w : World) (heap : Heap) (cfg : Config) (v key : Val)
   match found with
   | some i =>
     checkFieldOrder w cfg "isdefined" false t i order
-    match fieldValue w heap v t i with
+    match fieldValue w heap cfg v t i with
     | .ok _ => pure true
     | .thrown e@(.struct_ (.dt n _) _) =>
       if n == w.wk.undefRefError then pure false else .thrown e
@@ -244,12 +353,6 @@ def isDefinedGlobal (w : World) (cfg : Config) (m key : Val) (allowImport order 
     | none => pure .unspecified
     | some o => atomicOrder w cfg "isdefined" true false o
   moduleBound w cfg mod n imports order
-
-inductive BuiltinAction where
-  | value (value : Val) (heap : Heap)
-  | call (f : Val) (args : List Val) (heap : Heap)
-  /-- A C function's result, with the binding objects created so far (`State.bindings`). -/
-  | foreign (value : Val) (heap : Heap) (bindings : List (Nat × Nat))
 
 /-- src/builtins.c:jl_f__apply_iterate: the values a Tuple, NamedTuple or SimpleVector
 (field by field), or a `GenericMemory` or `Array` (element by element) splats into;
@@ -307,7 +410,7 @@ def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List
     (site : List (Nat × Nat)) : Result BuiltinAction := do
   let finish := fun r => r.bind (fun v => pure (BuiltinAction.value v heap))
   match op,args with
-  | .«===»,[a,b] => finish (.ok (boolVal w (egal (canonicalVal w heap cfg a) (canonicalVal w heap cfg b))))
+  | .«===»,[a,b] => finish (do pure (boolVal w (← identical w heap cfg a b)))
   | .typeof,[a] => finish (do pure (.type_ (← typeOf w heap a)))
   | .isa,[a,.type_ t] => finish (do pure (boolVal w (← isa w heap a t)))
   | .isa,[_,t] => finish (typeArgError w "isa" t)
@@ -331,13 +434,15 @@ def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List
     | _ => return ← typeError w "getfield" (.dt w.wk.symbol []) o
     if (asBool w b).isNone then return ← typeError w "getfield" (.dt w.wk.bool []) b
     getField w heap cfg v k (← atomicOrder w cfg "getfield" true false o))
-  | .«setfield!»,[v,k,x] =>
-    let (v,h) ← setField w heap cfg v k x
-    pure (.value v h)
+  | .«setfield!»,[v,k,x] => writeField w heap cfg .set v k x
   | .«setfield!»,[v,k,x,o] =>
-    let order ← atomicOrder w cfg "setfield!" false true o
-    let (v,h) ← setField w heap cfg v k x order
-    pure (.value v h)
+    writeField w heap cfg .set v k x (← atomicOrder w cfg "setfield!" false true o)
+  | .«swapfield!»,[v,k,x] => writeField w heap cfg .swap v k x
+  | .«swapfield!»,[v,k,x,o] =>
+    writeField w heap cfg .swap v k x (← atomicOrder w cfg "swapfield!" true true o)
+  | .«replacefield!»,[v,k,e,x] => replaceField w heap cfg v k e x
+  | .«replacefield!»,[v,k,e,x,o] => replaceField w heap cfg v k e x (some o)
+  | .«replacefield!»,[v,k,e,x,o,f] => replaceField w heap cfg v k e x (some o) (some f)
   | .nfields,[v] => finish (do
     let t ← typeOf w heap v
     pure (intVal w (← fieldTypes w t).length))
@@ -356,7 +461,7 @@ def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List
     | some c => pure (if c then a else b)
     | none => typeError w "ifelse" (.dt w.wk.bool []) cond)
   | .sizeof,[v] => finish (do pure (intVal w (← sizeOf w heap v)))
-  | .apply_type,.type_ t::as => finish (applyType w t as)
+  | .apply_type,.type_ t::as => finish (applyType w t as cfg)
   | .getglobal,[.module_ m,.sym n] => finish (getGlobalByName w m n)
   | ._svec_len,[.svec vs] => finish (.ok (intVal w vs.length))
   | ._svec_ref,[.svec vs,i] => finish (match i with
@@ -373,10 +478,19 @@ def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List
   | .memoryrefget,[r,o,b] => finish (memoryRefGet w heap cfg r o b)
   | .«memoryrefset!»,[r,x,o,b] => do let (v,h) ← memoryRefSet w heap cfg r x o b; pure (.value v h)
   | .memoryref_isassigned,[r,o,b] => finish (memoryRefIsAssigned w heap cfg r o b)
+  | .atomic_pointerref,[p,o] => finish (atomicPointerRef w heap cfg p o)
+  -- src/runtime_intrinsics.c:jl_cglobal returns the address of the C global
+  -- with the requested element type. Each lookup aliases the same memory.
+  | .cglobal,[.sym name,.type_ t] => do
+    let some a := w.cGlobals.lookup name
+      | return ← .gap ("unexported C global: " ++ (w.symbols[name]?).getD "<symbol>")
+    let pt := JType.dt w.wk.ptr [.ty t]
+    if !(← isConcrete w pt) then return ← errorResult w "cglobal: type argument not concrete"
+    pure (.value (.bits pt 64 (BitVec.ofNat 64 (memoryAddress a))) heap)
   | .pointerref,[p,i,a] => finish (pointerRef w heap cfg p i a)
-  | .pointerset,[p,x,i,a] => do let (v,h) ← pointerSet w heap p x i a; pure (.value v h)
-  | .add_ptr,[p,o] => finish (pointerOffset w "add_ptr" false p o)
-  | .sub_ptr,[p,o] => finish (pointerOffset w "sub_ptr" true p o)
+  | .pointerset,[p,x,i,a] => do let (v,h) ← pointerSet w heap cfg p x i a; pure (.value v h)
+  | .add_ptr,[p,o] => finish (pointerOffset w cfg "add_ptr" false p o)
+  | .sub_ptr,[p,o] => finish (pointerOffset w cfg "sub_ptr" true p o)
   | _,_ => finish (intrinsic w heap cfg op args site)
 
 end J2L

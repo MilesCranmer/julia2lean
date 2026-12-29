@@ -1,6 +1,7 @@
 import Lean.Elab.ParseImportsFast
 import Julia2Lean.Import.Files
 import Julia2Lean.Import.Method
+import Julia2Lean.Import.ViewSyntax
 
 /-!
 # `import_julia "file.jl"`
@@ -25,9 +26,18 @@ register_option julia.timeLimit : Nat := {
   descr := "the seconds `import_julia` may spend on one method before it refuses it"
 }
 
+/-- A recursive method can require a separate proof for every callee and constructor. -/
+private def methodTimeLimit (options : Options) (hasViews : Bool) : Nat :=
+  if hasViews && !options.contains `julia.timeLimit then 900 else julia.timeLimit.get options
+
 register_option julia.checkLakefile : Bool := {
   defValue := true
   descr := "let `import_julia` fail when lakefile.toml does not name the Julia file as an input"
+}
+
+register_option julia.project : String := {
+  defValue := ""
+  descr := "Julia project folder relative to lakefile.lean, when julia.checkLakefile is false"
 }
 
 /-! ## What `translator/import.jl` writes -/
@@ -49,6 +59,7 @@ structure Candidate where
 structure Sampled where
   signature : String
   samples : Array Sample
+  reason : String
   deriving FromJson
 
 structure Refused where
@@ -89,10 +100,11 @@ def shown (env : Environment) (parts : Array String) : String :=
     if (Parser.getTokenTable env).find? s |>.isSome then s!"«{s}»" else (Name.mkSimple s).toString
 
 /-- The Lean file for method number `i`. -/
-def methodFile (module : Name) (i : Nat) (c : Candidate) : String :=
+def methodFile (module : Name) (i : Nat) (c : Candidate) (hasViews : Bool) : String :=
   let arguments := c.arguments.toList.map fun a => s!" («{a.name}» : {a.type})"
+  let data := if hasViews then "Views" else "World"
   s!"import Julia2Lean.Import.Method
-import {module}.World
+import {module}.{data}
 
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
@@ -128,24 +140,43 @@ partial def checkFirst (stx : Syntax) : CommandElabM Unit := do
     go state
   go start
 
-/-- Fail unless Lake knows that this file depends on the Julia file. -/
-def checkLakefile (lib script : FilePath) : CommandElabM Unit := do
+/-- Only a manifest named by the library can select an environment. -/
+def checkLakefile (lib script : FilePath) : CommandElabM JuliaProject := do
   let module ← getMainModule
-  if !julia.checkLakefile.get (← getOptions) then return
-  let some project ← projectFolder? lib | return
+  let some root ← projectFolder? lib | return {}
+  let check := julia.checkLakefile.get (← getOptions)
+  let dsl ← (root / "lakefile.lean").pathExists
   let name := script.fileName.getD script.toString
-  if ← (project / "lakefile.lean").pathExists then
+  if dsl && check then
     throwError "`import_julia` cannot check lakefile.lean. Declare `{name}` with `input_file` and add that target \
       to the `needs` of the library containing `{module}`. Put `set_option julia.checkLakefile false` before \
       `import_julia` to confirm you have added both declarations."
-  let toml := project / "lakefile.toml"
-  if ← toml.pathExists then
-    let .untracked ← tracking toml project script module | return
-    let path := script.toString.dropPrefix (project.toString ++ "/") |>.toString
-    let path := if path == name then "" else s!"\npath = {repr path}"
-    throwError "Lake does not know that `{module}` depends on {name}, so it would not check `{module}` again when {name} changes. \
-      Add this to lakefile.toml:\n\n[[input_file]]\nname = {repr name}{path}\n\n\
-      and this line to the [[lean_lib]] of `{module}`:\n\nneeds = [{repr name}]"
+  let inputs ← if dsl then pure none else some <$> lakeInputs root module
+  let project ← match inputs with
+    | some i => i.project?
+    | none =>
+      let path := julia.project.get (← getOptions)
+      pure (if path.isEmpty then none else some (lexicalPath (root / path)))
+  let mut env : JuliaProject := {}
+  if let some dir := project then
+    let files := #[dir / "Project.toml", dir / "Manifest.toml"]
+    env := { arg := files[0]!.toString, files, roots := ← developmentRoots dir }
+  if let some i := inputs then
+    if check && !i.needs.isEmpty then
+      let paths := (#[script] ++ env.files).map (·, false) ++ env.roots.map (·, true)
+      let instructions := i.instructions paths
+      if !instructions.isEmpty then
+        throwError "Lake does not know all the inputs of `{module}`, so it could reuse old proofs. {instructions}"
+  return env
+
+/-- The nearest project is a suggestion for the error message, never an implicit input. -/
+def projectHint (lib script : FilePath) : CommandElabM String := do
+  let some root ← projectFolder? lib | return "Declare the Julia project in Lake."
+  if ← (root / "lakefile.lean").pathExists then
+    return "Set `julia.project` to the Julia project folder and add Project.toml, Manifest.toml and local packages to `needs`."
+  let inputs ← lakeInputs root (← getMainModule)
+  let dir := ((← (foldersAbove script).findM? fun d => (d / "Project.toml").pathExists).getD root)
+  return inputs.instructions #[(dir / "Project.toml", false), (dir / "Manifest.toml", false)]
 
 def errorsOf (f : Finished) : List String :=
   let errors := (f.stdout.splitOn "\n").filterMap fun line => do
@@ -159,8 +190,11 @@ goes. Everything below works on a copy with these bytes, so editing the file mea
 mix two versions. -/
 structure ImportJob where
   script : FilePath
+  project : JuliaProject
+  fingerprint : UInt64
   source : ByteArray
   translator : FilePath
+  views : Array ViewSpec
   /-- The root of the modules that this import generates. -/
   module : Name
   /-- The project's folder for compiled modules, where the folder `module` appears once it is
@@ -184,13 +218,14 @@ def translatorRevision : UInt64 := by
     (← Elab.Tactic.getMainGoal).assign (toExpr rev)
 
 /-- The path matters even for identical bytes: Julia code can use `@__FILE__`. -/
-def key (script : FilePath) (source : ByteArray) (translator : FilePath) (env : Environment) (options : Options) : IO String := do
-  let library ← env.header.moduleNames.filter (`Julia2Lean).isPrefixOf |>.mapM findOLean
-  let seed := hash (script.toString, source, Lean.versionString, julia.timeLimit.get options)
+def key (script : FilePath) (source : ByteArray) (fingerprint : UInt64) (translator : FilePath) (env : Environment) (options : Options) : IO String := do
+  let views := (viewSpecs.getState env).toList.map (·.2.module)
+  let library ← env.header.moduleNames.filter (fun n => (`Julia2Lean).isPrefixOf n || views.contains n) |>.mapM findOLean
+  let seed := hash (script.toString, source, fingerprint, Lean.versionString, methodTimeLimit options (!views.isEmpty))
   return hex (← hashFiles library (mixHash seed (← translatorHash translator)))
 
 def runJulia (i : ImportJob) (arguments : Array String) : IO Running := do
-  let (cmd, args) ← juliaCommand
+  let (cmd, args) ← juliaCommand i.project.arg
   let args := args ++ #["--startup-file=no", (i.translator / "import.jl").toString] ++ arguments
   try spawn cmd args catch _ => throw <| IO.userError (noJulia cmd)
 where
@@ -203,7 +238,9 @@ def finish (i : ImportJob) (r : Running) : CommandElabM Unit := do
   | some (some f) =>
     if f.exitCode == 0 then return
     -- What the forked child says when it cannot start the program.
-    if f.stderr.startsWith "could not execute external process" then throwError runJulia.noJulia (← juliaCommand).1
+    if f.stderr.startsWith "could not execute external process" then throwError runJulia.noJulia (← juliaCommand i.project.arg).1
+    if i.project.arg == "@stdlib" && f.stderr.contains "ArgumentError: Package " then
+      throwError "{f.stderr.trimAscii}\nNo Manifest.toml in `needs`. {← projectHint i.lib i.script}"
     throwError f.stderr.trimAscii.toString
   | _ => throwError "Julia took more than an hour"
 
@@ -230,19 +267,24 @@ def compileWorld (i : ImportJob) (atOnce : Nat) : CommandElabM Unit := do
 /-- Import each method in a process of its own. -/
 def importMethods (i : ImportJob) (methods : Array Candidate) (samples : Array Sampled) (atOnce : Nat) : CommandElabM Report := do
   let modules := methods.mapIdx fun k _ => Name.str i.module s!"Method{k+1}"
-  let samplesOf (c : Candidate) : Array Sample := ((samples.find? (·.signature == c.signature)).map (·.samples)).getD #[]
-  for c in methods, m in modules, k in [1:methods.size+1] do
-    IO.FS.writeFile (modToFilePath i.work m "lean") (methodFile i.module k c)
-    IO.FS.writeFile (modToFilePath i.work m "json") (toJson (samplesOf c)).compress
-  let limit := julia.timeLimit.get (← getOptions)
-  let done ← runJobs (← modules.mapM (i.compile · #[])) atOnce limit i.cancelled
   let mut report : Report := { imported := #[], refused := #[] }
-  for c in methods, m in modules do
+  let mut ready := #[]
+  for c in methods, m in modules, k in [1:methods.size+1] do
+    let some s := samples.find? (·.signature == c.signature) | throwError "no sample record for {c.signature}"
+    if !s.reason.isEmpty then
+      report := { report with refused := report.refused.push { signature := c.signature, reason := s.reason } }
+      continue
+    IO.FS.writeFile (modToFilePath i.work m "lean") (methodFile i.module k c (!i.views.isEmpty))
+    IO.FS.writeFile (modToFilePath i.work m "json") (toJson s.samples).compress
+    ready := ready.push (c, m, s.samples.size)
+  let limit := methodTimeLimit (← getOptions) (!i.views.isEmpty)
+  let done ← runJobs (← ready.mapM fun (_, m, _) => i.compile m #[]) atOnce limit i.cancelled
+  for (c, m, compared) in ready do
     let refused (reason : String) : Report := { report with refused := report.refused.push { signature := c.signature, reason } }
     match done.find? m with
     | some (some f) =>
       if f.exitCode == 0 then
-        let new : Imported := { name := c.name, signature := c.signature, module := m.toString, compared := (samplesOf c).size }
+        let new : Imported := { name := c.name, signature := c.signature, module := m.toString, compared }
         report := { report with imported := report.imported.push new }
       else
         let error := (errorsOf f).headD ""
@@ -285,9 +327,20 @@ def checkName (signature : String) (parts : Array String) : CommandElabM Unit :=
 def generate (i : ImportJob) : CommandElabM Report := do
   IO.FS.createDirAll (i.folder / "source")
   IO.FS.writeBinFile i.copy i.source
+  if !i.views.isEmpty then
+    IO.FS.writeFile (i.folder / "views.toml") (String.join (i.views.toList.map (·.toml)))
   i.finish (← i.runJulia #[i.copy.toString, i.script.toString, i.folder.toString, i.module.toString])
   let t : Translation ← read (i.folder / "import.json")
   for m in t.methods do checkName m.signature m.name
+  if !i.views.isEmpty && !t.methods.isEmpty then
+    let used := i.views.toList.filter fun v => t.methods.any fun m => m.arguments.any (·.type == v.type.toString)
+    let imports := (used.map (·.module)).eraseDups.map fun n => s!"import {n}\n"
+    let layouts := used.map fun v => s!"julia_layout {v.type} world \"layouts.json\"\n"
+    IO.FS.writeFile (i.folder / "Views.lean") s!"import Julia2Lean.Import.ViewSyntax\nimport {i.module}.World\n{String.join imports}
+set_option maxRecDepth 100000
+set_option maxHeartbeats 0
+open J2L {i.module}
+{String.join layouts}"
   let mut report : Report := { imported := #[], refused := #[] }
   if !t.methods.isEmpty then
     let atOnce := max 1 (min t.cores (t.memory / 2))
@@ -299,6 +352,9 @@ def generate (i : ImportJob) : CommandElabM Report := do
     finally sampling.kill
     report ← i.importMethods t.methods (← read (i.folder / "samples.json")) atOnce
   report := { report with refused := t.refused ++ report.refused }
+  if (← i.project.fingerprint) != i.fingerprint then
+    throwError "the Julia project changed during import. Run the build again"
+  IO.FS.writeFile (i.folder / "project") i.project.arg
   IO.FS.writeFile (i.folder / "path") i.script.toString
   IO.FS.writeFile (i.folder / "report.json") (toJson report).pretty
   return report
@@ -344,6 +400,7 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
   let new ← importModules (leakEnv := true) (loadExts := true) (env.header.imports ++ modules.map ({ module := · }))
     (← getOptions) env.header.trustLevel
   let new := (new.setMainModule env.mainModule).setModulePackage env.getModulePackage?
+  let new := (aliasExtension.getEntries env).foldr (fun (a, n) e => addAlias e a n) new
   return (getMainModuleDoc env).foldl addMainModuleDoc new
 
 @[command_elab importJulia] unsafe def elabImportJulia : CommandElab := fun stx => do
@@ -357,10 +414,11 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
     throwErrorAt file "{script} is a symbolic link. Import the file it points to and track that path in Lake"
   let source ← IO.FS.readBinFile script
   let lib ← libraryFolder here
-  checkLakefile lib script
+  let project ← checkLakefile lib script
+  let fingerprint ← project.fingerprint
   let translator ← translatorFolder
   let stem := String.ofList <| (script.fileStem.getD "").toList.filter fun c => c.isAlphanum || c == '_'
-  let module := Name.mkSimple s!"Julia_{stem}_{← ImportJob.key script source translator (← getEnv) (← getOptions)}"
+  let module := Name.mkSimple s!"Julia_{stem}_{← ImportJob.key script source fingerprint translator (← getEnv) (← getOptions)}"
   let cancel := (← read).cancelTk?
   let cancelled : IO Bool := do
     if ← IO.checkCanceled then return true
@@ -368,7 +426,8 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
     | some tk => tk.isSet
     | none => return false
   let report ← ImportJob.report {
-    script, source, translator, module, lib, cancelled
+    script, source, project, fingerprint, translator, module, lib, cancelled
+    views := (viewSpecs.getState (← getEnv)).toList.toArray.map (·.2)
     work := lib / ".julia" / s!"{module}.{← IO.Process.getPID}.{← IO.monoNanosNow}" }
   for r in report.refused do
     logWarningAt file m!"{r.signature} not imported: {r.reason}"
@@ -379,6 +438,15 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
     unless (env.find? (leanName m.name ++ `agrees)) matches some (.thmInfo _) do
       throwErrorAt file "`{leanName m.name}` has no theorem `agrees`"
   setEnv env
+  -- The user's module name remains stable when the generated world's hash changes.
+  if let some idx := env.getModuleIdx? (module ++ `Views) then
+    for v in juliaViews.getModuleEntries env idx do
+      let root := v.at_.getPrefix
+      let helpers := [v.object, v.owns, v.forget, v.frame, v.cases, root ++ `heapSize, root ++ `allocate]
+      for n in helpers do
+        modifyEnv (addAlias · (n.replacePrefix module .anonymous) n)
+      for n in [v.at_, v.mono, root ++ `exists, root ++ `exists_tidy, v.at_ ++ `layout] ++ helpers do
+        modifyEnv (addAlias · (n.replacePrefix module env.mainModule) n)
   let names := ", ".intercalate (new.toList.map fun m => shown env m.name)
   logInfoAt file m!"imported {names}; compared with Julia on {new.foldl (· + ·.compared) 0} calls"
 

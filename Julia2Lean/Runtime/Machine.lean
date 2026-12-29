@@ -211,9 +211,10 @@ def inferredReturnType (w : World) (heap : Heap) (args : List Val) : Result Val 
     | none => .gap ("return_type of " ++ typeLabel w 5 sig ++ " without a recorded inference result")
   | _ => .gap "return_type of a value that is not a tuple DataType"
 
-/-- src/gf.c:jl_compilation_sig never widens a `@generated` method's signature, so Julia
-specializes it on the dispatch types of the actual arguments, `f` included, and
-src/method.c:jl_code_for_staged runs the generator for exactly that tuple. -/
+/-- Look up the body staged for the actual dispatch types, including `f`
+(src/method.c:jl_code_for_staged). For `if @generated`, Julia may instead
+compile the ordinary branch. The two branches must agree, and generators
+must not observe mutable global state (doc/src/manual/metaprogramming.md). -/
 def stagedIndex (w : World) (heap : Heap) (m : MethodDef) (f : Val) (args : List Val) : Result FrameCode := do
   if m.staged.isEmpty then return .method
   let key : JType := .dt w.wk.tuple ((← (f::args).mapM (dispatchType w heap)).map TParam.ty)
@@ -508,7 +509,7 @@ pending call. A heap the runtime cannot build ends the call with that outcome. -
 def startState (w : World) (cfg : Config) (f : Val) (args : List Val) : State :=
   let s : State := { world := w, config := cfg, scope := nothingVal w, nextTVar := w.nextTVar, control := .call f args }
   match initialHeap w with
-  | .ok heap => { s with heap }
+  | .ok heap => { s with heap, bindings := w.literalBindings }
   | r => s.failure r
 
 /-- Keep the final heap for clients inspecting mutable returned or thrown values. -/
