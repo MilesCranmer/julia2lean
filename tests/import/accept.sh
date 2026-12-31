@@ -68,12 +68,12 @@ lake build Laws Statements > "$work/restored.log" 2>&1
 check "restoring avg makes the laws pass again" "[ $? = 0 ]"
 
 # Methods that cannot be imported are refused by name, and leave nothing behind.
-{ echo "import Julia2Lean"; echo 'import_julia "refusals.jl"'; echo "#check good"; for f in square total anything fact exact; do echo "#check $f"; done; } > Refusals.lean
+{ echo "import Julia2Lean"; echo 'import_julia "refusals.jl"'; echo "#check good"; for f in printed total anything either exact; do echo "#check $f"; done; } > Refusals.lean
 SECONDS=0; timeout 900 lake env lean Refusals.lean > "$work/refusals.log" 2>&1; status=$?
-grep -E 'square|total|anything|fact|exact|good' "$work/refusals.log" | head -20
+grep -E 'printed|total|anything|either|exact|good' "$work/refusals.log" | head -20
 check "refusals finish in time (${SECONDS} s)" "[ $status != 124 ]"
 check "good is imported" "grep -q -E '^good .*Int64' '$work/refusals.log'"
-for f in square total anything fact exact; do
+for f in printed total anything either exact; do
   check "$f is refused with a reason" "grep -q -E \"$f.*(not imported|cannot be imported)\" '$work/refusals.log'"
   check "$f leaves nothing behind" "! grep -q -E '^$f .* : ' '$work/refusals.log'"
 done

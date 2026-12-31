@@ -2,8 +2,8 @@
 # bounded time, and must leave nothing behind in Lean.
 good(x::Int) = x + 1
 
-square(x::Float64) = x * x + 1.0
+printed(x::Int) = length(string(x))
 total(v::Vector{Int}) = sum(v)
 anything(x) = x
-fact(n::Int) = n <= 1 ? 1 : n * fact(n - 1)
+either(x::Int) = x > 0 ? x : nothing
 exact(a::Int, b::Int) = big(a) + big(b) > 0
