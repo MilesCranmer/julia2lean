@@ -4,18 +4,18 @@ import Lean.Elab.PreDefinition.Main
 import Lean.Elab.Tactic
 
 /-!
-# Views: Lean values for Julia objects
+# Views: Lean values for Julia values
 
-A view of a mutable Julia type is a Lean inductive type `T` and a predicate
-`At : Heap → Nat → T → Prop`, which says that the object at an address, with what it refers to,
-is laid out as a value of `T`. `julia_view At` registers it, after proving what the importer
-needs to know:
+A view of a Julia type is a Lean inductive type `T` and a predicate `At : Heap → Val → T → Prop`,
+which says that a Julia value, with the objects on the heap that it refers to, stands for a
+value of `T`. The Julia value can be a reference to a mutable object, an immutable struct or `nothing`.
+`julia_view At` registers it, after proving what the importer needs to know:
 
-* `At.object`: there is an object of one Julia type at that address, whatever the value is;
-* `At.mono`: more objects on the heap do not matter.
+* `At.mono`: more objects on the heap do not matter;
+* `At.object`, if every value is a mutable object of the same Julia type: there is such an object.
 
-For methods that change the tree in place, it also defines `At.Owns heap a t s`: the tree `t` is at `a`,
-its objects are at the addresses `s`, and no two of its nodes are the same object.
+For methods that change the value in place, it also defines `At.Owns heap v t s`: `v` stands for `t`,
+its objects are at the addresses `s`, and no two parts of it are the same object.
 -/
 
 namespace J2L
@@ -26,11 +26,13 @@ structure View where
   type : Lean.Name
   /-- The predicate. -/
   at_ : Lean.Name
+  /-- Is every value an object of one Julia type? Then there is a theorem `At.object`. -/
+  isObject : Bool := false
   deriving Inhabited, BEq
 
 def View.object (v : View) : Lean.Name := v.at_ ++ `object
 def View.mono (v : View) : Lean.Name := v.at_ ++ `mono
-/-- `at_ heap a t`, where `s` lists the addresses of all its objects, each once. -/
+/-- `at_ heap v t`, where `s` lists the addresses of all its objects, each once. -/
 def View.owns (v : View) : Lean.Name := v.at_ ++ `Owns
 /-- `Owns` says more than the predicate. -/
 def View.forget (v : View) : Lean.Name := v.at_ ++ `Owns ++ `forget
@@ -42,10 +44,10 @@ def View.cases (v : View) : Lean.Name := v.at_ ++ `cases
 /-- The facts shared by the short view names, specialized to one translated world. -/
 structure View.Layout (T : Type) where
   world : World
-  predicate : Heap → Nat → T → Prop
+  predicate : Heap → Val → T → Prop
   heapSize : T → Nat
-  mono : ∀ h h', Heap.Extends h h' → ∀ a t, predicate h a t → predicate h' a t
-  exists_tidy : ∀ t, ∃ h a, predicate h a t ∧ Heap.Tidy world h ∧ Array.size h = heapSize t
+  mono : ∀ h h', Heap.Extends h h' → ∀ v t, predicate h v t → predicate h' v t
+  exists_tidy : ∀ t, ∃ h v, predicate h v t ∧ Heap.Tidy world h ∧ Array.size h = heapSize t
 
 open Lean in
 initialize juliaViews : SimplePersistentEnvExtension View (NameMap View) ←
@@ -68,14 +70,14 @@ structure Read where
   obj : Expr
   proof : Expr
 
-/-- `proof : view.at_ heap addr tree`. -/
+/-- `proof : view.at_ heap val tree`. -/
 structure Viewed where
   heap : Expr
-  addr : Expr
+  val : Expr
   tree : Expr
   proof : Expr
   view : View
-  /-- The addresses `s` of its objects, and a proof of `view.owns heap addr tree s`. -/
+  /-- The addresses `s` of its objects, and a proof of `view.owns heap val tree s`. -/
   own : Option (Expr × Expr) := none
   deriving Inhabited
 
@@ -83,10 +85,13 @@ structure Viewed where
 structure Found where
   reads : Array Read := #[]
   views : Array Viewed := #[]
+  /-- Proofs of equations between values. -/
+  values : Array Expr := #[]
   /-- Proofs of anything else it says. -/
   others : Array Expr := #[]
 
 def heapTy : Expr := mkConst ``Heap
+def valTy : Expr := mkConst ``Val
 def objectTy : Expr := mkConst ``HeapObject
 
 /-- `heap[addr]?` -/
@@ -100,13 +105,13 @@ partial def takeApart {n : Type → Type} [Monad n] [MonadControlT MetaM n] [Mon
   if let some v := views.find? fun v => prop.isAppOfArity v.at_ 3 then
     let args := prop.getAppArgs
     unless ← isCtor args[2]! do
-      return ← k { found with views := found.views.push { heap := args[0]!, addr := args[1]!, tree := args[2]!, proof, view := v } }
+      return ← k { found with views := found.views.push { heap := args[0]!, val := args[1]!, tree := args[2]!, proof, view := v } }
   if let some v := views.find? fun v => prop.isAppOfArity v.owns 4 then
     let args := prop.getAppArgs
     unless ← isCtor args[2]! do
       let forget := mkAppN (mkConst v.forget) (args.push proof)
       let own := some (args[3]!, proof)
-      return ← k { found with views := found.views.push { heap := args[0]!, addr := args[1]!, tree := args[2]!, proof := forget, view := v, own } }
+      return ← k { found with views := found.views.push { heap := args[0]!, val := args[1]!, tree := args[2]!, proof := forget, view := v, own } }
   let p ← (whnf prop : MetaM Expr)
   match p.getAppFnArgs with
   | (``Exists, #[α, body]) =>
@@ -118,7 +123,8 @@ partial def takeApart {n : Type → Type} [Monad n] [MonadControlT MetaM n] [Mon
   | (``And, #[a, b]) =>
     takeApart views a (mkApp3 (mkConst ``And.left) a b proof) goal found fun found =>
       takeApart views b (mkApp3 (mkConst ``And.right) a b proof) goal found k
-  | (``Eq, #[_, lhs, rhs]) =>
+  | (``Eq, #[α, lhs, rhs]) =>
+    if α.isConstOf ``Val then return ← k { found with values := found.values.push (mkApp2 (mkConst ``id [0]) p proof) }
     match lhs.getAppFnArgs, rhs.getAppFnArgs with
     | (``GetElem?.getElem?, #[_, _, _, _, _, heap, addr]), (``Option.some, #[_, obj]) =>
       k { found with reads := found.reads.push { heap, addr, obj, proof } }
@@ -157,16 +163,17 @@ partial def fit (pattern e : Expr) : MetaM Bool := do
     return true
   isDefEq pattern e
 
-/-- Prove `prop`, which may have holes, from what is known; this fills the holes. -/
-partial def assemble (views : List View) (known : Found) (normal : Expr → MetaM Expr) (prop : Expr) : MetaM (Option Expr) := do
+/-- Prove `prop`, which may have holes, from what is known; this fills the holes. `normal type e`
+is a normal form of `e`. -/
+partial def assemble (views : List View) (known : Found) (normal : Expr → Expr → MetaM Expr) (prop : Expr) : MetaM (Option Expr) := do
   let prop ← instantiateMVars prop
   if let some v := views.find? fun v => prop.isAppOfArity v.at_ 3 then
-    let #[_, addr, tree] := prop.getAppArgs | return none
+    let #[_, val, tree] := prop.getAppArgs | return none
     for k in known.views do
-      if k.view == v && (← same k.addr addr) then
+      if k.view == v && (← same k.val val) then
         if ← isDefEq tree k.tree then return some k.proof
     if tree.isMVar then
-      -- An object that no view covers yet: try every constructor.
+      -- A value that no view covers yet: try every constructor.
       let .const T us := (← whnf (← inferType tree)).getAppFn | return none
       let .inductInfo info ← getConstInfo T | return none
       for c in info.ctors do
@@ -178,10 +185,10 @@ partial def assemble (views : List View) (known : Found) (normal : Expr → Meta
         state.restore
       return none
   if let some v := views.find? fun v => prop.isAppOfArity v.owns 4 then
-    let #[_, addr, tree, s] := prop.getAppArgs | return none
+    let #[_, val, tree, s] := prop.getAppArgs | return none
     for k in known.views do
       if let some (s', h) := k.own then
-        if k.view == v && (← same k.addr addr) then
+        if k.view == v && (← same k.val val) then
           if (← isDefEq tree k.tree) && (← isDefEq s s') then return some h
     if tree.isMVar then
       let .const T us := (← whnf (← inferType tree)).getAppFn | return none
@@ -204,7 +211,12 @@ partial def assemble (views : List View) (known : Found) (normal : Expr → Meta
     let some ha ← assemble views known normal a | return none
     let some hb ← assemble views known normal b | return none
     return some (mkApp4 (mkConst ``And.intro) (← instantiateMVars a) (← instantiateMVars b) ha hb)
-  | (``Eq, #[_, lhs, rhs]) =>
+  | (``Eq, #[α, lhs, rhs]) =>
+    if α.isConstOf ``Val then
+      for h in known.values do
+        if ← isDefEq (← inferType h) p then return some h
+      unless ← fit (← normal α rhs) lhs do return none
+      return some (mkApp2 (mkConst ``id [0]) (← instantiateMVars p) (← mkEqRefl lhs))
     -- A float field supplies the constructor argument through `read64 bits = x`
     -- (or `read32`), independently of which NaN encoding was stored.
     if rhs.isMVar && !lhs.hasExprMVar && (← isDefEq rhs lhs) then return some (← mkEqRefl lhs)
@@ -212,7 +224,7 @@ partial def assemble (views : List View) (known : Found) (normal : Expr → Meta
     | (``GetElem?.getElem?, #[_, _, _, _, _, _, addr]), (``Option.some, #[_, obj]) =>
       for r in known.reads do
         if ← same r.addr addr then
-          unless ← fit (← normal obj) r.obj do return none
+          unless ← fit (← normal objectTy obj) r.obj do return none
           return some r.proof
       return none
     | _, _ => decided p
@@ -262,8 +274,8 @@ def closedNf (e : Expr) : MetaM Expr := do
 /-- `h ⊑ h'` -/
 def extendsE (h h' : Expr) : Expr := mkApp2 (mkConst ``Heap.Extends) h h'
 
-/-- Prove `At.object` and `At.mono`. -/
-def proveView (v : View) : MetaM Unit := do
+/-- Prove `At.mono`, and `At.object` if it holds. Returns whether it does. -/
+def proveView (v : View) : MetaM Bool := do
   let T := mkConst v.type
   let .inductInfo info ← getConstInfo v.type | throwError "`{v.type}` is not an inductive type"
   let at_ (heap a t : Expr) := mkApp3 (mkConst v.at_) heap a t
@@ -273,64 +285,68 @@ def proveView (v : View) : MetaM Unit := do
   let cases (k : Expr → Array Expr → MetaM Expr) : MetaM (Array Expr) :=
     info.ctors.toArray.mapM fun c => do
       forallTelescope (← inferType (mkConst c)) fun xs _ => do mkLambdaFVars xs (← k (mkAppN (mkConst c) xs) xs)
-  -- The Julia type, from the first constructor.
-  let found ← IO.mkRef (none : Option Expr)
-  withLocalDeclD `heap heapTy fun heap => withLocalDeclD `a (mkConst ``Nat) fun a => do
-    let object (ty fields : Expr) := mkApp4 (mkConst ``HeapObject.mk) ty fields
-      (mkApp (mkConst ``Option.none [0]) (mkConst ``MemoryData))
-      (mkApp (mkConst ``List.nil [0]) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Nat) (mkConst ``String)))
-    let fieldsTy := mkApp (mkConst ``Array [0]) (mkApp (mkConst ``Option [0]) (mkConst ``Val))
-    let claim (ty : Expr) : MetaM Expr := do
-      withLocalDeclD `fields fieldsTy fun f => do
-        mkAppM ``Exists #[← mkLambdaFVars #[f] (← isRead heap a (object ty f))]
-    let read (c : Expr) (f : Found) : MetaM (Expr × Read) := do
-      let some r ← f.reads.findM? fun r => isDefEq r.addr a | throwError "`{v.at_}` does not say what object is at the address for{indentExpr c}"
-      let (``HeapObject.mk, #[ty, fields, _, _]) := (← whnf r.obj).getAppFnArgs | throwError "not an object:{indentExpr r.obj}"
-      let ty ← closedNf ty
-      return (mkApp2 (mkConst ``Prod.mk [0, 0]) ty fields, r)
-    let first := info.ctors.head!
-    forallTelescope (← inferType (mkConst first)) fun xs _ => do
-      let c := mkAppN (mkConst first) xs
-      withLocalDeclD `h (at_ heap a c) fun h => do
-        discard <| takeApart [v] (at_ heap a c) h (pure (mkConst ``True)) {} fun f => do
-          let (p, _) ← read c f
-          found.set (some p.getAppArgs[0]!)
-          return mkConst ``True.intro
-    let some ty ← found.get | throwError "no constructor"
-    let goal ← claim ty
-    let motive ← withLocalDeclD `t T fun t => do mkLambdaFVars #[t] (← mkArrow (at_ heap a t) goal)
-    let minor ← cases fun c _ => withLocalDeclD `h (at_ heap a c) fun h => do
-      mkLambdaFVars #[h] <| ← takeApart [v] (at_ heap a c) h (pure goal) {} fun f => do
-        let (p, r) ← read c f
-        let fields := p.getAppArgs[1]!
-        mkAppOptM ``Exists.intro #[none, some goal.appArg!, some fields, some (← castEq' (goal.appArg!.beta #[fields]) r.proof)]
-    withLocalDeclD `t T fun t => withLocalDeclD `h (at_ heap a t) fun h => do
-      let casesOn := mkAppN (mkConst (v.type ++ `casesOn) [0]) (#[motive, t] ++ minor)
-      addThm v.object (← mkForallFVars #[heap, a, t, h] goal) (← mkLambdaFVars #[heap, a, t, h] (mkApp casesOn h))
   -- `At.mono`, by induction.
   withLocalDeclD `heap heapTy fun heap => withLocalDeclD `heap' heapTy fun heap' =>
     withLocalDeclD `e (extendsE heap heap') fun e => do
-      let goalAt (t : Expr) : MetaM Expr := withLocalDeclD `a (mkConst ``Nat) fun a => do
+      let goalAt (t : Expr) : MetaM Expr := withLocalDeclD `v valTy fun a => do
         mkForallFVars #[a] (← mkArrow (at_ heap a t) (at_ heap' a t))
       let motive ← withLocalDeclD `t T fun t => do mkLambdaFVars #[t] (← goalAt t)
       let minor ← cases fun c xs => do
         let subtrees ← xs.filterM fun x => return (← inferType x).isConstOf v.type
         let decls ← subtrees.mapM fun x => return (`ih, ← goalAt x)
-        withLocalDeclsDND decls fun ihs => withLocalDeclD `a (mkConst ``Nat) fun a => withLocalDeclD `h (at_ heap a c) fun h => do
+        withLocalDeclsDND decls fun ihs => withLocalDeclD `v valTy fun a => withLocalDeclD `h (at_ heap a c) fun h => do
           let r ← takeApart [v] (at_ heap a c) h (pure (at_ heap' a c)) {} fun f => do
             let known : Found := { f with
               reads := f.reads.map fun r => { r with heap := heap', proof := mkApp3 e r.addr r.obj r.proof }
               views := f.views.filterMap fun s => do
                 let i ← subtrees.findIdx? (· == s.tree)
-                return { s with heap := heap', proof := mkApp2 ihs[i]! s.addr s.proof } }
-            let some p ← assemble [v] known pure (at_ heap' a c) | throwError "cannot prove `{v.mono}` for{indentExpr c}"
+                return { s with heap := heap', proof := mkApp2 ihs[i]! s.val s.proof } }
+            let some p ← assemble [v] known (fun _ => pure) (at_ heap' a c) | throwError "cannot prove `{v.mono}` for{indentExpr c}"
             return p
           mkLambdaFVars (ihs ++ #[a, h]) r
-      withLocalDeclD `a (mkConst ``Nat) fun a => withLocalDeclD `t T fun t => withLocalDeclD `h (at_ heap a t) fun h => do
+      withLocalDeclD `v valTy fun a => withLocalDeclD `t T fun t => withLocalDeclD `h (at_ heap a t) fun h => do
         let rec_ := mkAppN (mkConst (v.type ++ `rec) [0]) (#[motive] ++ minor ++ #[t, a, h])
         addThm v.mono (← mkForallFVars #[heap, heap', e, a, t, h] (at_ heap' a t)) (← mkLambdaFVars #[heap, heap', e, a, t, h] rec_)
-where
-  castEq' (ty h : Expr) : MetaM Expr := return mkApp2 (mkConst ``id [0]) ty h
+  withLocalDeclD `heap heapTy fun heap => withLocalDeclD `v valTy fun val => do
+    -- The object that `val` refers to, if it is one: its address, type and fields, and proofs.
+    let object? (f : Found) : MetaM (Option (Expr × Expr × Expr × Expr × Expr)) := do
+      for h in f.values do
+        let some (_, lhs, rhs) := (← inferType h).eq? | continue
+        let (``Val.obj, #[a]) := (← whnfR rhs).getAppFnArgs | continue
+        unless lhs == val do continue
+        for r in f.reads do
+          if r.addr == a then
+            let (``HeapObject.mk, #[ty, fields, _, _]) := (← whnf r.obj).getAppFnArgs | return none
+            return some (a, ← closedNf ty, fields, h, r.proof)
+      return none
+    let types ← IO.mkRef (#[] : Array (Option Expr))
+    discard <| cases fun c _ => withLocalDeclD `h (at_ heap val c) fun h =>
+      takeApart [v] (at_ heap val c) h (pure (mkConst ``True)) {} fun f => do
+        let o ← object? f
+        types.modify (·.push (o.map (·.2.1)))
+        return mkConst ``True.intro
+    let some (some ty) := (← types.get)[0]? | return false
+    unless (← types.get).all (· == some ty) do return false
+    let fieldsTy := mkApp (mkConst ``Array [0]) (mkApp (mkConst ``Option [0]) valTy)
+    let goal ← withLocalDeclD `a (mkConst ``Nat) fun a => withLocalDeclD `fields fieldsTy fun fields => do
+      let object := mkApp4 (mkConst ``HeapObject.mk) ty fields
+        (mkApp (mkConst ``Option.none [0]) (mkConst ``MemoryData))
+        (mkApp (mkConst ``List.nil [0]) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Nat) (mkConst ``String)))
+      let body := mkAnd (← mkEq val (mkApp (mkConst ``Val.obj) a)) (← isRead heap a object)
+      mkAppM ``Exists #[← mkLambdaFVars #[a] (← mkAppM ``Exists #[← mkLambdaFVars #[fields] body])]
+    let motive ← withLocalDeclD `t T fun t => do mkLambdaFVars #[t] (← mkArrow (at_ heap val t) goal)
+    let minor ← cases fun c _ => withLocalDeclD `h (at_ heap val c) fun h => do
+      mkLambdaFVars #[h] <| ← takeApart [v] (at_ heap val c) h (pure goal) {} fun f => do
+        let some (a, _, fields, isObj, read) ← object? f | throwError "no object"
+        let inner := (goal.appArg!.beta #[a]).appArg!
+        let both := inner.beta #[fields]
+        let (``And, #[p, q]) := both.getAppFnArgs | throwError "no object"
+        let h := mkApp4 (mkConst ``And.intro) p q (mkApp2 (mkConst ``id [0]) p isObj) (mkApp2 (mkConst ``id [0]) q read)
+        mkAppOptM ``Exists.intro #[none, goal.appArg!, a, ← mkAppOptM ``Exists.intro #[none, inner, fields, h]]
+    withLocalDeclD `t T fun t => withLocalDeclD `h (at_ heap val t) fun h => do
+      let casesOn := mkAppN (mkConst (v.type ++ `casesOn) [0]) (#[motive, t] ++ minor)
+      addThm v.object (← mkForallFVars #[heap, val, t, h] goal) (← mkLambdaFVars #[heap, val, t, h] (mkApp casesOn h))
+    return true
 
 /-- Define `At.Owns`, and prove `At.Owns.forget` and `At.Owns.frame`. -/
 partial def defineOwns (v : View) : TermElabM Unit := do
@@ -339,10 +355,10 @@ partial def defineOwns (v : View) : TermElabM Unit := do
   let nat := mkConst ``Nat
   let addrs := mkApp (mkConst ``List [0]) nat
   let nil := mkApp (mkConst ``List.nil [0]) nat
-  let ownsTy ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `a nat fun a => withLocalDeclD `t T fun t =>
+  let ownsTy ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `v valTy fun a => withLocalDeclD `t T fun t =>
     withLocalDeclD `s addrs fun s => mkForallFVars #[heap, a, t, s] (mkSort 0)
   let owns := mkConst v.owns
-  let value ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `a nat fun a => withLocalDeclD `t T fun t => withLocalDeclD `s addrs fun s => do
+  let value ← withLocalDeclD `heap heapTy fun heap => withLocalDeclD `v valTy fun a => withLocalDeclD `t T fun t => withLocalDeclD `s addrs fun s => do
     let alternatives ← info.ctors.toArray.mapM fun c => do
       forallTelescope (← inferType (mkConst c)) fun xs _ => do
         -- All variables first, then what they satisfy.
@@ -375,19 +391,19 @@ partial def defineOwns (v : View) : TermElabM Unit := do
   -- Both theorems by induction on the tree, for all addresses.
   let prove (name : Name) (binders : Array Expr) (claim : Expr → Expr → Expr → MetaM Expr)
       (minor : Expr → Expr → Expr → Array Expr → Found → Array Expr → Array Expr → MetaM Expr) (heap : Expr) : MetaM Unit := do
-    let goalAt (t : Expr) : MetaM Expr := withLocalDeclD `a nat fun a => withLocalDeclD `s addrs fun s => do
+    let goalAt (t : Expr) : MetaM Expr := withLocalDeclD `v valTy fun a => withLocalDeclD `s addrs fun s => do
       mkForallFVars #[a, s] (← claim a t s)
     let motive ← withLocalDeclD `t T fun t => do mkLambdaFVars #[t] (← goalAt t)
     let minors ← info.ctors.toArray.mapM fun c => do forallTelescope (← inferType (mkConst c)) fun xs _ => do
       let subtrees ← xs.filterM fun x => return (← inferType x).isConstOf v.type
       let decls ← subtrees.mapM fun x => return (`ih, ← goalAt x)
-      withLocalDeclsDND decls fun ihs => withLocalDeclD `a nat fun a => withLocalDeclD `s addrs fun s => do
+      withLocalDeclsDND decls fun ihs => withLocalDeclD `v valTy fun a => withLocalDeclD `s addrs fun s => do
         let t := mkAppN (mkConst c) xs
         forallTelescope (← claim a t s) fun hs goal => do
           let h := hs.back!
           let r ← takeApart [v] (mkAppN owns #[heap, a, t, s]) h (pure goal) {} fun f => minor a t s hs f subtrees ihs
           mkLambdaFVars (xs ++ ihs ++ #[a, s] ++ hs) r
-    withLocalDeclD `a nat fun a => withLocalDeclD `t T fun t => withLocalDeclD `s addrs fun s => do
+    withLocalDeclD `v valTy fun a => withLocalDeclD `t T fun t => withLocalDeclD `s addrs fun s => do
       let rec_ := mkAppN (mkConst (v.type ++ `rec) [0]) (#[motive] ++ minors ++ #[t, a, s])
       let type ← mkForallFVars (binders ++ #[a, t, s]) (← claim a t s)
       let value ← mkLambdaFVars (binders ++ #[a, t, s]) rec_
@@ -398,8 +414,8 @@ partial def defineOwns (v : View) : TermElabM Unit := do
         let views := f.views.filterMap fun w => do
           let i ← subtrees.findIdx? (· == w.tree)
           let (s', h) ← w.own
-          return { w with proof := mkApp3 ihs[i]! w.addr s' h, own := none }
-        let some p ← assemble [v] { f with views } pure (mkApp3 (mkConst v.at_) heap a t) | throwError "cannot prove `{v.forget}`"
+          return { w with proof := mkApp3 ihs[i]! w.val s' h, own := none }
+        let some p ← assemble [v] { f with views } (fun _ => pure) (mkApp3 (mkConst v.at_) heap a t) | throwError "cannot prove `{v.forget}`"
         return p) heap
     withLocalDeclD `heap' heapTy fun heap' => do
       let agree (s : Expr) : MetaM Expr := withLocalDeclD `x nat fun x => do
@@ -419,8 +435,8 @@ partial def defineOwns (v : View) : TermElabM Unit := do
             let sub ← member sub
             let part ← withLocalDeclD `x nat fun x => do
               withLocalDeclD `hx (← mkAppM ``Membership.mem #[s', x]) fun hx => mkLambdaFVars #[x, hx] (mkApp2 agrees x (mkApp2 sub x hx))
-            return { w with heap := heap', own := some (s', mkAppN ihs[i]! #[w.addr, s', part, h]) }
-          let some p ← assemble [v] { f with reads, views } pure (mkAppN owns #[heap', a, t, s]) | throwError "cannot prove `{v.frame}`"
+            return { w with heap := heap', own := some (s', mkAppN ihs[i]! #[w.val, s', part, h]) }
+          let some p ← assemble [v] { f with reads, views } (fun _ => pure) (mkAppN owns #[heap', a, t, s]) | throwError "cannot prove `{v.frame}`"
           return p) heap
 
 /-- Define `At.cases`. -/
@@ -432,11 +448,17 @@ def defineCases (v : View) : TermElabM Unit := Term.withDeclName v.cases do
     withLocalDeclsDND decls fun fs => do
       let alternatives ← (info.ctors.toArray.zip decls).mapM fun (c, f, type) => do
         let xs ← forallTelescope type fun xs _ => xs.mapM fun x => return mkIdent (← x.fvarId!.getUserName)
-        `(Parser.Term.matchAltExpr| | $(mkIdent c):ident $xs* => $(mkIdent f):ident $xs*)
+        `(Parser.Term.matchAltExpr| | $(mkIdent (`_root_ ++ c)):ident $xs* => $(mkIdent f):ident $xs*)
       let value ← Term.elabTermEnsuringType (← `(match $(mkIdent `t):ident with $alternatives:matchAlt*)) R
       Term.synthesizeSyntheticMVarsNoPostponing
       let value ← mkLambdaFVars (#[R, t] ++ fs) (← instantiateMVars value)
       addDecl (.defnDecl { name := v.cases, levelParams := [], type := ← inferType value, value, hints := .abbrev, safety := .safe })
+
+/-- Prove what the importer needs to know about `v`, and add it. -/
+def registerView (v : View) : TermElabM Unit := do
+  let isObject ← proveView v
+  defineCases v
+  modifyEnv (juliaViews.addEntry · { v with isObject })
 
 syntax (name := juliaView) "julia_view " ident : command
 
@@ -446,13 +468,11 @@ syntax (name := juliaView) "julia_view " ident : command
     let at_ ← realizeGlobalConstNoOverload name
     let type ← inferType (mkConst at_)
     forallTelescope type fun xs p => do
-      unless p.isProp && xs.size == 3 do throwError "expected a predicate `Heap → Nat → T → Prop`"
+      unless p.isProp && xs.size == 3 do throwError "expected a predicate `Heap → Val → T → Prop`"
       let .const T [] ← whnfR (← inferType xs[2]!) | throwError "the view's type must be an inductive type without parameters"
       return { type := T, at_ : View }
-  Command.liftTermElabM (proveView v)
-  Command.liftTermElabM (defineCases v)
+  Command.liftTermElabM (registerView v)
   Command.liftTermElabM (defineOwns v)
-  modifyEnv (juliaViews.addEntry · v)
 
 end Import
 end J2L

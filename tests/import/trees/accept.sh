@@ -15,6 +15,10 @@ reject() {
   if build || ! grep -Eiq "$2" "$log"; then fail "$1"; fi
   echo "ok    $1"
 }
+warns() {
+  if ! build || ! grep -Eq "warning: .*$2" "$log"; then fail "$1"; fi
+  echo "ok    $1"
+}
 project=../../../examples/packages
 package=$($JULIA --project="$project" --startup-file=no -e 'using DynamicExpressions; @assert pkgversion(DynamicExpressions) == v"2.14.0"; print(pkgdir(DynamicExpressions))')
 bash wildcards.sh "$work/probe" > "$log" 2>&1 || fail 'wildcard samples must vary flags, references and scalars'
@@ -23,6 +27,7 @@ SECONDS=0
 build || fail 'the laws and Statements.lean'
 echo "ok    first import and laws (${SECONDS} s)"
 grep -Eq 'imported .*compared with Julia on [1-9]' "$log" || fail 'no Julia comparison'
+! grep -q 'fits no case' "$log" || fail 'the view covers every tree that the package makes'
 SECONDS=0
 build || fail 'unchanged build'
 if grep -Eq '(^| )Built (Functions|Laws|TreeView|Spec|Statements)\b' "$log" || (( SECONDS >= 15 )); then fail 'unchanged build repeated work'; fi
@@ -86,11 +91,11 @@ head -3 "$work/trees" > trees.jl
 echo 'leftop(t::Tree) = t.degree == 2 && t.children[1].x.degree > 0 ? t.children[1].x.op : UInt8(0)' >> trees.jl
 build || fail 'the valid view for a method that distinguishes the children'
 sed -e 's/degree = 1/degree = X/g;s/degree = 2/degree = 1/g;s/degree = X/degree = 2/g' "$work/view" > TreeView.lean
-reject 'swapped degrees' 'degree|disagrees with Julia'
+warns 'swapped degrees' 'Node.* fits no case of the view Tree'
 sed 's/Nullable(false, l), Nullable(false, r)/Nullable(false, r), Nullable(false, l)/' "$work/view" > TreeView.lean
-reject 'swapped children' 'children|disagrees with Julia'
+warns 'swapped children' 'julia_view Tree.binary: `r` is stored before `l`'
 sed 's/, _)/, Nullable(false, _))/' "$work/view" > TreeView.lean
-reject 'wrong flag with an unconstrained target' 'constructor disagrees on children'
+warns 'wrong flag with an unconstrained target' 'Node.* fits no case of the view Tree'
 sed 's/degree = 1/degre = 1/' "$work/view" > TreeView.lean
 reject 'misspelt tag field' 'degre([^e]|$)'
 sed 's/feature = feature/featre = feature/' "$work/view" > TreeView.lean

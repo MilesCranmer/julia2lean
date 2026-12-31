@@ -22,10 +22,12 @@ mutable struct Exporter
     heapdefs::Vector{String}
     heapids::IdDict{Any, Int}
     snapshot::Bool
+    # The types of the objects in `heapdefs` and of what they hold.
+    stored::IdSet{DataType}
     # Set once the dispatch tables are computed (`request_callable!`).
     tables_done::Bool
 end
-Exporter() = Exporter(Symbol[], Dict(), Module[], IdDict(), Core.TypeName[], IdDict(), IdDict(), IdDict(), String[], GlobalRef[], Dict(), Set([(:ctorAny, nothing)]), String[], DataType[], String[], IdDict(), false, false)
+Exporter() = Exporter(Symbol[], Dict(), Module[], IdDict(), Core.TypeName[], IdDict(), IdDict(), IdDict(), String[], GlobalRef[], Dict(), Set([(:ctorAny, nothing)]), String[], DataType[], String[], IdDict(), false, IdSet{DataType}(), false)
 
 function intern!(items, ids, x)
     get!(ids, x) do
@@ -169,6 +171,7 @@ function value(e, x)
         return "(.svec $(list(value(e, y) for y in x)))"
     end
     t = typeof(x)
+    e.snapshot && push!(e.stored, t)
     if isprimitivetype(t)
         x isa Ptr && x != C_NULL && throw(UnexportableConstant("pointer into the Julia process"))
         n = sizeof(t)
@@ -221,6 +224,7 @@ function heapdef(e, x)
                 end
             end
         end
+        eltype(t) isa DataType && push!(e.stored, eltype(t))
         elems = [isassigned(x, i) ? "(some $(value(e, x[i])))" : "none" for i in 1:length(x)]
         return "(.memory $(jtype(e, t)) $(boolean(instance)) $(list(elems)))"
     end

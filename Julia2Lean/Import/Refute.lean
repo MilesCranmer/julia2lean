@@ -83,12 +83,26 @@ def samples (ty : Expr) (constants literals : List Nat) (count : Nat) (seed := 0
   let all := ([0, 1, 2 ^ w - 1, h - 1, h, 2, 3] ++ near ++ [h / 2, h / 2 + 1, h - 2, h + 1] ++ List.range 200).filter (· < 2 ^ w) |>.eraseDups
   (all.take count).mapM (ofBits ty)
 
+/-- The choices for `muladd` that `refute` tries, as in `fusedBy`. -/
+def roundingSamples : List (Nat × Nat) := (0, 0) :: (1, 1) :: (List.range 6).map (0, · + 1)
+
+def rounding? (e : Expr) : Option (Nat × Nat) := do
+  let (``Import.fusedBy, #[period, twice]) := e.getAppFnArgs | none
+  return (← period.nat?, ← twice.nat?)
+
+def roundingText : Nat × Nat → String
+  | (0, 0) => "every `muladd` rounds once"
+  | (1, 1) => "every `muladd` rounds twice"
+  | (_, twice) => s!"of the `muladd`s that run, number {" and ".intercalate (((List.range 10).filter twice.testBit).map fun i =>
+      toString (i + 1))} rounds twice, the others once"
+
 /-- Grow two layers over the leaves. Cycle through the field samples rather than
 taking a Cartesian product at every node, and offset siblings to vary the shape. -/
 private def inputSamples (ty : Expr) (nums : List Nat) (literals : List (Name × Nat))
     (count seed : Nat) : MetaM (List Expr) := do
   let primitive := fun t k => samples t nums
     (literals.filterMap fun (n, b) => if t.isConstOf n then some b else none) k seed
+  if Import.isFused ty then return roundingSamples.map Import.roundingE
   let some view ← Import.viewOf? ty | return ← primitive ty count
   let ctors := (← getConstInfoInduct view.type).ctors
   let n := max 3 (min 12 (count / (2 * ctors.length)))
@@ -139,8 +153,8 @@ def floatLiterals (e : Expr) : MetaM (List (Name × Nat)) := do
     let some bits ← valueBits? w n v | return found
     return (n, bits) :: found
 
-/-- `call`, an imported function on numerals whose body is a loop: its value `some v`, if the
-loop ends soon, with a proof of `call = some v`. -/
+/-- `call`, an imported function on numerals whose body is a loop or calls itself: its value `some v`, if the
+call ends soon, with a proof of `call = some v`. -/
 partial def loopValue? (call : Expr) : MetaM (Option (Expr × Expr)) := do
   let some e ← unfoldDefinition? call | return none
   let rec go (e : Expr) : MetaM (Option (Expr × Expr)) := do
@@ -158,9 +172,32 @@ partial def loopValue? (call : Expr) : MetaM (Option (Expr × Expr)) := do
         let h := mkAppN (mkConst ``whileLoop_eq) #[X, R, step, x, r, mkRawNatLit n, ← mkEqRefl v]
         return some (v, mkApp2 (mkConst ``id [0]) (← mkEq call v) h)
       return none
-    | _ => return none
+    | (``recursion, #[X, R, body, mono, x]) =>
+      -- With two calls in the body, the work can double with the depth.
+      let depths := if calls body.bindingBody! 0 > 1 then [12] else [20, 200, 2000]
+      for n in depths do
+        let run := mkAppN (mkConst ``recursionUpTo) #[X, R, body, mkRawNatLit n, x]
+        let .ok v := Kernel.whnf (← getEnv) (← getLCtx) run | return none
+        let (``Option.some, #[_, r]) := v.getAppFnArgs | continue
+        let r ← literal R r
+        let v := mkApp2 (mkConst ``Option.some [0]) R r
+        let h := mkAppN (mkConst ``recursion_eq) #[X, R, body, mono, x, r, mkRawNatLit n, ← mkEqRefl v]
+        return some (v, mkApp2 (mkConst ``id [0]) (← mkEq call v) h)
+      return none
+    | (c, _) =>
+      unless e.getAppFn.isConst && Import.usesAny (← getEnv) [``whileLoop, ``recursion] c do return none
+      let some e ← unfoldDefinition? e | return none
+      go e.headBeta
   go e.headBeta
 where
+  /-- How often the variable `i` occurs. -/
+  calls (e : Expr) (i : Nat) : Nat := match e with
+    | .bvar j => if i == j then 1 else 0
+    | .app f a => calls f i + calls a i
+    | .lam _ d b _ | .forallE _ d b _ => calls d i + calls b (i + 1)
+    | .letE _ t v b _ => calls t i + calls v i + calls b (i + 1)
+    | .mdata _ e | .proj _ _ e => calls e i
+    | _ => 0
   /-- A computed number as a numeral. -/
   literal (ty r : Expr) : MetaM Expr := do
     let some (w, n, _) := width? ty | return r
@@ -190,6 +227,27 @@ def importedCalls (e : Expr) (replay := false) : MetaM (Array (Expr × JuliaMeth
       return false
     return true
 
+/-- A proof of `¬q` from the equations `f.eq` of the imported functions in `q`. The kernel cannot evaluate the
+functions that Lean defines by well-founded recursion. -/
+def byEquations? (q : Expr) : MetaM (Option Expr) := do
+  let env ← getEnv
+  let mut thms ← getSimpTheorems
+  let mut todo := q.getUsedConstants.toList
+  let mut seen : NameSet := {}
+  while true do
+    let f :: rest := todo | break
+    todo := rest
+    let some eq := env.find? (f ++ `eq) | continue
+    unless eq.isTheorem && !seen.contains f do continue
+    seen := seen.insert f
+    thms ← thms.addConst (f ++ `eq)
+    todo := eq.type.getUsedConstants.toList ++ todo
+  if seen.isEmpty then return none
+  let ctx ← Simp.mkContext { decide := true } (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+  let (r, _) ← try simp q ctx (simprocs := #[← Simp.getSimprocs]) catch _ => return none
+  unless r.expr.isFalse do return none
+  return some (mkApp2 (mkConst ``of_eq_false) q (← r.getProof))
+
 /-- Is `body` false at `vs`, by evaluation? If so, a proof. -/
 def disprove? (body : Expr) (vs : Array Expr) : MetaM (Option Expr) := do
   let p := body.instantiateRev vs
@@ -204,8 +262,12 @@ def disprove? (body : Expr) (vs : Array Expr) : MetaM (Option Expr) := do
     q := motive.beta #[v]
   let some inst ← synthInstance? (mkApp (mkConst ``Decidable) q) | return none
   let .ok v := Kernel.whnf (← getEnv) (← getLCtx) (mkApp2 (mkConst ``Decidable.decide) q inst) | return none
-  unless v.isConstOf ``Bool.false do return none
-  let no := mkApp3 (mkConst ``of_decide_eq_false) q inst (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.false))
+  if v.isConstOf ``Bool.true then return none
+  let no ← if v.isConstOf ``Bool.false then
+      pure (mkApp3 (mkConst ``of_decide_eq_false) q inst (mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Bool) (mkConst ``Bool.false)))
+    else match ← byEquations? q with
+      | some no => pure no
+      | none => return none
   return some (← mkEqMPR (← mkCongrArg (mkConst ``Not) h) no)
 
 partial def bySamples (tys : List (List Expr)) (body : Expr) (vs : Array Expr) : MetaM (Option (Array Expr × Expr)) := do
@@ -236,33 +298,44 @@ def unfoldImported (e : Expr) : MetaM Expr := do
 counterexample: in particular, compiled arithmetic may keep a different NaN payload. -/
 unsafe def byFloatSamples (values : List (List Expr)) (body : Expr) : MetaM (Option (Array Expr × Expr)) := do
   let columns := values.map List.toArray
+  -- Every choice for `muladd` meets every sample of the numbers.
+  let isChoice (col : Array Expr) : Bool := (rounding? col[0]!).isSome
+  let choices := columns.foldl (fun n col => if isChoice col then n * col.size else n) 1
   -- At high arity a Cartesian product would be enormous. Each column still
   -- visits its entire edge set, followed by independently seeded random bits.
-  let product := columns.length ≤ 3
+  let product := (columns.filter (!isChoice ·)).length ≤ 3
   let predicate ← withLocalDeclD `i (mkConst ``Nat) fun i => do
-    let mut index := i
+    let mut choice := mkApp2 (mkConst ``Nat.mod) i (mkNatLit choices)
+    let mut index := mkApp2 (mkConst ``Nat.div) i (mkNatLit choices)
     let mut args := #[]
     for col in columns do
       let size := mkNatLit col.size
-      let pos := mkApp2 (mkConst ``Nat.mod) index size
+      let pos := mkApp2 (mkConst ``Nat.mod) (if isChoice col then choice else index) size
       let xs ← mkArrayLit (← inferType col[0]!) col.toList
       args := args.push (← mkAppM ``Array.getD #[xs, pos, col[0]!])
-      if product then index := mkApp2 (mkConst ``Nat.div) index size
+      if isChoice col then choice := mkApp2 (mkConst ``Nat.div) choice size
+      else if product then index := mkApp2 (mkConst ``Nat.div) index size
     let limited := Import.limitLoops (← getEnv) (mkRawNatLit 2000) (← unfoldImported body)
     let p := limited.instantiateRev args
     let some inst ← synthInstance? (mkApp (mkConst ``Decidable) p) |
       throwError "refute: Lean cannot decide this law on samples. Use a Boolean comparison for types without DecidableEq."
     mkLambdaFVars #[i] (mkApp2 (mkConst ``Decidable.decide) p inst)
   let holds ← evalExpr (Nat → Bool) (← mkArrow (mkConst ``Nat) (mkConst ``Bool)) predicate
-  let trials := columns.foldl (fun n col => if product then n * col.size else max n col.size) 1
+  let trials := choices * (columns.filter (!isChoice ·)).foldl (fun n col => if product then n * col.size else max n col.size) 1
+  let mut unproved := none
   for i in [0:trials] do
     if holds i then continue
-    let mut index := i
+    let mut choice := i % choices
+    let mut index := i / choices
     let mut vs := #[]
     for col in columns do
-      vs := vs.push col[index % col.size]!
-      if product then index := index / col.size
+      vs := vs.push col[(if isChoice col then choice else index) % col.size]!
+      if isChoice col then choice := choice / col.size
+      else if product then index := index / col.size
     if let some h ← disprove? body vs then return some (vs, h)
+    unproved := unproved <|> some vs
+  if let some vs := unproved then
+    throwError "refute: this law is false when Lean runs it at {vs}, but Lean could not prove that"
   return none
 
 def bySolver (tys : Array Expr) (body : Expr) : TermElabM (Option (Array Expr × Expr)) := do
@@ -360,14 +433,19 @@ def patience : Nat := 20
 /-- What Julia says about each call of an imported function in `p`: a line of text. -/
 unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM (Array MessageData) := do
   let mut lines := #[]
+  let mut doubts : Array String := #[]
   let mut results : Std.HashMap Expr Expr := {}
   for (e, m) in ← importedCalls (← Core.betaReduce p) true do
     let actual := e.replace results.get?
     let mut arguments := #[]
     let mut names := #[]
     let mut rawArgs := #[]
+    let mut rounding := none
     for a in actual.getAppArgs do
       let ty ← inferType a
+      if Import.isFused ty then
+        rounding := some ((rounding? a).getD (0, 0))
+        continue
       if let some view ← Import.viewOf? ty then
         let (wire, text) ← treeText a
         arguments := arguments.push s!"Main.J2LImport.treeinput({repr view.type.toString},\"{wire}\")"
@@ -381,10 +459,12 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
         rawArgs := rawArgs.push bits
     let call := s!"{m.call}({", ".intercalate arguments.toList})"
     let treeCall := rawArgs.size != arguments.size
-    let result ← if treeCall then pure actual else do
+    let result (args : Array Expr) : MetaM Expr := do
+      if treeCall then return actual
       let some value := (← getConstInfo m.name).value? | throwError "`{m.name}` has no value"
-      pure ((Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta actual.getAppArgs)
-    let inLean ← evalExpr String (mkConst ``String) (← mkAppM ``JuliaText.text #[result])
+      mkAppM ``JuliaText.text #[(Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta args]
+    let text ← if treeCall then mkAppM ``JuliaText.text #[actual] else result actual.getAppArgs
+    let inLean ← evalExpr String (mkConst ``String) text
     let folder := (← findOLean m.module).parent.getD "."
     let original ← IO.FS.readFile (folder / "path")
     let source := folder / "source" / (System.FilePath.mk original).fileName.getD "source.jl"
@@ -393,12 +473,23 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
     let args := args ++ #["--startup-file=no", (translator / "import.jl").toString, "--call", source.toString, original, call]
     let done ← Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd args }] 1 patience IO.checkCanceled
     let some (some f) := done.find? `julia | throwError "Julia did not finish {call} within {patience} seconds"
-    let line := f.stdout.trimAscii.toString
+    -- After the result there can be a remark about the arguments.
+    let line :: remarks := f.stdout.trimAscii.toString.splitOn "\n" | unreachable!
     if f.exitCode != 0 then throwError "Julia could not run {call} (exit {f.exitCode}): {f.stderr}"
     if line.isEmpty then throwError "Julia gave no result for {call}"
-    let agrees ← if !treeCall then Import.compareText m.name (pure rawArgs) line inLean
+    let agrees ← if !treeCall then Import.compareText m.name (pure rawArgs) line inLean (rounding.getD (0, 0))
       else if inLean == "NaN" || inLean == "NaN32" then pure (Import.nanBits? line inLean).isSome
       else pure (line == inLean)
+    let display := s!"{m.call}({", ".intercalate names.toList})"
+    if let (false, some r) := (agrees, rounding) then
+      -- Julia may have rounded in another way than the counterexample says.
+      let choice ← mkArrow (mkConst ``Nat) (mkConst ``Bool)
+      let f ← withLocalDeclD `fused choice fun fused => do
+        mkLambdaFVars #[fused] (← result (← actual.getAppArgs.mapM fun a => return if Import.isFused (← inferType a) then fused else a))
+      let f ← evalExpr ((Nat → Bool) → String) (← mkArrow choice (mkConst ``String)) f
+      if ← Import.roundings.anyM fun r => do return ← Import.compareText m.name (pure rawArgs) line (f (Import.fusedBy r.1 r.2)) r then
+        lines := lines.push m!"{said display inLean} if {roundingText r}. Julia may do that, although {said display line} here"
+        continue
     unless agrees do
       throwError "{m.name} disagrees with Julia: {said call line} in Julia, and {said call inLean} in Lean"
     let mut shown := inLean
@@ -406,18 +497,18 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
       let w := if inLean == "NaN" then 64 else 32
       shown := Import.floatArgument w raw
       results := results.insert e (← nanResult (← inferType e) raw)
-    let display := s!"{m.call}({", ".intercalate names.toList})"
     lines := lines.push m!"{said display shown}"
-  return lines
+    for r in remarks do unless doubts.contains r do doubts := doubts.push r
+  return lines ++ doubts.map (m!"{·}")
 where
   said (call result : String) : String :=
     if result == "does not end" then s!"{call} does not end within {patience} seconds"
     else if result.startsWith "throws" then s!"{call} {result}" else s!"{call} = {result}"
 
-/-- The leading variables with a primitive type or a registered view, and the rest. -/
+/-- The leading variables with a primitive type or a registered view and the choices for `muladd`, and the rest. -/
 partial def peel (e : Expr) (vars : Array (Name × Expr)) : MetaM (Array (Name × Expr) × Expr) := do
   if let .forallE n ty b _ := e then
-    if (width? ty).isSome || (← Import.viewOf? ty).isSome then return ← peel b (vars.push (n, ty))
+    if (width? ty).isSome || Import.isFused ty || (← Import.viewOf? ty).isSome then return ← peel b (vars.push (n, ty))
   return (vars, e)
 
 syntax (name := refute) "refute" : tactic
@@ -435,7 +526,7 @@ syntax (name := refute) "refute" : tactic
   let (vars, body) ← peel (← zetaReduce all) #[]
   if vars.isEmpty then throwError "refute: the goal is not a law about numbers, Booleans or registered views"
   let sampleOnly := vars.any fun (_, ty) => (width? ty).isNone || ty.isConstOf ``Float || ty.isConstOf ``Float32
-  let count := match vars.size with
+  let count := match (vars.filter (!Import.isFused ·.2)).size with
     | 1 => if sampleOnly then 96 else 300
     | 2 => 40
     | 3 => if sampleOnly then 24 else 12
@@ -456,6 +547,9 @@ syntax (name := refute) "refute" : tactic
   let mut trees := #[]
   for (n, ty) in vars, v in vs do
     let name := n.eraseMacroScopes
+    if let some r := rounding? v then
+      inputs := inputs.push m!"{roundingText r}"
+      continue
     let (_, text) ← treeText v
     if (width? ty).isNone then trees := trees.push (v, name)
     inputs := inputs.push m!"{name} = {text}"

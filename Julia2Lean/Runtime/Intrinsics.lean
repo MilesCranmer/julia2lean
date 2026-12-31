@@ -37,8 +37,10 @@ def integerBinary (w : World) (heap : Heap) (op : Builtin) (a b : Val) : Result 
       let ux := x.toNat
       let uy := y.toNat
       let value := fun i => Result.ok (integerValue w t n i)
-      let checked := fun (i : Int) (signed : Bool) => do
-        let overflow := if signed then i < signedMin n || i > signedMax n else i < 0 || i >= Int.ofNat (2^n)
+      let bitsVal := fun (r : BitVec n) =>
+        if t == .dt w.wk.bool [] then boolVal w (r.toNat % 2 == 1) else .bits t n r
+      let checked := fun (i : Int) => do
+        let overflow := i < signedMin n || i > signedMax n
         tupleVal w heap [integerValue w t n i, boolVal w overflow]
       let divide := fun (signed rem checked : Bool) =>
         let overflow := signed && sx == signedMin n && sy == -1
@@ -67,20 +69,37 @@ def integerBinary (w : World) (heap : Heap) (op : Builtin) (a b : Val) : Result 
       | .checked_udiv_int => divide false false true
       | .checked_srem_int => divide true true true
       | .checked_urem_int => divide false true true
-      | .checked_sadd_int => checked (sx+sy) true
-      | .checked_uadd_int => checked (Int.ofNat ux + Int.ofNat uy) false
-      | .checked_ssub_int => checked (sx-sy) true
-      | .checked_usub_int => checked (Int.ofNat ux - Int.ofNat uy) false
-      | .checked_smul_int => checked (sx*sy) true
-      | .checked_umul_int => checked (Int.ofNat ux * Int.ofNat uy) false
+      | .checked_sadd_int => checked (sx+sy)
+      | .checked_uadd_int =>
+        if h : m = n then
+          let y : BitVec n := h ▸ y
+          let r := x + y
+          let ov := if t == .dt w.wk.bool [] then x.toNat + y.toNat ≥ 2 else r.toNat < x.toNat
+          tupleVal w heap [bitsVal r, boolVal w ov]
+        else errorResult w "intrinsic argument types must match"
+      | .checked_ssub_int => checked (sx-sy)
+      | .checked_usub_int =>
+        if h : m = n then
+          let y : BitVec n := h ▸ y
+          let r := x - y
+          tupleVal w heap [bitsVal r, boolVal w (x.toNat < y.toNat)]
+        else errorResult w "intrinsic argument types must match"
+      | .checked_smul_int => checked (sx*sy)
+      | .checked_umul_int =>
+        if h : m = n then
+          let y : BitVec n := h ▸ y
+          let r := x * y
+          tupleVal w heap [bitsVal r, boolVal w (x != 0 && (r / x) != y)]
+        else errorResult w "intrinsic argument types must match"
       | .eq_int => pure (boolVal w (ux == uy))
       | .ne_int => pure (boolVal w (ux != uy))
       | .slt_int => pure (boolVal w (sx < sy))
       | .sle_int => pure (boolVal w (sx <= sy))
       | .ult_int => pure (boolVal w (ux < uy))
       | .ule_int => pure (boolVal w (ux <= uy))
-      | _ => .gap ("unmodelled binary integer intrinsic: " ++ reprStr op)
-  | _,_ => errorResult w "integer intrinsic requires primitive arguments"
+      | _ => .gap ("unmodelled binary integer intrinsic: " ++ op.name)
+  | _,_ => if containsAddress a || containsAddress b then .gap addressChoiceGap
+           else errorResult w "integer intrinsic requires primitive arguments"
 
 /-- src/runtime_intrinsics.c:jl_bswap_int, jl_intrinsiclambda_u1, jl_iintrinsic_1. -/
 def integerUnary (w : World) (op : Builtin) (a : Val) : Result Val :=
@@ -93,11 +112,10 @@ def integerUnary (w : World) (op : Builtin) (a : Val) : Result Val :=
     | .ctpop_int => value (popCount n b.toNat)
     | .cttz_int => value (countLowZeros n b.toNat)
     | .ctlz_int => value (if b.toNat == 0 then n else n - (b.toNat.log2+1))
-    | .bswap_int =>
-      if n % 16 != 0 then errorResult w "bswap_int: argument bitsize must be a multiple of 16"
-      else value (reverseBytes (n/8) b.toNat)
-    | _ => .gap ("unmodelled unary integer intrinsic: " ++ reprStr op)
-  | _ => errorResult w "integer intrinsic requires a primitive argument"
+    | .bswap_int => value (reverseBytes (n/8) b.toNat)
+    | _ => .gap ("unmodelled unary integer intrinsic: " ++ op.name)
+  | _ => if containsAddress a then .gap addressChoiceGap
+         else errorResult w "integer intrinsic requires a primitive argument"
 
 def floatFormat (w : World) (t : JType) (n : Nat) : Bool :=
   (t == .dt w.wk.float64 [] && n == 64) || (t == .dt w.wk.float32 [] && n == 32) ||
@@ -251,17 +269,22 @@ first. An invalid operation creates the target architecture's default NaN. Paylo
 never pass through Lean's payload-canonicalizing Float.ofBits. Float16 `+ - * /` and
 `sqrt` compute in Float32 and round back: Float32 carries more than twice Float16's
 precision, so this gives the correctly rounded result of native half instructions
-(AArch64) and of Julia's demotion to Float32 elsewhere. `fuseMuladd` is the call site's
-`Config.fusedMuladd` decision; other operations ignore it. -/
+(AArch64) and of Julia's demotion to Float32 elsewhere. `fuseMuladd` is the choice for a
+`muladd` (`Config.fusedMuladd`); other operations ignore it. -/
 def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (fuseMuladd : Bool) :
     Result Val := do
   let (t,n,a) ← match args.head? with
     | some (.bits t n b) => pure (t,n,b.toNat)
-    | _ => errorResult w "float intrinsic requires primitive arguments"
-  if !floatFormat w t n then return ← .gap "unsupported floating format"
+    | _ => if args.any containsAddress then .gap addressChoiceGap
+           else errorResult w "float intrinsic requires primitive arguments"
+  if !floatFormat w t n then
+    return ← .gap (if args.any containsAddress then addressChoiceGap else "unsupported floating format")
   let bs ← args.mapM (fun v => match v with
-    | .bits s m b => if s == t && m == n then pure b.toNat else errorResult w "float intrinsic argument types must match"
-    | _ => errorResult w "float intrinsic requires primitive arguments")
+    | .bits s m b => if s == t && m == n then pure b.toNat
+                     else if args.any containsAddress then .gap addressChoiceGap
+                     else errorResult w "float intrinsic argument types must match"
+    | _ => if args.any containsAddress then .gap addressChoiceGap
+           else errorResult w "float intrinsic requires primitive arguments")
   let b := (bs[1]?).getD 0
   let c := (bs[2]?).getD 0
   let fused := op == .fma_float || (op == .muladd_float && fuseMuladd)
@@ -276,12 +299,9 @@ def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (
   let exact := fun r => Result.ok (floatBitsVal t n r)
   let result := fun r => exact (chosenNaN cfg op n r)
   if fused then
-    if cfg.targetArch != .aarch64 && (bs.filter (isNaNBits n)).length > 1 then
-      return ← .gap "fma NaN operand order depends on the instruction form on this target"
     -- Arm ARM FPMulAdd: `Inf * 0` with a quiet NaN addend gives the default NaN.
-    if infTimesZero n a b && isNaNBits n c && c / 2^(fractionBits n - 1) % 2 == 1 then
-      if cfg.targetArch == .aarch64 then return ← result (defaultNaN cfg n)
-      return ← .gap "fma of infinity times zero with a NaN addend on this target"
+    if cfg.targetArch == .aarch64 && infTimesZero n a b && isNaNBits n c && c / 2^(fractionBits n - 1) % 2 == 1 then
+      return ← result (defaultNaN cfg n)
     return ← result (match nan with | some q => quietNaN n q | none => fmaBits cfg n a b c)
   if op == .fpiseq then return boolVal w ((isNaNBits n a && isNaNBits n b) || a == b)
   if op == .abs_float then return ← exact (a % sign)
@@ -321,7 +341,7 @@ def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (
       | .sqrt_llvm => pure (narrow x.sqrt)
       | .min_float => pure (if (x-y).toBits.toNat / 2^31 != 0 then a else b)
       | .max_float => pure (if (x-y).toBits.toNat / 2^31 != 0 then b else a)
-      | _ => .gap ("unmodelled floating intrinsic: " ++ reprStr op)
+      | _ => .gap ("unmodelled floating intrinsic: " ++ op.name)
   else if n == 32 then
     let x := Float32.ofBits (UInt32.ofNat a)
     let y := Float32.ofBits (UInt32.ofNat b)
@@ -335,7 +355,7 @@ def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (
       | .sqrt_llvm => pure x.sqrt
       | .min_float => pure (if (x-y).toBits.toNat / sign != 0 then x else y)
       | .max_float => pure (if (x-y).toBits.toNat / sign != 0 then y else x)
-      | _ => .gap ("unmodelled floating intrinsic: " ++ reprStr op)
+      | _ => .gap ("unmodelled floating intrinsic: " ++ op.name)
     pure r.toBits.toNat
   else
     let x := Float.ofBits (UInt64.ofNat a)
@@ -350,7 +370,7 @@ def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (
       | .sqrt_llvm => pure x.sqrt
       | .min_float => pure (if (x-y).toBits.toNat / sign != 0 then x else y)
       | .max_float => pure (if (x-y).toBits.toNat / sign != 0 then y else x)
-      | _ => .gap ("unmodelled floating intrinsic: " ++ reprStr op)
+      | _ => .gap ("unmodelled floating intrinsic: " ++ op.name)
     pure r.toBits.toNat
   result (if isNaNBits n out then defaultNaN cfg n else out)
 
@@ -418,12 +438,14 @@ def convertIntrinsic (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : 
         if !floats || !floatFormat w t n then .gap "floating truncation of an unmodelled format"
         else if n ≥ m then errorResult w "fptrunc: output bitsize must be < input bitsize"
         else pure (floatBitsVal t n (chosenNaN cfg op n (convertFloatBits m n b.toNat)))
-      | _ => .gap ("unmodelled conversion intrinsic: " ++ reprStr op)
-  | _,_ => errorResult w "conversion intrinsic requires a type and a primitive value"
+      | _ => .gap ("unmodelled conversion intrinsic: " ++ op.name)
+  | _,_ => if containsAddress dest || containsAddress a then .gap addressChoiceGap
+           else errorResult w "conversion intrinsic requires a type and a primitive value"
 
-def isPointer (w : World) (v : Val) : Bool :=
+private def isAddressOperand (w : World) (v : Val) : Bool :=
   match v with
   | .bits t _ _ => isPointerType w t
+  | .address .. => true
   | _ => false
 
 /-- src/runtime_intrinsics.c computes on a `Ptr` operand's bits, its numeric address, and
@@ -431,27 +453,83 @@ a `Ptr` result is again an address. `f` is the intrinsic on such operands. -/
 def onAddresses (w : World) (cfg : Config) (f : List Val → Result Val) (args : List Val) : Result Val := do
   let convert : (Nat → Result Nat) → Val → Result Val := fun g v => match v with
     | .bits t n b => if isPointerType w t then (g b.toNat).bind fun x => .ok (.bits t n (BitVec.ofNat n x)) else .ok v
-    | .struct_ .. => .gap "checked arithmetic on pointers"
-    | _ => .ok v
+    | .struct_ .. => .gap (if containsAddress v then addressChoiceGap else "checked arithmetic on pointers")
+    | _ => if containsAddress v then .gap addressChoiceGap else .ok v
   convert cfg.numberPointer (← f (← args.mapM (convert cfg.addressNumber)))
 
-/-- A `bitcast` between pointer types keeps what the pointer points at. Any other
-conversion from or to a `Ptr` reads or makes a numeric address. -/
-def convertPointer (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : Result Val :=
-  let toPointer := match dest with | .type_ t => isPointerType w t | _ => false
-  match toPointer, isPointer w a with
-  | false, false => convertIntrinsic w cfg op dest a
-  | true, true =>
-    if op == .bitcast then convertIntrinsic w cfg op dest a
-    else onAddresses w cfg (fun xs => convertIntrinsic w cfg op dest (xs.headD a)) [a]
-  | _, _ => onAddresses w cfg (fun xs => convertIntrinsic w cfg op dest (xs.headD a)) [a]
+/-- src/runtime_intrinsics.c:1166; base/pointer.jl:310-315. Compare and
+subtract offsets only within one allocation. Addition moves a pointer. -/
+private def addressBinary (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (a b : Val) :
+    Result Val := do
+  if cfg.addressChoice.isSome then return ← numeric
+  -- Only a Ptr can encode an allocation in ordinary bits. An integer literal
+  -- equal to an internal pointer word is still just a constant.
+  let operand : Val → Option (JType × Nat × Bool) := fun v => match v with
+    | .address t p => some (t, p, true)
+    | .bits t 64 x => some (t, x.toNat, isPointerType w t && isAddress x.toNat)
+    | _ => none
+  let some (t,p,symbolicP) := operand a | return ← numeric
+  let some (s,q,symbolicQ) := operand b | return ← numeric
+  if !symbolicP && !symbolicQ then return ← numeric
+  if t != s then return ← .gap addressChoiceGap
+  let both := symbolicP && symbolicQ
+  let (addr,k) := if symbolicP then (p,q) else (q,p)
+  if op == .eq_int || op == .ne_int then
+    let eq ← if both then addressEqual w heap cfg p q else equalToNumber w heap addr k
+    return boolVal w (if op == .eq_int then eq else !eq)
+  if both then
+    let some x := location p | return ← .gap addressChoiceGap
+    let some y := location q | return ← .gap addressChoiceGap
+    let d ← offsetDifference w heap x y
+    match op with
+    | .ult_int | .slt_int => return boolVal w (d < 0)
+    | .ule_int | .sle_int => return boolVal w (d ≤ 0)
+    | .sub_int =>
+      let bits := BitVec.ofInt 64 d
+      if isPointerType w t then
+        return .bits t 64 (BitVec.ofNat 64 (← cfg.numberPointer bits.toNat))
+      return .bits t 64 bits
+    | _ => return ← .gap addressChoiceGap
+  if op == .add_int || (op == .sub_int && symbolicP) then
+    let r ← cfg.movePointer addr (if op == .add_int then Int.ofNat k else -Int.ofNat k)
+    if isPointerType w t then return .bits t 64 (BitVec.ofNat 64 r)
+    return .address t r
+  .gap addressChoiceGap
+where
+  numeric : Result Val :=
+    onAddresses w cfg (fun xs => integerBinary w heap op (xs.headD a) (xs.getLastD b)) [a, b]
 
-/-- `site` is the frame stack of the call (`Config.fusedMuladd`). -/
+/-- src/runtime_intrinsics.c:402; base/boot.jl:1020-1021. Without a
+placement, a machine-word bitcast retains the pointer for a later inverse cast. -/
+def convertPointer (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : Result Val :=
+  let word := fun (t : JType) => t == .dt w.wk.int64 [] || t == .dt w.wk.uint64 []
+  match dest, a with
+  | .type_ t, .address _ p =>
+    if op != .bitcast || cfg.addressChoice.isSome then .gap addressChoiceGap
+    else if isPointerType w t then .ok (.bits t 64 (BitVec.ofNat 64 p))
+    else if word t then .ok (.address t p)
+    else .gap addressChoiceGap
+  | .type_ t, .bits s n b =>
+    match isPointerType w t, isPointerType w s with
+    | false, false => convertIntrinsic w cfg op dest a
+    | true, true => if op == .bitcast then convertIntrinsic w cfg op dest a else numeric
+    | false, true =>
+      if op == .bitcast && n == 64 && word t && cfg.addressChoice.isNone then
+        if isAddress b.toNat then .ok (.address t b.toNat)
+        else convertIntrinsic w cfg op dest a
+      else numeric
+    | true, false => numeric
+  | _, _ => convertIntrinsic w cfg op dest a
+where
+  numeric : Result Val :=
+    onAddresses w cfg (fun xs => convertIntrinsic w cfg op dest (xs.headD a)) [a]
+
+/-- `fuse` is the choice for a `muladd` (`Config.fusedMuladd`). -/
 def intrinsic (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List Val)
-    (site : List (Nat × Nat)) : Result Val :=
+    (fuse : Option Bool) : Result Val :=
   match op,args with
   | .neg_int,[a] | .not_int,[a] | .ctpop_int,[a] | .ctlz_int,[a] | .cttz_int,[a] | .bswap_int,[a] =>
-    match isPointer w a with
+    match isAddressOperand w a with
     | false => integerUnary w op a
     | true => onAddresses w cfg (fun xs => integerUnary w op (xs.headD a)) [a]
   | .add_int,[a,b] | .sub_int,[a,b] | .mul_int,[a,b] | .and_int,[a,b] | .or_int,[a,b] | .xor_int,[a,b]
@@ -461,30 +539,43 @@ def intrinsic (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : Li
   | .checked_sadd_int,[a,b] | .checked_uadd_int,[a,b] | .checked_ssub_int,[a,b] | .checked_usub_int,[a,b]
   | .checked_smul_int,[a,b] | .checked_umul_int,[a,b]
   | .eq_int,[a,b] | .ne_int,[a,b] | .slt_int,[a,b] | .sle_int,[a,b] | .ult_int,[a,b] | .ule_int,[a,b] =>
-    match isPointer w a || isPointer w b with
+    match isAddressOperand w a || isAddressOperand w b with
     | false => integerBinary w heap op a b
-    | true => onAddresses w cfg (fun xs => integerBinary w heap op (xs.headD a) (xs.getLastD b)) [a, b]
+    | true => addressBinary w heap cfg op a b
   | .bitcast,[t,a] | .sext_int,[t,a] | .zext_int,[t,a] | .trunc_int,[t,a]
   | .sitofp,[t,a] | .uitofp,[t,a] | .fptosi,[t,a] | .fptoui,[t,a] | .fpext,[t,a] | .fptrunc,[t,a] =>
     convertPointer w cfg op t a
-  | .muladd_float,[_,_,_] => match cfg.fusedMuladd with
-    | some fuse => floatIntrinsic w cfg op args (fuse site)
-    | none => .gap "muladd fusion depends on the CPU's features on this target"
+  | .muladd_float,[_,_,_] => match fuse with
+    | some fuse => floatIntrinsic w cfg op args fuse
+    | none => if args.any containsAddress then .gap addressChoiceGap
+              else .gap "muladd fusion depends on the CPU's features on this target"
   | .abs_float,[_] | .neg_float,[_] | .ceil_llvm,[_] | .floor_llvm,[_] | .trunc_llvm,[_] | .rint_llvm,[_]
   | .sqrt_llvm,[_] | .add_float,[_,_] | .sub_float,[_,_] | .mul_float,[_,_] | .div_float,[_,_]
   | .min_float,[_,_] | .max_float,[_,_] | .copysign_float,[_,_] | .eq_float,[_,_] | .ne_float,[_,_]
   | .lt_float,[_,_] | .le_float,[_,_] | .fpiseq,[_,_] | .fma_float,[_,_,_] =>
     floatIntrinsic w cfg op args false
-  -- src/llvm-cpufeatures.cpp:have_fma, src/runtime_intrinsics.c:jl_have_fma: every
-  -- AArch64 CPU fuses Float32 and Float64 (and no other type); elsewhere the answer
-  -- depends on the CPU's features.
-  | .have_fma,[x] => match x, cfg.targetArch with
-    | .type_ (.dt n _), .aarch64 => .ok (boolVal w (n == w.wk.float32 || n == w.wk.float64))
-    | .type_ (.dt _ _), _ => .gap "have_fma on a target whose FMA support depends on CPU features"
-    | .type_ (.union _), _ | .type_ (.unionAll ..), _ | .type_ .bottom, _ | .type_ (.vararg ..), _ =>
+  | .add_float_fast, _ | .sub_float_fast, _ | .mul_float_fast, _ | .div_float_fast, _
+  | .min_float_fast, _ | .max_float_fast, _ | .eq_float_fast, _ | .ne_float_fast, _
+  | .lt_float_fast, _ | .le_float_fast, _ | .neg_float_fast, _ | .sqrt_llvm_fast, _ =>
+    .gap (op.name ++ ": @fastmath allows any rewriting that is right for real numbers, so no finite list of answers exists; write the formula without @fastmath")
+  | .llvmcall, _ => .gap "llvmcall: inline LLVM IR is not modelled"
+  -- src/runtime_intrinsics.c:jl_have_fma, src/llvm-cpufeatures.cpp:have_fma: only
+  -- Float32 and Float64 can have hardware FMA; every other DataType returns false.
+  | .have_fma,[x] => match x with
+    | .type_ (.dt n _) =>
+      if n == w.wk.float32 then match cfg.haveFma with
+        | some (f32, _) => .ok (boolVal w f32)
+        | none => .gap "have_fma on a target whose FMA support depends on CPU features"
+      else if n == w.wk.float64 then match cfg.haveFma with
+        | some (_, f64) => .ok (boolVal w f64)
+        | none => .gap "have_fma on a target whose FMA support depends on CPU features"
+      else .ok (boolVal w false)
+    | .type_ (.union _) | .type_ (.unionAll ..) | .type_ .bottom | .type_ (.vararg ..) =>
       typeError w "have_fma" (.dt w.wk.dataType []) x
-    | .type_ _, _ => .gap "have_fma of a native type wrapper"
-    | _, _ => typeError w "have_fma" (.dt w.wk.dataType []) x
-  | _,_ => .gap ("unmodelled intrinsic or arity: " ++ reprStr op)
+    | .type_ _ => .gap "have_fma of a native type wrapper"
+    | _ => if containsAddress x then .gap addressChoiceGap
+           else typeError w "have_fma" (.dt w.wk.dataType []) x
+  | _,_ => if args.any containsAddress then .gap addressChoiceGap
+           else .gap ("unmodelled intrinsic or arity: " ++ op.name)
 
 end J2L

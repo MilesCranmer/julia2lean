@@ -23,6 +23,26 @@ example : J2L.callIn w 100 (.builtin .checked_sadd_int) [i8 127, i8 1] =
     .returned (.struct_ (.dt 1 [.ty (.dt 3 []), .ty (.dt 2 [])]) [i8 (-128), .bits (.dt 2 []) 8 1]) := by decide
 example : J2L.callIn w 100 (.builtin .«===») [i8 1, i8 1] = .returned (.bits (.dt 2 []) 8 1) := by decide
 
+private def layoutInt (i off : Nat) : Val := .address (.dt wk.uint64 []) (layoutAddress i + off)
+private def shared : Config := { addressEquality := some fun p q =>
+  p == (.layout 1, 4) && q == (.layout 2, 8) }
+
+example : callIn w 100 (.builtin .eq_int) [layoutInt 1 4, layoutInt 2 8] =
+    .gap addressChoiceGap := by decide
+example : callInWith w shared 100 (.builtin .eq_int) [layoutInt 1 4, layoutInt 2 8] =
+    .returned (boolVal w true) := by decide
+example : callInWith w shared 100 (.builtin .«===»)
+    [.svec [ptrVal w (layoutAddress 1 + 4)], .svec [ptrVal w (layoutAddress 2 + 8)]] =
+    .returned (boolVal w true) := by decide
+example : callInWith w shared 100 (.builtin .«===») [layoutInt 1 4, layoutInt 2 9] =
+    .returned (boolVal w false) := by decide
+example : callInWith w shared 100 (.builtin .sub_int) [layoutInt 1 4, layoutInt 2 8] =
+    .gap addressChoiceGap := by decide
+example : callInWith w shared 100 (.builtin .sub_int) [layoutInt 1 20, layoutInt 1 4] =
+    .returned (uintVal w 16) := by decide
+example : callInWith w shared 100 (.builtin .eq_int) [layoutInt 1 21, uintVal w 0] =
+    .gap addressChoiceGap := by decide
+
 private def tv : TVar := .mk 42 0 .bottom (.dt 0 [])
 private def diagonal : JType := .unionAll tv (.dt 1 [.ty (.var 42),.ty (.var 42)])
 example : (match matchSignature w #[] diagonal [i8 1,intVal w 1] with
@@ -195,7 +215,10 @@ private def uninitializedBitsWorld : World :=
     .eval (.call (.lit (.builtin .getfield)) [.ssa 1,.lit (intVal w 1)]),
     .ret (.ssa 2)]
   { base with typenames := mutableNames.set! 8 { (mutableNames[8]!) with nInitialized := 0 } }
-example : callIn uninitializedBitsWorld 100 fn [] = .returned (i8 0) := by decide
+example : callIn uninitializedBitsWorld 100 fn [] = .gap unwrittenGap := by decide
+example : callInWith uninitializedBitsWorld
+    { (Config.forWorld uninitializedBitsWorld) with uninitializedByte := some fun _ _ => 0xff } 100 fn [] =
+    .returned (i8 (-1)) := by decide
 
 private def invariantUnion : JType := .unionAll tv
   (.dt 1 [.ty (.dt 6 [.ty (.union [.dt 3 [],.var 42])])])

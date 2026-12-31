@@ -21,9 +21,8 @@ for f in plus minus_self square cancel square32; do
 done
 if grep -Eq 'computed in Lean|could not run|uses .sorry.|\(kernel\)|application type mismatch' "$work/build.log"; then exit 1; fi
 for f in large_log large_exp large_sin large_power; do
-  grep -Eq "$f\(.*not imported: .*(muladd|more than 20 seconds|does not model|mutable global|cannot be translated)|(imported |, )$f(,|;)" "$work/build.log"
+  grep -Eq "$f\(.*not imported: .*(more than 20 seconds|too many values|does not model|cannot be translated|loop)|(imported |, )$f(,|;)" "$work/build.log"
 done
-grep -Eq 'maybe_fused\(.*not imported: .*muladd.*round twice' "$work/build.log"
 for f in norm2 mixed_simd array_sum; do
   grep -Eq "$f\\(.*not imported: .*@simd.*order.*loop" "$work/build.log"
 done
@@ -45,7 +44,7 @@ laws='relu_nonnegative relu_nan plus_commutes plus_not_associative self_subtract
     echo "#print $f"
     echo "#print axioms $f.agrees"
     echo "#print axioms $f.agreesWithNaNs"
-    echo "run_cmd do let c ← getConstInfo \`$f.agreesWithNaNs; unless c.type.getUsedConstants.contains \`\`J2L.AgreesWith && c.type.getUsedConstants.contains \`\`J2L.Import.withNaNs do throwError \"missing choice theorem for $f\""
+    echo "run_cmd do let c ← getConstInfo \`$f.agreesWithNaNs; unless c.type.getUsedConstants.contains \`\`J2L.AgreesWith && c.type.getUsedConstants.contains \`\`J2L.Import.withChoices do throwError \"missing choice theorem for $f\""
     case "$f" in
       from_int|to_single|harmonic) ;;
       *) echo "run_cmd do let c ← getConstInfo \`$f.agrees; unless c.type.getUsedConstants.contains \`\`J2L.JuliaPrim.represents do throwError \"missing Julia inputs for $f\"" ;;

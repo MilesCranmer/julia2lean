@@ -7,6 +7,7 @@ module J2LTranslator
 
 include("reachability.jl")
 include("float_choices.jl")
+include("executed.jl")
 include("serialize.jl")
 
 function known_types(e)
@@ -15,7 +16,7 @@ function known_types(e)
                       "not_atomic", "unordered", "monotonic", "acquire", "release",
                       "acquire_release", "sequentially_consistent", "atomic", "old", "success",
                       "memorynew", "memoryrefnew", "memoryrefoffest", "memoryrefget", "memoryrefset!",
-                      "memoryref_isassigned", "pointerref", "pointerset",
+                      "memoryref_isassigned", "pointerref", "pointerset", "fence",
                       "add_ptr", "sub_ptr", "invoke: argument type error", "Expr"])
         sym(e, s)
     end
@@ -41,7 +42,7 @@ function known_types(e)
         :overflowError => OverflowError, :argumentError => ArgumentError,
         :errorException => ErrorException, :fieldError => FieldError, :undefRefError => UndefRefError,
         :expr => Expr, :binding => Core.Binding, :bindingPartition => Core.BindingPartition,
-        :globalRef => GlobalRef,
+        :globalRef => GlobalRef, :pair => Pair, :method_ => Method,
     ]
     fields = ["$k := $(nameid(e, Base.unwrap_unionall(t).name))" for (k, t) in roles]
     push!(fields, "type_ := $(nameid(e, Type.body.name))")
@@ -416,7 +417,9 @@ function export_world(target, allmethods, closure, world, recorded)
                 end
             end
         end
-        more = sort!([ids[n] for n in peers if n !== m && typeintersect(m.sig, n.sig) !== Union{} && Base.morespecific(m.sig, n.sig)])
+        # Of two methods with equal signatures, Julia runs the newer one. `==` compares the bounds of unused variables too.
+        precedes(n) = Base.morespecific(m.sig, n.sig) || m.primary_world > n.primary_world && m.sig <: n.sig && n.sig <: m.sig
+        more = sort!([ids[n] for n in peers if n !== m && typeintersect(m.sig, n.sig) !== Union{} && precedes(n)])
         sig = jtype(e, m.sig)
         nparams = 0
         s = m.sig
@@ -445,6 +448,9 @@ function export_world(target, allmethods, closure, world, recorded)
             push!(globalterms, globaldef(e, e.globals[length(globalterms)+1]))
         end
     end
+    # Lean looks a type up from the start of this list, for every element of the initial heap.
+    first_types = sortperm(e.datatypes; by=!in(e.stored))
+    datatypeterms = datatypeterms[first_types]
     typeimports = emitchunks(target, "Types", e.typedefs; size=target.compiled ? 150 : length(e.typedefs))
     bodylines = String[]
     for (i, m) in enumerate(selected)
@@ -481,7 +487,9 @@ function export_world(target, allmethods, closure, world, recorded)
     bindings = sort!([(e.globalids[b.globalref], a) for (b, a) in e.heapids if b isa Core.Binding])
     info = string(VERSION) * " " * string(Base.GIT_VERSION_INFO.commit)
     returnmethod = get(ids, which(Base._return_type, Tuple{Any, DataType}), nothing)
-    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
+    have_fma_32 = boolean(Core.Intrinsics.have_fma(Float32))
+    have_fma_64 = boolean(Core.Intrinsics.have_fma(Float64))
+    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), haveFma := some ($have_fma_32, $have_fma_64), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
     emitfile(target, "World", unique(imports), declarations)
     (; e, info, generated, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
      nbodyterms=length(bodyterms), nbuckets=length(table), nreturns=length(returnterms),

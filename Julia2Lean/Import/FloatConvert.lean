@@ -152,4 +152,247 @@ theorem unsigned_ofInt_bits (n : Nat) (i : Int) :
 
 end Import
 
+/-- Lean's `Float32.toFloat` and `Float.toFloat32` are opaque to the kernel. -/
+def fpext (x : Float32) : Float :=
+  Import.read64 (BitVec.ofNat 64 (convertFloatBits 32 64 x.toBits.toNat))
+
+def fptrunc (x : Float) : Float32 :=
+  Import.read32 (BitVec.ofNat 32 (convertFloatBits 64 32 x.toBits.toNat))
+
+/-- Fused multiply-add (`a * b + c` with one rounding), matching `fmaBits`. -/
+class Fma (α : Type) where
+  eval : α → α → α → α
+
+def fma {α : Type} [Fma α] (x y z : α) : α := Fma.eval x y z
+
+def fma64 (x y z : Float) : Float :=
+  if x.isNaN || y.isNaN || z.isNaN then .nan
+  else Import.read64 (BitVec.ofNat 64 (fmaBits {} 64 x.toBits.toNat y.toBits.toNat z.toBits.toNat))
+
+def fma32 (x y z : Float32) : Float32 :=
+  if x.isNaN || y.isNaN || z.isNaN then .nan
+  else Import.read32 (BitVec.ofNat 32 (fmaBits {} 32 x.toBits.toNat y.toBits.toNat z.toBits.toNat))
+
+instance : Fma Float := ⟨fma64⟩
+instance : Fma Float32 := ⟨fma32⟩
+
+namespace Import
+
+private theorem quiet_nan_parts (n s p : Nat) (wn : n - 1 = exponentBits n + fractionBits n)
+    (hp : p < 2^(fractionBits n)) :
+    isNaNBits n (quietNaN n (s * 2^(n-1) + (2^(exponentBits n) - 1) * 2^(fractionBits n) + p)) = true := by
+  have hfb : 0 < fractionBits n := by
+    unfold fractionBits
+    split <;> first | decide | split <;> decide
+  have lt := Nat.pow_lt_pow_right (by decide : 1 < 2) (show fractionBits n - 1 < fractionBits n by omega)
+  have hsign : s * 2^(n-1) = (s * 2^(exponentBits n)) * 2^(fractionBits n) := by
+    rw [wn, Nat.pow_add, Nat.mul_assoc]
+  rw [hsign, show quietNaN n = fun b => b ||| 2^(fractionBits n - 1) from rfl]
+  simp only [isNaNBits, Bool.and_eq_true, beq_iff_eq, bne_iff_ne]
+  have hsum : s * 2^(exponentBits n) * 2^(fractionBits n) + (2^(exponentBits n) - 1) * 2^(fractionBits n) + p =
+      p + (s * 2^(exponentBits n) + (2^(exponentBits n) - 1)) * 2^(fractionBits n) := by
+    rw [Nat.add_mul, Nat.add_comm p]
+  rw [hsum]
+  constructor
+  · rw [← Nat.shiftRight_eq_div_pow, Nat.shiftRight_or_distrib, Nat.shiftRight_eq_div_pow,
+      Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt lt, Nat.or_zero,
+      Nat.add_mul_div_right _ _ (Nat.two_pow_pos _), Nat.div_eq_of_lt hp, Nat.zero_add,
+      Nat.mul_add_mod_self_right, Nat.mod_eq_of_lt (Nat.sub_lt (Nat.two_pow_pos (exponentBits n)) (by decide : 0 < 1))]
+  · rw [Nat.or_mod_two_pow, Nat.add_mul_mod_self_right, Nat.mod_eq_of_lt hp, Nat.mod_eq_of_lt lt]
+    exact Nat.ne_of_gt (Nat.lt_of_lt_of_le (Nat.two_pow_pos _) Nat.right_le_or)
+
+private theorem convert32_64_nan (b : Nat) (h : isNaNBits 32 b = true) :
+    isNaNBits 64 (convertFloatBits 32 64 b) = true := by
+  unfold convertFloatBits
+  rw [ite_eq_left h]
+  have hp : b % 2^(fractionBits 32) * 2^(fractionBits 64 - fractionBits 32) < 2^(fractionBits 64) := by
+    have hlt := Nat.mul_lt_mul_of_pos_right (Nat.mod_lt b (Nat.two_pow_pos (fractionBits 32)))
+      (Nat.two_pow_pos (fractionBits 64 - fractionBits 32))
+    rwa [← Nat.pow_add, show fractionBits 32 + (fractionBits 64 - fractionBits 32) = fractionBits 64 by decide] at hlt
+  exact quiet_nan_parts 64 (b / 2^(32 - 1)) _ rfl hp
+
+private theorem convert64_32_nan (b : Nat) (h : isNaNBits 64 b = true) :
+    isNaNBits 32 (convertFloatBits 64 32 b) = true := by
+  unfold convertFloatBits
+  rw [ite_eq_left h]
+  have hp : b % 2^(fractionBits 64) / 2^(fractionBits 64 - fractionBits 32) < 2^(fractionBits 32) := by
+    apply Nat.div_lt_of_lt_mul
+    rw [← Nat.pow_add, show fractionBits 64 - fractionBits 32 + fractionBits 32 = fractionBits 64 by decide]
+    exact Nat.mod_lt b (Nat.two_pow_pos (fractionBits 64))
+  exact quiet_nan_parts 32 (b / 2^(64 - 1)) _ rfl hp
+
+theorem read64_fpext (cfg : Config) (a : BitVec 32) :
+    read64 (BitVec.ofNat 64 (chosenNaN cfg .fpext 64 (convertFloatBits 32 64 a.toNat))) = fpext (read32 a) := by
+  rw [read64_chosen]
+  unfold fpext
+  by_cases h : isNaNBits 32 a.toNat = true
+  · rw [show read32 a = Float32.nan from float_nan_of_bits32 _ h, read64_ofNat, read64_ofNat,
+      float_nan_of_bits _ (convert32_64_nan _ h),
+      float_nan_of_bits _ (convert32_64_nan _ (by decide))]
+  · rw [show (read32 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read32_bits a h)]
+
+theorem read32_fptrunc (cfg : Config) (a : BitVec 64) :
+    read32 (BitVec.ofNat 32 (chosenNaN cfg .fptrunc 32 (convertFloatBits 64 32 a.toNat))) = fptrunc (read64 a) := by
+  rw [read32_chosen]
+  unfold fptrunc
+  by_cases h : isNaNBits 64 a.toNat = true
+  · rw [show read64 a = Float.nan from float_nan_of_bits _ h, read32_ofNat, read32_ofNat,
+      float_nan_of_bits32 _ (convert64_32_nan _ h),
+      float_nan_of_bits32 _ (convert64_32_nan _ (by decide))]
+  · rw [show (read64 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read64_bits a h)]
+
+def fmaPayload (cfg : Config) (n : Nat) (a b c : BitVec n) : BitVec n :=
+  BitVec.ofNat n (chosenNaN cfg .fma_float n
+    (if cfg.targetArch == .aarch64 && infTimesZero n a.toNat b.toNat &&
+        isNaNBits n c.toNat && c.toNat / 2^(fractionBits n - 1) % 2 == 1 then
+      defaultNaN cfg n
+    else match propagatedNaN cfg n [c.toNat, a.toNat, b.toNat] with
+      | some q => quietNaN n q
+      | none => fmaBits cfg n a.toNat b.toNat c.toNat))
+
+theorem fp_fma (heap : Heap) (t : JType) (cfg : Config) (n : Nat) (a b c : BitVec n) :
+    (if cfg.targetArch == .aarch64 && infTimesZero n a.toNat b.toNat &&
+        isNaNBits n c.toNat && c.toNat / 2^(fractionBits n - 1) % 2 == 1 then
+       Result.ok (floatBitsVal t n (chosenNaN cfg .fma_float n (defaultNaN cfg n)))
+     else Result.ok (floatBitsVal t n (chosenNaN cfg .fma_float n
+       (match propagatedNaN cfg n [c.toNat, a.toNat, b.toNat] with
+        | some q => quietNaN n q
+        | none => fmaBits cfg n a.toNat b.toNat c.toNat)))).bind
+      (fun v => pure (BuiltinAction.value v heap)) =
+      .ok (.value (.bits t n (fmaPayload cfg n a b c)) heap) := by
+  unfold fmaPayload
+  split <;> rfl
+
+private theorem has_nan3 (cfg : Config) (n a b c : Nat)
+    (h : isNaNBits n a = true ∨ isNaNBits n b = true ∨ isNaNBits n c = true) :
+    (propagatedNaN cfg n [c, a, b]).isSome = true := by
+  have first : ([c, a, b].find? (isNaNBits n)).isSome = true := by
+    rcases h with ha | hb | hc
+    · cases hc' : isNaNBits n c <;> simp [hc', ha]
+    · cases hc' : isNaNBits n c <;> cases ha' : isNaNBits n a <;> simp [hc', ha', hb]
+    · simp [hc]
+  unfold propagatedNaN
+  dsimp only
+  split
+  · cases [c, a, b].find? (fun b => isNaNBits n b && b / 2^(fractionBits n - 1) % 2 == 0) with
+    | none => exact first
+    | some => rfl
+  · exact first
+
+private theorem read64_defaultNaN (cfg : Config) :
+    read64 (BitVec.ofNat 64 (defaultNaN cfg 64)) = Float.nan := by
+  unfold defaultNaN; split <;> rfl
+
+private theorem read32_defaultNaN (cfg : Config) :
+    read32 (BitVec.ofNat 32 (defaultNaN cfg 32)) = Float32.nan := by
+  unfold defaultNaN; split <;> rfl
+
+private theorem read64_fmaBits_cfg (cfg : Config) (a b c : Nat) :
+    read64 (BitVec.ofNat 64 (fmaBits cfg 64 a b c)) =
+      read64 (BitVec.ofNat 64 (fmaBits {} 64 a b c)) := by
+  unfold fmaBits
+  dsimp only
+  split
+  · exact (read64_defaultNaN cfg).trans (read64_defaultNaN {}).symm
+  · split
+    · split
+      · exact (read64_defaultNaN cfg).trans (read64_defaultNaN {}).symm
+      · rfl
+    · rfl
+
+private theorem read32_fmaBits_cfg (cfg : Config) (a b c : Nat) :
+    read32 (BitVec.ofNat 32 (fmaBits cfg 32 a b c)) =
+      read32 (BitVec.ofNat 32 (fmaBits {} 32 a b c)) := by
+  unfold fmaBits
+  dsimp only
+  split
+  · exact (read32_defaultNaN cfg).trans (read32_defaultNaN {}).symm
+  · split
+    · split
+      · exact (read32_defaultNaN cfg).trans (read32_defaultNaN {}).symm
+      · rfl
+    · rfl
+
+theorem read64_fma (cfg : Config) (a b c : BitVec 64) :
+    read64 (fmaPayload cfg 64 a b c) = fma (read64 a) (read64 b) (read64 c) := by
+  change read64 (fmaPayload cfg 64 a b c) = fma64 (read64 a) (read64 b) (read64 c)
+  unfold fmaPayload fma64
+  rw [read64_chosen]
+  have he : ((read64 a).isNaN || (read64 b).isNaN || (read64 c).isNaN) =
+      (isNaNBits 64 a.toNat || isNaNBits 64 b.toNat || isNaNBits 64 c.toNat) := by
+    rw [float_nan_bits, float_nan_bits, float_nan_bits]; rfl
+  rw [he]
+  by_cases h : isNaNBits 64 a.toNat = true ∨ isNaNBits 64 b.toNat = true ∨ isNaNBits 64 c.toNat = true
+  · have hor : (isNaNBits 64 a.toNat || isNaNBits 64 b.toNat || isNaNBits 64 c.toNat) = true := by
+      rcases h with ha | hb | hc <;> simp [*]
+    rw [ite_eq_left hor]
+    split
+    · exact read64_defaultNaN cfg
+    · obtain ⟨q, hq⟩ := Option.isSome_iff_exists.mp (has_nan3 cfg 64 a.toNat b.toNat c.toNat h)
+      rw [hq, read64_ofNat]
+      exact float_quiet q (propagated_some hq).2
+  · have ha : isNaNBits 64 a.toNat ≠ true := fun ha => h (.inl ha)
+    have hb : isNaNBits 64 b.toNat ≠ true := fun hb => h (.inr (.inl hb))
+    have hc : isNaNBits 64 c.toNat ≠ true := fun hc => h (.inr (.inr hc))
+    have ha' : isNaNBits 64 a.toNat = false := Bool.eq_false_iff.mpr ha
+    have hb' : isNaNBits 64 b.toNat = false := Bool.eq_false_iff.mpr hb
+    have hc' : isNaNBits 64 c.toNat = false := Bool.eq_false_iff.mpr hc
+    have hnone : propagatedNaN cfg 64 [c.toNat, a.toNat, b.toNat] = none := by
+      cases hq : propagatedNaN cfg 64 [c.toNat, a.toNat, b.toNat] with
+      | none => rfl
+      | some q =>
+        obtain ⟨hm, hn⟩ := propagated_some hq
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+        rcases hm with rfl | rfl | rfl
+        · exact (hc hn).elim
+        · exact (ha hn).elim
+        · exact (hb hn).elim
+    simp only [ha', hb', hc', Bool.or_false, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hnone]
+    rw [show (read64 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read64_bits a ha),
+      show (read64 b).toBits.toNat = b.toNat from congrArg BitVec.toNat (read64_bits b hb),
+      show (read64 c).toBits.toNat = c.toNat from congrArg BitVec.toNat (read64_bits c hc)]
+    exact read64_fmaBits_cfg cfg a.toNat b.toNat c.toNat
+
+theorem read32_fma (cfg : Config) (a b c : BitVec 32) :
+    read32 (fmaPayload cfg 32 a b c) = fma (read32 a) (read32 b) (read32 c) := by
+  change read32 (fmaPayload cfg 32 a b c) = fma32 (read32 a) (read32 b) (read32 c)
+  unfold fmaPayload fma32
+  rw [read32_chosen]
+  have he : ((read32 a).isNaN || (read32 b).isNaN || (read32 c).isNaN) =
+      (isNaNBits 32 a.toNat || isNaNBits 32 b.toNat || isNaNBits 32 c.toNat) := by
+    rw [float_nan_bits32, float_nan_bits32, float_nan_bits32]; rfl
+  rw [he]
+  by_cases h : isNaNBits 32 a.toNat = true ∨ isNaNBits 32 b.toNat = true ∨ isNaNBits 32 c.toNat = true
+  · have hor : (isNaNBits 32 a.toNat || isNaNBits 32 b.toNat || isNaNBits 32 c.toNat) = true := by
+      rcases h with ha | hb | hc <;> simp [*]
+    rw [ite_eq_left hor]
+    split
+    · exact read32_defaultNaN cfg
+    · obtain ⟨q, hq⟩ := Option.isSome_iff_exists.mp (has_nan3 cfg 32 a.toNat b.toNat c.toNat h)
+      rw [hq, read32_ofNat]
+      exact float_quiet32 q (propagated_some hq).2
+  · have ha : isNaNBits 32 a.toNat ≠ true := fun ha => h (.inl ha)
+    have hb : isNaNBits 32 b.toNat ≠ true := fun hb => h (.inr (.inl hb))
+    have hc : isNaNBits 32 c.toNat ≠ true := fun hc => h (.inr (.inr hc))
+    have ha' : isNaNBits 32 a.toNat = false := Bool.eq_false_iff.mpr ha
+    have hb' : isNaNBits 32 b.toNat = false := Bool.eq_false_iff.mpr hb
+    have hc' : isNaNBits 32 c.toNat = false := Bool.eq_false_iff.mpr hc
+    have hnone : propagatedNaN cfg 32 [c.toNat, a.toNat, b.toNat] = none := by
+      cases hq : propagatedNaN cfg 32 [c.toNat, a.toNat, b.toNat] with
+      | none => rfl
+      | some q =>
+        obtain ⟨hm, hn⟩ := propagated_some hq
+        simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+        rcases hm with rfl | rfl | rfl
+        · exact (hc hn).elim
+        · exact (ha hn).elim
+        · exact (hb hn).elim
+    simp only [ha', hb', hc', Bool.or_false, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, hnone]
+    rw [show (read32 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read32_bits a ha),
+      show (read32 b).toBits.toNat = b.toNat from congrArg BitVec.toNat (read32_bits b hb),
+      show (read32 c).toBits.toNat = c.toNat from congrArg BitVec.toNat (read32_bits c hc)]
+    exact read32_fmaBits_cfg cfg a.toNat b.toNat c.toNat
+
+end Import
+
 end J2L

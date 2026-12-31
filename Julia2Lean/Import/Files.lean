@@ -135,19 +135,36 @@ private def inputPath (root path : FilePath) : String := Id.run do
     up := up ++ "../"
   return path.toString
 
+private def freshTargetName (used : Array String) (path : FilePath) (fallback : String) : String := Id.run do
+  let sanitize (s : String) := String.ofList (s.toList.map fun c => if c == '/' || c.isWhitespace then '_' else c)
+  let base := sanitize (path.fileName.getD fallback)
+  if !used.contains base then return base
+  let parent := (path.parent.bind (·.fileName)).getD ""
+  let clean := String.ofList (parent.toList.filter fun c => c.isAlphanum || c == '_' || c == '-')
+  if !clean.isEmpty then
+    let candidate := s!"{clean}_{base}"
+    if !used.contains candidate then return candidate
+  let mut k := 2
+  while used.contains s!"{base}_{k}" do k := k + 1
+  return s!"{base}_{k}"
+
 /-- Reuse targets that exist but are missing from `needs`. -/
 def LakeInputs.instructions (i : LakeInputs) (paths : Array (FilePath × Bool)) : String := Id.run do
   let mut declarations := ""
   let mut missing := false
   let mut names := i.needs[0]?.getD #[]
+  let mut used := i.targets.map (·.name)
   for (path, dir) in paths do
     let covers (t : LakeInput) := (t.path == path && t.dir == dir) ||
       (t.dir && path.fileName != some "Manifest.toml" && (foldersAbove path).contains t.path)
     if i.needs.all (fun ns => i.targets.any fun t => covers t && ns.contains t.name) && !i.needs.isEmpty then continue
     missing := true
     let p := inputPath i.root path
-    let name := ((i.targets.find? covers).map (·.name)).getD (path.fileName.getD p)
+    let name := match i.targets.find? covers with
+      | some t => t.name
+      | none => freshTargetName used path p
     if !(i.targets.any covers) then
+      used := used.push name
       declarations := declarations ++ s!"[[input_{if dir then "dir" else "file"}]]\nname = {repr name}\n"
       if p != name then declarations := declarations ++ s!"path = {repr p}\n"
       declarations := declarations ++ "\n"
@@ -155,31 +172,80 @@ def LakeInputs.instructions (i : LakeInputs) (paths : Array (FilePath × Bool)) 
   if !missing then return ""
   return s!"Add the missing inputs to lakefile.toml:\n\n{declarations}In the library's [[lean_lib]] or [[lean_exe]]:\n\nneeds = {repr names.toList}"
 
+/-- Files and directories declared in every owning library's `needs`. -/
+def LakeInputs.tracked (i : LakeInputs) : Array FilePath × Array FilePath := Id.run do
+  let mut files := #[]
+  let mut dirs := #[]
+  if i.needs.isEmpty then return (files, dirs)
+  for t in i.targets do
+    if i.needs.all (·.contains t.name) then
+      if t.dir then
+        if !dirs.contains t.path then dirs := dirs.push t.path
+      else
+        if !files.contains t.path then files := files.push t.path
+  return (files, dirs)
+
+private def containsDir (parent child : FilePath) : Bool :=
+  parent == child || (foldersAbove child).contains parent
+
 /-- A package can load itself even when its manifest omits `path = "."`.
-Track its source directories separately because Lake can build inside the package. -/
-def developmentRoots (project : FilePath) : IO (Array FilePath) := do
+For any local package whose folder contains the Lean project (or is the active project itself),
+track `src`, `ext` if present, and its `Project.toml` separately because Lake builds inside it. -/
+def developmentInputs (project lakeRoot : FilePath) : IO (Array FilePath × Array FilePath) := do
   let manifest ← toml (project / "Manifest.toml")
   let deps := match manifest.find? `deps with
     | some (.table _ t) => t
     | _ => manifest  -- format 1
+  let mut files := #[project / "Project.toml", project / "Manifest.toml"]
   let mut roots := #[]
-  let mut isPackage := (← toml (project / "Project.toml")).contains `name
+  let mut split : Array FilePath := #[]
+  if (← toml (project / "Project.toml")).contains `name then
+    split := split.push project
   for name in deps.keys do
     for dep in tables deps name do
       if let some path := (strings dep `path)[0]? then
         let root := lexicalPath (project / (path : String))
-        if root == project then isPackage := true
-        else if !roots.contains root then roots := roots.push root
-  if isPackage then
-    for dir in #[project / "src", project / "ext"] do
+        if root == project || containsDir root lakeRoot then
+          if !split.contains root then split := split.push root
+        else if !roots.contains root then
+          roots := roots.push root
+  for pkg in split do
+    let proj := pkg / "Project.toml"
+    if (← proj.pathExists) && !files.contains proj then files := files.push proj
+    for dir in #[pkg / "src", pkg / "ext"] do
       if (← dir.isDir) && !roots.contains dir then roots := roots.push dir
-  return roots
+  return (files, roots)
 
 structure JuliaProject where
   /-- Julia's `--project` argument, also used by sample calls and `refute`. -/
   arg : String := "@stdlib"
   files : Array FilePath := #[]
   roots : Array FilePath := #[]
+  lake : Option LakeInputs := none
+
+def JuliaProject.writeTracked (p : JuliaProject) (path : FilePath) : IO Unit := do
+  if p.arg == "@stdlib" then return
+  let fmt (xs : Array FilePath) := ", ".intercalate (xs.toList.map fun x => reprStr x.toString)
+  let check := if p.lake.isSome then "true" else "false"
+  IO.FS.writeFile path s!"check = {check}\nfiles = [{fmt p.files}]\ndirs = [{fmt p.roots}]\n"
+
+def JuliaProject.checkUntracked (p : JuliaProject) (path : FilePath) (module : Name) : IO (Option String) := do
+  if !(← path.pathExists) then return none
+  let .ok json := Json.parse (← IO.FS.readFile path)
+    | throw <| IO.userError s!"{path} is not valid JSON"
+  let .ok (raw : Array String) := fromJson? json
+    | throw <| IO.userError s!"{path} is not a list of paths"
+  if raw.isEmpty then return none
+  let paths := raw.map FilePath.mk
+  match p.lake with
+  | some lake =>
+    let entries ← paths.mapM fun f => return (f, ← f.isDir)
+    let instructions := lake.instructions entries
+    if instructions.isEmpty then return none
+    return some s!"Lake does not know all the inputs of `{module}`, so it could reuse old proofs. {instructions}"
+  | none =>
+    let list := ", ".intercalate (raw.toList)
+    return some s!"Lake does not know all the inputs of `{module}`, so it could reuse old proofs. Track these files in Lake and add them to `needs`: {list}"
 
 /-! ## Processes -/
 
@@ -256,7 +322,7 @@ def JuliaProject.fingerprint (p : JuliaProject) : IO UInt64 := do
   let mut files := p.files
   for root in p.roots do
     files := files ++ (← (← root.walkDir).filterM fun f => return !(← f.isDir))
-  files := files.qsort (·.toString < ·.toString)
+  files := (files.qsort (·.toString < ·.toString)).toList.eraseDups.toArray
   hashFiles files (hash (p.arg, files.map (·.toString)))
 
 def translatorHash (folder : FilePath) : IO UInt64 := do

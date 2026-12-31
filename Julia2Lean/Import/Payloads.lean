@@ -148,6 +148,10 @@ theorem leSum_eq (k : Nat) : ∀ x, leSum k x = x % 256 ^ k := by
 theorem load_stored {n k : Nat} (h : 2 ^ n ≤ 256 ^ k) (x : BitVec n) : BitVec.ofNat n (leSum k x.toNat) = x := by
   rw [leSum_eq, Nat.mod_eq_of_lt (Nat.lt_of_lt_of_le x.isLt h)]; simp
 
+/-- One known byte of a number in memory, and the bytes after it. -/
+theorem readLE_byte {r : Region} {base k b n : Nat} (h : r.byte base = b) (h' : readLE r (base + 1) k = n) :
+    readLE r base (k + 1) = b + 256 * n := by subst h h'; rfl
+
 /-! `!`, `&`, `|` and `xor` on `Bool`s, which the machine computes on bytes. -/
 theorem not_bits (p : Prop) [Decidable p] :
     ((BitVec.ofInt 8 (-(if p then 1#8 else 0#8).toInt - 1)).toNat % 2 = 1) = ¬p := by

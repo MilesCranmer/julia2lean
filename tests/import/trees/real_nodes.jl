@@ -47,7 +47,7 @@ end
 println("import Laws\nopen J2L\nnoncomputable section")
 println("def snapshot (w : World) (node slot : JType) : Heap := #[")
 println(join((object(t) for t in heap), ",\n"), "\n]")
-println("example : ∃ w node slot, ", join(("Tree.At (snapshot w node slot) $(address(t)) $(tree(t))" for t in roots), " ∧\n    "), " := by")
+println("example : ∃ w node slot, ", join(("Tree.At (snapshot w node slot) (.obj $(address(t))) $(tree(t))" for t in roots), " ∧\n    "), " := by")
 println("  repeat apply Exists.intro\n  simp only [Tree.At]\n  repeat' first | apply Exists.intro | exact rfl | exact J2L.Import.read64_toBits _ | apply And.intro")
 for t in roots
     for f in (nodes, depth, constants, hasconst, hasops)

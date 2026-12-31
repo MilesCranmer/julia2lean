@@ -21,14 +21,27 @@ function floating_arithmetic(src, i)
                   :ceil_llvm, :floor_llvm, :rint_llvm, :trunc_llvm)
 end
 
-function check_simd(mi, interp, src)
-    any(st -> Meta.isexpr(st, :loopinfo) && Symbol("julia.simdloop") in st.args, src.code) || return
+"""The statements of the body of each `@simd` loop in lowered code, without the loop's test."""
+function simd_bodies(code)
+    bodies = UnitRange{Int}[]
+    for (i, st) in pairs(code)
+        Meta.isexpr(st, :loopinfo) && Symbol("julia.simdloop") in st.args || continue
+        back = findnext(s -> s isa Core.GotoNode && s.label <= i, code, i)
+        test = back === nothing ? nothing : findnext(s -> s isa Core.GotoIfNot, code, code[back].label)
+        push!(bodies, test === nothing || test > i ? (1:length(code)) : (test+1:i))
+    end
+    bodies
+end
+
+"""Why a call of `mi` that runs the statements `ran` of its lowered code `src` can give different
+floating-point results in compiled Julia, or `nothing`."""
+function simd_reason(mi, interp, src, ran=eachindex(src.code))
+    any(body -> any(in(body), ran), simd_bodies(src.code)) || return nothing
     # Check each specialization after inlining. For example, the loop in
     # Base.mapreduce_impl calls an operator parameter, which can be integer or float addition.
     opt = Core.Compiler.typeinf_code(interp, mi, true)
-    if opt === nothing || any(i -> floating_arithmetic(opt, i), eachindex(opt.code))
-        error("@simd in $(mi.def.name) lets Julia change the order of floating-point operations and round differently. Write a plain loop without @simd instead")
-    end
+    opt !== nothing && !any(i -> floating_arithmetic(opt, i), eachindex(opt.code)) && return nothing
+    "@simd in $(mi.def.name) lets Julia change the order of floating-point operations and round differently. Write a plain loop without @simd instead"
 end
 
 function truncation_limits(T, signed)
@@ -165,11 +178,7 @@ function possible_truncation(src, v)
     f = known_operand(src, v)
     f !== nothing && return is_truncation(f)
     t = operand_type(src, v)
-    typeof(unsafe_trunc) <: t || Core.IntrinsicFunction <: t || return false
-    # A union or an unknown intrinsic may hide the conversion. For a general
-    # Function splatted over Any[], look for a conversion value in this body.
-    t isa Union || t === Core.IntrinsicFunction ||
-        any(a -> a isa Core.Const && is_truncation(a.val), src.ssavaluetypes)
+    typeof(unsafe_trunc) <: t || Core.IntrinsicFunction <: t
 end
 
 function conversion_call(src, st)
@@ -182,22 +191,24 @@ function conversion_call(src, st)
     operand_type(src, st.args[3]) <: Integer && return nothing
     is_truncation(f) && return f
     f === nothing || return nothing
-    if possible_truncation(src, st.args[1]) ||
-       (typeof(unsafe_trunc) <: operand_type(src, st.args[1]) &&
-        operand_type(src, st.args[2]) <: Type && operand_type(src, st.args[3]) <: AbstractFloat)
-        return :indirect
-    end
-    nothing
+    can_be(a, T) = typeintersect(operand_type(src, a), T) !== Union{}
+    possible_truncation(src, st.args[1]) && can_be(st.args[2], Type) && can_be(st.args[3], AbstractFloat) ? :indirect : nothing
 end
 
-function check_truncations(mi, src, interp)
+"""Why the conversions to integers among the statements `ran` of the unoptimized typed body `src` of `mi`
+can give arbitrary bits, or `nothing`."""
+function truncation_reason(mi, src, interp, ran=eachindex(src.code))
     # Check the primitive wrapper at its callers, where the range guard lives.
-    mi.def.module === Base && Base.unwrap_unionall(mi.def.sig).parameters[1] === typeof(unsafe_trunc) && return
-    refuse() = error("unsafe_trunc in $(mi.def.name) can return arbitrary bits outside the integer range. Use trunc(T, x) to check the conversion to T or guard the range first")
+    mi.def.module === Base && Base.unwrap_unionall(mi.def.sig).parameters[1] === typeof(unsafe_trunc) && return nothing
+    reason = "unsafe_trunc in $(mi.def.name) can return arbitrary bits outside the integer range. Use trunc(T, x) to check the conversion to T or guard the range first"
     dynamic = 0
-    for (i, statement) in pairs(src.code)
+    for i in ran
+        statement = src.code[i]
         assigned = Meta.isexpr(statement, :(=))
         st = assigned ? statement.args[2] : statement
+        # Nothing checks the argument of a conversion that another function calls.
+        Meta.isexpr(st, :call) && any(a -> is_truncation(known_operand(src, a)) || operand_type(src, a) === typeof(unsafe_trunc), st.args[2:end]) &&
+            return "$(mi.def.name) hands unsafe_trunc to another function, and it can return arbitrary bits outside the integer range. Use trunc(T, x) instead"
         f = conversion_call(src, st)
         f === nothing && continue
         # A standalone call whose result has no uses cannot expose the frozen bits.
@@ -206,23 +217,23 @@ function check_truncations(mi, src, interp)
         x = known_operand(src, st.args[3])
         if is_truncation(f) && x isa Union{Float16, Float32, Float64}
             T = known_operand(src, st.args[2])
-            T isa DataType && isprimitivetype(T) && 0 < sizeof(T) <= 8 || refuse()
+            T isa DataType && isprimitivetype(T) && 0 < sizeof(T) <= 8 || return reason
             signed = f === unsafe_trunc ? T <: Signed : f === Core.Intrinsics.fptosi
             low, high = truncation_limits(T, signed)
-            low < x < high || refuse()
+            low < x < high || return reason
         else
             dynamic += 1
         end
     end
-    dynamic == 0 && return
+    dynamic == 0 && return nothing
     opt = Core.Compiler.typeinf_code(interp, mi, true)
-    opt === nothing && refuse()
+    opt === nothing && return reason
     for (i, st) in pairs(opt.code)
         f = Meta.isexpr(st, :invoke) ? known_operand(opt, st.args[2]) : conversion_call(opt, st)
-        f === :indirect && refuse()
+        f === :indirect && return "$(mi.def.name) calls a function that Julia's inference does not know. It could be unsafe_trunc, which can return arbitrary bits. Give the function or the struct that holds it a concrete type"
         is_truncation(f) || continue
-        guarded_conversion(opt, i, f) || refuse()
+        guarded_conversion(opt, i, f) || return reason
         dynamic -= 1
     end
-    dynamic <= 0 || refuse()
+    dynamic <= 0 ? nothing : reason
 end

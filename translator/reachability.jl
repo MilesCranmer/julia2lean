@@ -10,9 +10,8 @@ function session_methods()
 end
 
 """The world range of each method's entry in Julia's session-wide method table. A method
-that a later definition of the same signature replaced keeps its entry, which ends the
-world before its replacement's begins. This walks the table as `Base.visit` does, which
-passes only the methods."""
+that a later definition of the same signature replaced keeps its entry. This walks the
+table as `Base.visit` does, which passes only the methods."""
 function entry_worlds()
     worlds = IdDict{Method, Tuple{UInt, UInt}}()
     function walk(e::Core.TypeMapEntry)
@@ -131,14 +130,27 @@ expanded unless a recorded call dispatched there. An absent body is never guesse
 complete dispatch tables still contain the method, and the runtime reports a gap if
 it reaches it. An `@generated` method has no body for types too abstract to run its
 generator; the types it is called with have their own instances.
+
+`valuetypes(t)`, if given, lists the types of the values that a parameter of type `t` can have, or gives
+`nothing` if that is not known. A call on a union or an abstract type is then followed for each of them
+too, because each can run another method.
+
+With `importing`, `suspect` names some code that these calls could reach and whose result Julia does not
+fix (`suspect_reason`), or is `nothing`.
+
+With `prune`, leave out what only code that is about to throw calls, such as the printing of numbers in an
+error message, unless it is little. Lean reports when a run needs a body that is missing, and the import
+adds it (`wanted`).
 """
-function inferred_closure(entries, script_methods, seeds, world, cap; importing=false)
+function inferred_closure(entries, script_methods, seeds, world, cap; importing=false, valuetypes=nothing, prune=false, wanted=())
     queue = Core.MethodInstance[]
     parents = Int[]
     seen = IdDict{Core.MethodInstance, Nothing}()
     counts = IdDict{Method, Int}()
     limited = Dict{Method, String}()
     bodies = Set{Method}(script_methods)
+    suspect = nothing
+    postponed = Core.MethodInstance[]
     function enqueue(mi, parent=0)
         haskey(seen, mi) && return
         seen[mi] = nothing
@@ -146,7 +158,8 @@ function inferred_closure(entries, script_methods, seeds, world, cap; importing=
         push!(queue, mi)
         push!(parents, parent)
         push!(bodies, mi.def)
-        length(bodies) <= cap || error("body set exceeds cap $cap at $(mi.specTypes)")
+        length(bodies) <= cap || error(something(suspect, "body set exceeds cap $cap at $(mi.specTypes)"))
+        foreach(target -> enqueue(target, parent), narrower_targets(mi.specTypes, valuetypes, world))
     end
     for sig in entries
         ps = Base.unwrap_unionall(sig).parameters
@@ -157,15 +170,26 @@ function inferred_closure(entries, script_methods, seeds, world, cap; importing=
     # An import trace includes dispatches made by the compiler while expanding
     # generated functions. Only add trace entries at matching lowered call sites.
     importing || foreach(enqueue, seeds)
+    foreach(enqueue, wanted)
     interp = Core.Compiler.NativeInterpreter(world)
     queries = Set{Type}()
     cursor = 1
-    while cursor <= length(queue)
+    while true
+        if cursor > length(queue)
+            isempty(postponed) && break
+            mi = popfirst!(postponed)
+            haskey(seen, mi) && continue
+            few = small_closure(mi, seen, interp, world)
+            few === nothing || foreach(enqueue, few)
+            continue
+        end
         index = cursor
         mi = queue[index]
         cursor += 1
         lowered = importing ? import_source(mi, world) : nothing
-        lowered === nothing || check_simd(mi, interp, lowered)
+        if importing && suspect === nothing
+            suspect = suspect_reason(mi, interp, lowered)
+        end
         # Keep every discovered instance for the exporter, even when we stop
         # following its edges. Many independent calls can share a method.
         n = get(counts, mi.def, 0)
@@ -193,53 +217,141 @@ function inferred_closure(entries, script_methods, seeds, world, cap; importing=
         growing_cycle(queue, parents, index) && continue
         ci = Core.Compiler.typeinf_ext_toplevel(interp, mi, Core.Compiler.SOURCE_MODE_ABI)
         ci === nothing && error("inference did not produce a CodeInstance for $mi")
-        for edge in ci.edges
-            edge isa Core.CodeInstance && (edge = edge.def)
-            edge isa Core.MethodInstance && enqueue(edge, index)
-        end
         typed = Base.code_typed_by_type(mi.specTypes; optimize=false, world=world)
-        if length(typed) != 1
-            if importing
-                src = Core.Compiler.typeinf_code(interp, mi, false)
-                src === nothing || check_truncations(mi, src, interp)
-            end
-            continue
+        src = length(typed) == 1 ? first(typed)[1] : nothing
+        targets, sites = src === nothing ? (Core.MethodInstance[], Int[]) : call_site_targets(src, world, importing ? seeds : (), valuetypes)
+        doomed = prune && src !== nothing ? throwing_statements(src) : nothing
+        later = doomed === nothing ? falses(length(targets)) : doomed[sites]
+        # An edge does not say which call it belongs to.
+        rare = setdiff!(Set{Method}(t.def for t in targets[later]), (t.def for t in targets[.!later]))
+        for edge in inferred_edges(ci)
+            edge.def in rare ? push!(postponed, edge) : enqueue(edge, index)
         end
-        src = first(typed)[1]
-        importing && check_truncations(mi, src, interp)
-        foreach(target -> enqueue(target, index), call_site_targets(src, world, importing ? seeds : ()))
+        foreach(target -> enqueue(target, index), targets[.!later])
+        append!(postponed, targets[later])
+        src === nothing && continue
         union!(queries, return_type_queries(src))
     end
-    (; bodies, work=queue, queries, limited)
+    (; bodies, work=queue, queries, limited, suspect)
+end
+
+inferred_edges(ci) = Core.MethodInstance[e isa Core.CodeInstance ? e.def : e for e in ci.edges
+    if e isa Core.MethodInstance || e isa Core.CodeInstance && e.def isa Core.MethodInstance]
+
+"""For each statement of the unoptimized typed body `src`, whether every path from it throws."""
+function throwing_statements(src)
+    doomed = falses(length(src.code) + 1)
+    changed = true
+    while changed
+        changed = false
+        for i in length(src.code):-1:1
+            doomed[i] && continue
+            st = src.code[i]
+            doomed[i] = if src.ssavaluetypes[i] === Union{}
+                true
+            elseif st isa Core.ReturnNode
+                !isdefined(st, :val)
+            elseif st isa Core.GotoNode
+                doomed[st.label]
+            elseif st isa Core.GotoIfNot
+                doomed[st.dest] && doomed[i+1]
+            else
+                doomed[i+1]
+            end
+            changed |= doomed[i]
+        end
+    end
+    doomed
+end
+
+"""The most method instances that a call before a `throw` may add to an import."""
+const SMALL_CLOSURE = 40
+
+"""`root` and what it reaches outside `seen`, or `nothing` if that is more than `SMALL_CLOSURE`."""
+function small_closure(root, seen, interp, world)
+    queue = [root]
+    for mi in queue
+        import_source(mi, world) === nothing && continue
+        ci = Core.Compiler.typeinf_ext_toplevel(interp, mi, Core.Compiler.SOURCE_MODE_ABI)
+        ci === nothing && return nothing
+        src = Core.Compiler.typeinf_code(interp, mi, false)
+        targets = src === nothing ? Core.MethodInstance[] : first(call_site_targets(src, world, (), nothing))
+        for target in Iterators.flatten((inferred_edges(ci), targets))
+            haskey(seen, target) || target in queue || push!(queue, target)
+        end
+        length(queue) > SMALL_CLOSURE && return nothing
+    end
+    queue
 end
 
 const INFERENCE_METHOD_LIMIT = 4
 
-"""Method instances that the generic call sites of the unoptimized typed body `src` can reach."""
-function call_site_targets(src, world, observed)
+"""Method instances for a call with every combination of the types in `choices`: the callee's type first,
+then those of the arguments."""
+function targets_for(choices, world)
     targets = Core.MethodInstance[]
-    for st in src.code
-        st isa Expr && st.head === :(=) && (st = st.args[2])
+    for types in Iterators.product(choices...)
+        match = Base._which(Tuple{types...}; world=world, raise=false)
+        match === nothing || push!(targets, Core.Compiler.specialize_method(match))
+    end
+    targets
+end
+
+"""Method instances for the call `signature` with each of the types that `valuetypes` lists for its parameters."""
+function narrower_targets(signature, valuetypes, world)
+    (valuetypes === nothing || !(signature isa DataType)) && return Core.MethodInstance[]
+    choices = [p isa Type ? something(valuetypes(p), (p,)) : (p,) for p in signature.parameters]
+    all(((p, ts),) -> length(ts) == 1 && only(ts) === p, zip(signature.parameters, choices)) && return Core.MethodInstance[]
+    targets_for(choices, world)
+end
+
+"""Method instances that the generic call sites of the unoptimized typed body `src` can reach.
+
+Inference gives up on a call with more than three methods, such as a call on an abstract type with a
+method for each subtype. Then it knows neither what the call returns nor what a call on the result does.
+With `valuetypes`, look at the methods for each type of value instead: `results` has the types that they
+return, for each statement and variable whose type inference does not know. Also gives the statement of
+each target."""
+function call_site_targets(src, world, observed, valuetypes)
+    targets = Core.MethodInstance[]
+    sites = Int[]
+    results = Dict{Any, Vector{Type}}()
+    known(x, t) = isconcretetype(t) ? (t,) : get(() -> something(valuetypes(t), (t,)), results, x)
+    for (i, st) in enumerate(src.code)
+        place = Core.SSAValue(i)
+        if st isa Expr && st.head === :(=)
+            place, st = st.args
+        end
+        if haskey(results, st)
+            union!(get!(results, place, Type[]), results[st])
+            continue
+        end
         st isa Expr && st.head === :call || continue
         types = Any[operand_type(src, x) for x in st.args]
         any(t -> t === Union{}, types) && continue
         f = types[1]
         (f <: Core.Builtin) && continue
         signature = Tuple{types...}
+        here = length(targets)
         matches = Base._methods_by_ftype(signature, INFERENCE_METHOD_LIMIT, world)
-        if !(matches isa Vector)
-            if singleton_value(f) !== nothing
-                for mi in observed
-                    mi.specTypes <: signature && push!(targets, mi)
-                end
+        if matches isa Vector
+            for match in matches
+                push!(targets, Core.Compiler.specialize_method(match))
             end
-            continue
+        elseif singleton_value(f) !== nothing
+            for mi in observed
+                mi.specTypes <: signature && push!(targets, mi)
+            end
         end
-        for match in matches
-            push!(targets, Core.Compiler.specialize_method(match))
-        end
+        valuetypes === nothing || all(isconcretetype, types) || append!(targets, targets_for(map(known, st.args, types), world))
+        append!(sites, fill(i, length(targets) - here))
+        valuetypes === nothing && continue
+        isconcretetype(operand_type(src, Core.SSAValue(i))) && continue
+        returned = Type[Base._return_type(mi.specTypes, world) for mi in @view(targets[here+1:end]) if mi.specTypes isa DataType]
+        filter!(isconcretetype, returned)
+        isempty(returned) || union!(get!(results, place, Type[]), returned)
     end
-    targets
+    targets, sites
 end
 
 """The signatures `Tuple{Core.Typeof(f), T...}` whose inferred return type the calls

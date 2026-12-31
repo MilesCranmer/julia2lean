@@ -11,7 +11,7 @@ julia = "Probe"
 name = "box"
 args = []
 types = []
-fields = { spare = "_", link = "_", holder = "_", children = [{}, {ctor = "Nullable", flag = true}], extra = [{ctor = "Nullable", child = "self"}] }
+fields = { spare = "_", link = "_", holder = "_", children = { values = ["_", { type = "Nullable", values = [true, "_"] }] }, extra = { values = [{ type = "Nullable", values = ["_", "self"] }] } }
 EOF
 cat > "$work/src/probe.jl" <<'EOF'
 struct Nullable{T}

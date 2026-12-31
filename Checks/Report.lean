@@ -37,6 +37,17 @@ def expectedString (w : World) : JuliaResult → String
   | .returned v => "returned " ++ showValue 64 w v
   | .threwType t => "threw type " ++ showType 64 w t
 
+/-- The sites of the `muladd`s that a call runs, each once, in the order of their first run. -/
+def muladdSites (w : World) (cfg : Config) (fuel : Nat) (f : Val) (args : List Val) : List (List (Nat × Nat)) :=
+  go fuel (startState w cfg f args) []
+where
+  go : Nat → State → List (List (Nat × Nat)) → List (List (Nat × Nat))
+    | 0, _, sites => sites.reverse
+    | fuel + 1, s, sites => match s.control with
+      | .finished _ => sites.reverse
+      | .call (.builtin .muladd_float) _ => go fuel (step s) (if sites.contains s.site then sites else s.site :: sites)
+      | _ => go fuel (step s) sites
+
 /-- The `muladd` site a frame stack names: the frame calling `Base.muladd`. -/
 def siteLabel (w : World) (site : List (Nat × Nat)) : String :=
   match site.drop 1 with
@@ -46,6 +57,9 @@ def siteLabel (w : World) (site : List (Nat × Nat)) : String :=
 /-- The sets of at most two of `xs`, single ones first. -/
 def smallSubsets (xs : List α) : List (List α) :=
   xs.map ([·]) ++ (xs.zipIdx.flatMap fun (x, i) => (xs.drop (i+1)).map ([x, ·]))
+
+/-- Replays read zero from memory that nothing has written. -/
+def replayConfig (w : World) : Config := { Config.forWorld w with uninitializedByte := some fun _ _ => 0 }
 
 /-- Whether the value a call returns depends on memory it read before anything wrote
 it, which Julia leaves uninitialized (`Config.uninitializedByte`): rerun with every such
@@ -76,7 +90,7 @@ private def sampleAddresses (w : World) (fuel : Nat) (c : CallCase) : Verdict :=
   let mut count := 0
   let mut incomplete : Option Verdict := none
   for seed in seeds do
-    let cfg := { Config.forWorld w with addressChoice := some seed }
+    let cfg := { replayConfig w with addressChoice := some seed }
     let t := runCall w cfg fuel c.f c.args
     match t.outcome with
     | .ub msg => return .ub s!"address seed {seed}: {msg}"
@@ -89,7 +103,7 @@ private def sampleAddresses (w : World) (fuel : Nat) (c : CallCase) : Verdict :=
   return .choice s!"{c.label}: Julia {expectedString w c.julia}; agrees with {count} of {seeds.length} sampled address layouts"
 
 private def verdict (w : World) (fuel : Nat) (c : CallCase) : Verdict := Id.run do
-  let s := runCall w (Config.forWorld w) fuel c.f c.args
+  let s := runCall w (replayConfig w) fuel c.f c.args
   match s.outcome with
   | .gap msg => return if msg == addressChoiceGap then sampleAddresses w fuel c else .gap msg
   | .ub msg => return .ub msg
@@ -104,8 +118,9 @@ private def verdict (w : World) (fuel : Nat) (c : CallCase) : Verdict := Id.run 
   let t := runCall w cfg fuel c.f c.args
   if let .ub msg := t.outcome then return .ub s!"never-written bytes set to 0xff: {msg}"
   if readsNeverWritten w c s t then return choice "never-written memory, which Julia leaves uninitialized"
-  for unfused in (smallSubsets s.muladdSites).take 200 do
-    let cfg := { s.config with fusedMuladd := some fun site => !unfused.contains site }
+  let sites := if s.muladds == 0 then [] else muladdSites w (replayConfig w) fuel c.f c.args
+  for unfused in (smallSubsets sites).take 200 do
+    let cfg := { s.config with fusedMuladd := some fun _ site => !unfused.contains site }
     let t := runCall w cfg fuel c.f c.args
     let reason := "muladd unfused at " ++ " and ".intercalate (unfused.map (siteLabel w))
     if let .ub msg := t.outcome then return .ub s!"{reason}: {msg}"

@@ -22,7 +22,14 @@ def hash (w : World) (heap : Heap) (cfg : Config) (v : Val) : Result Nat := do
         return ← .gap "identity hash of a session or special object"
       pure (some (int64Hash (← cfg.addressNumber (memoryAddress a))))
     | .type_ t => .gap ("identity hash of type: " ++ typeLabel w 5 t)
-    | v => .gap ("identity hash of an unmodelled object kind: " ++ reprStr v)
+    | .bits .. => .gap "identity hash of a primitive value"
+    | .address .. => .gap "identity hash of a pointer-derived value"
+    | .struct_ .. => .gap "identity hash of a nonempty struct"
+    | .tvar _ => .gap "identity hash of a TypeVar"
+    | .str _ => .gap "identity hash of a String"
+    | .svec _ => .gap "identity hash of a SimpleVector"
+    | .module_ _ => .gap "identity hash of a Module"
+    | .builtin b => .gap ("identity hash of builtin " ++ b.name)
   match h with
   | some h => pure h
   | none => .gap "unexported identity hash"
@@ -61,13 +68,13 @@ def indexAt (w : World) (heap : Heap) (cfg : Config) (idxs : Val) (i : Nat) : Re
   let (a, o, m) ← memory heap idxs
   let b ← width w o m
   if i ≥ m.length then return ← .ub "identity set index read outside memory"
-  pure (readLE (memoryRegion cfg a m) (i * (b / 8)) (b / 8))
+  (memoryRegion cfg a m).load (i * (b / 8)) (b / 8)
 
 def setIndex (w : World) (heap : Heap) (idxs : Val) (i v : Nat) : Result Heap := do
   let (a, o, m) ← memory heap idxs
   let b ← width w o m
   if i ≥ m.length then return ← .ub "identity set index write outside memory"
-  setMemory heap a { m with cells := writeLE m.cells (i * (b / 8)) (b / 8) v }
+  setMemory heap a { m with cells := ← m.cells.store (i * (b / 8)) (b / 8) v }
 
 def probeCount (size : Nat) : Nat := min size ((if size ≤ 1024 then 16 else size / 64) + 1)
 
@@ -200,6 +207,7 @@ end IdentitySet
 /-- src/idset.c entry points, using Julia's key storage and small-integer hash table. -/
 def cFunctionWithIdSet (w : World) (heap : Heap) (bindings : List (Nat × Nat)) (cfg : Config)
     (name : String) (ret : JType) (args : List Val) : Result (Val × Heap × List (Nat × Nat)) := do
+  if containAddresses args then return ← .gap addressChoiceGap
   let (v, h) ← match name, args with
     | "jl_object_id", [key] => do pure (uintVal w (← IdentitySet.hash w heap cfg key), heap)
     | "jl_idset_peek_bp", [keys, idxs, key] => do

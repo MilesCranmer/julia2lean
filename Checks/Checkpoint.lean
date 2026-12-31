@@ -108,7 +108,7 @@ unsafe def frameE (w : Expr) (fr : Frame) : MemoM Expr := do
 unsafe def stateE (w cfg : Expr) (s : State) : MemoM Expr := do
   pure (mkAppN (mkConst ``State.mk) #[w, cfg, toExpr s.heap,
     listE (mkConst ``Frame) (← s.frames.mapM (frameE w)), toExpr s.exceptions,
-    ← valE s.scope, toExpr s.control, toExpr s.muladdSites, toExpr s.nextTVar, toExpr s.bindings])
+    ← valE s.scope, toExpr s.control, toExpr s.muladds, toExpr s.nextTVar, toExpr s.bindings])
 
 open Elab Command Meta
 

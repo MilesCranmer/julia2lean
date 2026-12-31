@@ -44,12 +44,15 @@ inductive Ty where
   | float64
   | float32
   | bool
+  /-- The number of `muladd`s so far. -/
+  | count
 
 def Ty.E : Ty → Expr
   | .int p => p.E
   | .float64 => mkConst ``Float
   | .float32 => mkConst ``Float32
   | .bool => mkConst ``Bool
+  | .count => mkConst ``Nat
 
 /-- The byte or bytes that store `x`. -/
 def Ty.stored (t : Ty) (x : Expr) : Expr :=
@@ -58,9 +61,11 @@ def Ty.stored (t : Ty) (x : Expr) : Expr :=
   | .float64 => mkApp (mkConst ``UInt64.toBitVec) (mkApp (mkConst ``Float.toBits) x)
   | .float32 => mkApp (mkConst ``UInt32.toBitVec) (mkApp (mkConst ``Float32.toBits) x)
   | .bool => storedBool x
+  | .count => x
 
-/-- The Lean type for a Julia type `JType.dt k []`. -/
+/-- The Lean type for a Julia type `JType.dt k []`, or for the number of `muladd`s, whose tag is `Nat`. -/
 def tyFor? (w tag : Expr) : MetaM (Option Ty) := do
+  if tag.isConstOf ``Nat then return some .count
   let (``JType.dt, #[k, _]) := tag.getAppFnArgs | return none
   let is (field : Name) : MetaM Bool := do
     return (Kernel.isDefEq (← getEnv) (← getLCtx) k (mkApp (mkConst field) (mkApp (mkConst ``World.wk) w))) matches .ok true
@@ -88,26 +93,6 @@ def floatLiteral (wide : Bool) (k : Nat) (original : Expr) : MetaM Expr := do
   let value ← if neg then mkAppM ``Neg.neg #[value] else pure value
   if (Kernel.isDefEq (← getEnv) (← getLCtx) original value) matches .ok true then return value
   return mkApp (mkConst (ty ++ `ofBits)) (← mkNumeral (mkConst u) k)
-
-/-- Render closed floating literals and conversions without exposing storage operations. -/
-def floatTerms (e : Expr) : MetaM Expr := do
-  Meta.transform e (post := fun t => do
-    let (f, #[a]) := t.getAppFnArgs | return .continue
-    if f == ``read64 || f == ``read32 then
-      if let some ⟨_, v⟩ ← getBitVecValue? a then return .done (← floatLiteral (f == ``read64) v.toNat t)
-    if f == ``Float.ofModel || f == ``Float32.ofModel then
-      let (g, #[i]) := a.getAppFnArgs | return .continue
-      unless g == ``Float.Model.ofInt || g == ``Float32.Model.ofInt do return .continue
-      let signed := i.isAppOf ``BitVec.toInt
-      let v := if i.isAppOf ``Int.ofNat then i.appArg! else i
-      let (_, #[n,b]) := v.getAppFnArgs | return .continue
-      unless signed || v.isAppOf ``BitVec.toNat do return .continue
-      let some width ← getNatValue? n | return .continue
-      let some p := prim width signed | return .continue
-      let x := if b.isAppOf (p.type ++ `toBitVec) then b.appArg! else p.ofBV b
-      let out := mkApp (mkConst (p.type ++ (if f == ``Float.ofModel then `toFloat else `toFloat32))) x
-      if (Kernel.isDefEq (← getEnv) (← getLCtx) t out) matches .ok true then return .done out
-    return .continue)
 
 /-- `e` without the metadata that Lean's own definitions carry, such as `@&`. -/
 partial def dropAnnotations (e : Expr) : Expr :=
@@ -162,6 +147,26 @@ def byArith? (facts : Facts) (goal : Expr) : MetaM (Option Expr) := do
   catch _ => return none
 
 mutual
+
+/-- Render closed floating literals and conversions without exposing storage operations. -/
+partial def floatTerms (e : Expr) : MetaM Expr := do
+  Meta.transform e (post := fun t => do
+    let (f, #[a]) := t.getAppFnArgs | return .continue
+    if f == ``read64 || f == ``read32 then
+      if let some ⟨_, v⟩ ← getBitVecValue? a then return .done (← floatLiteral (f == ``read64) v.toNat t)
+    if f == ``Float.ofModel || f == ``Float32.ofModel then
+      let (g, #[i]) := a.getAppFnArgs | return .continue
+      unless g == ``Float.Model.ofInt || g == ``Float32.Model.ofInt do return .continue
+      let signed := i.isAppOf ``BitVec.toInt
+      let v := if i.isAppOf ``Int.ofNat || i.isAppOf ``Nat.cast then i.appArg! else i
+      let (_, #[n,b]) := v.getAppFnArgs | return .continue
+      unless signed || v.isAppOf ``BitVec.toNat do return .continue
+      let some width ← getNatValue? n | return .continue
+      let some p := prim width signed | return .continue
+      let (x, _) ← liftInt p [] b
+      let out := mkApp (mkConst (p.type ++ (if f == ``Float.ofModel then `toFloat else `toFloat32))) x
+      if (Kernel.isDefEq (← getEnv) (← getLCtx) t out) matches .ok true then return .done out
+    return .continue)
 
 /-- The payload `e` as a number of type `p`: `x`, with a proof of `e = x.toBitVec`. -/
 partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
@@ -237,6 +242,10 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
   | (``HXor.hXor, #[_, _, _, _, a, b]) => bin p ``HXor.hXor a b
   | (``Neg.neg, #[_, _, a]) => un ``Neg.neg a
   | (``Complement.complement, #[_, _, a]) => un ``Complement.complement a
+  | (``BitVec.cpop, #[_, a]) => un (p.type ++ `countOnes) a
+  | (``BitVec.clz, #[_, a]) => un (p.type ++ `leadingZeros) a
+  | (``BitVec.ctz, #[_, a]) => un (p.type ++ `trailingZeros) a
+  | (``swap16, #[a]) | (``swap32, #[a]) | (``swap64, #[a]) => un (p.type ++ `byteSwap) a
   | (``BitVec.sdiv, #[_, a, b]) => bin signed ``HDiv.hDiv a b
   | (``BitVec.srem, #[_, a, b]) => bin signed ``HMod.hMod a b
   | (``HDiv.hDiv, #[_, _, _, _, a, b]) => bin unsigned ``HDiv.hDiv a b
@@ -451,6 +460,7 @@ def lift (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
     let x ← floatTerms r.expr
     return (x, ← castEq decoded x (← r.getProof' decoded))
   let (x, h) ← match t with
+    | .count => return (e, ← mkEqRefl e)
     | .float64 => return ← readFloat ``read64
     | .float32 => return ← readFloat ``read32
     | .int _ | .bool =>

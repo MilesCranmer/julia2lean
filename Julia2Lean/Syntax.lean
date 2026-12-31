@@ -60,7 +60,78 @@ inductive Builtin where
   | «trunc_int» | «trunc_llvm» | «tuple» | «typeassert» | «typeof»
   | «udiv_int» | «uitofp» | «ule_int» | «ult_int» | «urem_int» | «xor_int»
   | «zext_int»
+  /-- The end of `modifyfield!` and its kin. It is not a Julia function, so no translated code names it. -/
+  | modifyStore
   deriving Repr, DecidableEq, Inhabited
+
+/-- The exact Julia name of a builtin or intrinsic; reduces in the kernel. -/
+def Builtin.name : Builtin → String
+  | .«<:» => "<:" | .«===» => "===" | ._abstracttype => "_abstracttype"
+  | ._apply_iterate => "_apply_iterate" | ._call_in_world => "_call_in_world"
+  | ._call_in_world_total => "_call_in_world_total" | ._call_latest => "_call_latest"
+  | ._compute_sparams => "_compute_sparams" | ._defaultctors => "_defaultctors"
+  | ._equiv_typedef => "_equiv_typedef" | ._expr => "_expr" | ._import => "_import"
+  | ._primitivetype => "_primitivetype" | .«_setsuper!» => "_setsuper!"
+  | ._structtype => "_structtype" | ._svec_len => "_svec_len" | ._svec_ref => "_svec_ref"
+  | .«_typebody!» => "_typebody!" | ._typevar => "_typevar" | ._using => "_using"
+  | .abs_float => "abs_float" | .add_float => "add_float" | .add_float_fast => "add_float_fast"
+  | .add_int => "add_int" | .add_ptr => "add_ptr" | .and_int => "and_int"
+  | .applicable => "applicable" | .apply_type => "apply_type" | .ashr_int => "ashr_int"
+  | .atomic_fence => "atomic_fence" | .atomic_pointermodify => "atomic_pointermodify"
+  | .atomic_pointerref => "atomic_pointerref" | .atomic_pointerreplace => "atomic_pointerreplace"
+  | .atomic_pointerset => "atomic_pointerset" | .atomic_pointerswap => "atomic_pointerswap"
+  | .bitcast => "bitcast" | .bswap_int => "bswap_int" | .ceil_llvm => "ceil_llvm"
+  | .cglobal => "cglobal" | .checked_sadd_int => "checked_sadd_int"
+  | .checked_sdiv_int => "checked_sdiv_int" | .checked_smul_int => "checked_smul_int"
+  | .checked_srem_int => "checked_srem_int" | .checked_ssub_int => "checked_ssub_int"
+  | .checked_uadd_int => "checked_uadd_int" | .checked_udiv_int => "checked_udiv_int"
+  | .checked_umul_int => "checked_umul_int" | .checked_urem_int => "checked_urem_int"
+  | .checked_usub_int => "checked_usub_int" | .compilerbarrier => "compilerbarrier"
+  | .copysign_float => "copysign_float" | .ctlz_int => "ctlz_int"
+  | .ctpop_int => "ctpop_int" | .cttz_int => "cttz_int"
+  | .current_scope => "current_scope" | .declare_const => "declare_const"
+  | .declare_global => "declare_global" | .div_float => "div_float"
+  | .div_float_fast => "div_float_fast" | .donotdelete => "donotdelete"
+  | .eq_float => "eq_float" | .eq_float_fast => "eq_float_fast" | .eq_int => "eq_int"
+  | .fieldtype => "fieldtype" | .finalizer => "finalizer" | .flipsign_int => "flipsign_int"
+  | .floor_llvm => "floor_llvm" | .fma_float => "fma_float" | .fpext => "fpext"
+  | .fpiseq => "fpiseq" | .fptosi => "fptosi" | .fptoui => "fptoui"
+  | .fptrunc => "fptrunc" | .get_binding_type => "get_binding_type"
+  | .getfield => "getfield" | .getglobal => "getglobal" | .getproperty => "getproperty"
+  | .have_fma => "have_fma" | .ifelse => "ifelse" | .invoke => "invoke"
+  | .invoke_in_world => "invoke_in_world" | .invokelatest => "invokelatest"
+  | .isa => "isa" | .isdefined => "isdefined" | .isdefinedglobal => "isdefinedglobal"
+  | .le_float => "le_float" | .le_float_fast => "le_float_fast" | .llvmcall => "llvmcall"
+  | .lshr_int => "lshr_int" | .lt_float => "lt_float" | .lt_float_fast => "lt_float_fast"
+  | .max_float => "max_float" | .max_float_fast => "max_float_fast"
+  | .memorynew => "memorynew" | .memoryref_isassigned => "memoryref_isassigned"
+  | .memoryrefget => "memoryrefget" | .«memoryrefmodify!» => "memoryrefmodify!"
+  | .memoryrefnew => "memoryrefnew" | .memoryrefoffset => "memoryrefoffset"
+  | .«memoryrefreplace!» => "memoryrefreplace!" | .«memoryrefset!» => "memoryrefset!"
+  | .«memoryrefsetonce!» => "memoryrefsetonce!" | .«memoryrefswap!» => "memoryrefswap!"
+  | .min_float => "min_float" | .min_float_fast => "min_float_fast"
+  | .«modifyfield!» => "modifyfield!" | .«modifyglobal!» => "modifyglobal!"
+  | .mul_float => "mul_float" | .mul_float_fast => "mul_float_fast"
+  | .mul_int => "mul_int" | .muladd_float => "muladd_float" | .ne_float => "ne_float"
+  | .ne_float_fast => "ne_float_fast" | .ne_int => "ne_int" | .neg_float => "neg_float"
+  | .neg_float_fast => "neg_float_fast" | .neg_int => "neg_int" | .nfields => "nfields"
+  | .not_int => "not_int" | .or_int => "or_int" | .pointerref => "pointerref"
+  | .pointerset => "pointerset" | .«replacefield!» => "replacefield!"
+  | .«replaceglobal!» => "replaceglobal!" | .rint_llvm => "rint_llvm"
+  | .sdiv_int => "sdiv_int" | .«setfield!» => "setfield!"
+  | .«setfieldonce!» => "setfieldonce!" | .«setglobal!» => "setglobal!"
+  | .«setglobalonce!» => "setglobalonce!" | .«setproperty!» => "setproperty!"
+  | .sext_int => "sext_int" | .shl_int => "shl_int" | .sitofp => "sitofp"
+  | .sizeof => "sizeof" | .sle_int => "sle_int" | .slt_int => "slt_int"
+  | .sqrt_llvm => "sqrt_llvm" | .sqrt_llvm_fast => "sqrt_llvm_fast"
+  | .srem_int => "srem_int" | .sub_float => "sub_float" | .sub_float_fast => "sub_float_fast"
+  | .sub_int => "sub_int" | .sub_ptr => "sub_ptr" | .svec => "svec"
+  | .«swapfield!» => "swapfield!" | .«swapglobal!» => "swapglobal!" | .throw => "throw"
+  | .throw_methoderror => "throw_methoderror" | .trunc_int => "trunc_int"
+  | .trunc_llvm => "trunc_llvm" | .tuple => "tuple" | .typeassert => "typeassert"
+  | .typeof => "typeof" | .udiv_int => "udiv_int" | .uitofp => "uitofp"
+  | .ule_int => "ule_int" | .ult_int => "ult_int" | .urem_int => "urem_int"
+  | .xor_int => "xor_int" | .zext_int => "zext_int" | .modifyStore => "the store of a modify builtin"
 
 mutual
 
@@ -120,6 +191,9 @@ inductive Val where
   /-- A `Core.TypeName`: the name `World.typenames[id]` shared by a family of types, such
   as `Rational` for every `Rational{T}`. Two are `===` exactly when their ids are equal. -/
   | typeName (id : Nat)
+  /-- An Int64 or UInt64 obtained by bitcasting a pointer (base/boot.jl).
+  `p` retains the allocation and byte offset until code observes the number. -/
+  | address (ty : JType) (p : Nat)
 
 end
 
@@ -236,7 +310,7 @@ structure MethodDef where
   minWorld : Nat
   maxWorld : Nat
   /-- Ids of methods whose signature intersects this one and for which Julia's
-  `Base.morespecific(this.sig, that.sig)` is true. -/
+  `Base.morespecific(this.sig, that.sig)` is true, or that it replaced. -/
   moreSpecificThan : List Nat
   /-- The lowered body; `none` when this method's body was not translated (calling
   it is a model gap, never a Julia outcome) or is `@generated`. -/
@@ -488,6 +562,9 @@ structure WellKnown where
   binding : Nat
   bindingPartition : Nat
   globalRef : Nat
+  /-- `Base.Pair` and `Core.Method`. -/
+  pair : Nat := 0
+  method_ : Nat := 0
   /-- `Base.iterate`, called by `Core._apply_iterate` on non-tuple arguments. -/
   iterateFn : Option Val
   deriving Inhabited
@@ -501,6 +578,9 @@ structure World where
   /-- `string(Sys.ARCH)`, e.g. `"aarch64"` or `"x86_64"`; selects target-specific
   behaviour such as the payload of NaNs created by invalid float operations. -/
   arch : String
+  /-- `Core.Intrinsics.have_fma` on the exporting machine for `(Float32, Float64)`,
+  or `none` when not recorded. -/
+  haveFma : Option (Bool × Bool) := none
   symbols : IdMap String
   /-- src/symbol.c:hash_symbol, cached in each exported Symbol. -/
   symbolObjectIds : IdMap Nat := .empty

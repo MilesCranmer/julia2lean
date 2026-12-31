@@ -8,6 +8,8 @@ reads them again. `step_mono` proves once, for every step of the machine, that a
 with extra SSA values does the same as the state without them, unless the latter stops
 with the model gap "undefined SSA operand". So a loop can be described by its state at
 the first visit to its head.
+
+The frames below a call are the same in both states, and stay so until the call ends (`run_mono`).
 -/
 
 namespace J2L.Import
@@ -82,17 +84,30 @@ theorem insert {a b : IdMap Val} (h : SsaLe a b) (k : Nat) (v : Val) : SsaLe (a.
 
 end SsaLe
 
-/-- The same frames, with extra SSA values on the right. -/
-inductive FramesLe : List Frame → List Frame → Prop
-  | nil : FramesLe [] []
-  | cons {f : Frame} {fs gs : List Frame} {m : IdMap Val} : SsaLe f.ssa m → FramesLe fs gs → FramesLe (f :: fs) ({ f with ssa := m } :: gs)
+/-- The same frames, with extra SSA values on the right in those above `rest`. -/
+inductive FramesLe (rest : List Frame) : List Frame → List Frame → Prop
+  | rest : FramesLe rest rest rest
+  | cons {f : Frame} {fs gs : List Frame} {m : IdMap Val} : SsaLe f.ssa m → FramesLe rest fs gs →
+      FramesLe rest (f :: fs) ({ f with ssa := m } :: gs)
 
-theorem FramesLe.refl : (fs : List Frame) → FramesLe fs fs
-  | [] => .nil
+theorem FramesLe.refl : (fs : List Frame) → FramesLe [] fs fs
+  | [] => .rest
   | _ :: fs => .cons (.refl _) (refl fs)
 
-theorem FramesLe.same (f : Frame) {fs gs : List Frame} (h : FramesLe fs gs) : FramesLe (f :: fs) (f :: gs) :=
+theorem FramesLe.same {rest : List Frame} (f : Frame) {fs gs : List Frame} (h : FramesLe rest fs gs) :
+    FramesLe rest (f :: fs) (f :: gs) :=
   .cons (.refl _) h
+
+theorem FramesLe.length {rest fs gs : List Frame} (h : FramesLe rest fs gs) : rest.length ≤ fs.length := by
+  induction h with
+  | rest => exact Nat.le_refl _
+  | cons _ _ ih => exact Nat.le_succ_of_le ih
+
+theorem FramesLe.eq_rest {rest gs : List Frame} (h : FramesLe rest rest gs) : gs = rest := by
+  generalize hf : rest = fs at h
+  cases h with
+  | rest => exact hf.symm ▸ rfl
+  | cons _ h => subst hf; exact absurd h.length (Nat.not_succ_le_self _)
 
 theorem SsaLe.trans {a b c : IdMap Val} (h : SsaLe a b) (h' : SsaLe b c) : SsaLe a c := by
   induction h generalizing c with
@@ -103,20 +118,23 @@ theorem SsaLe.trans {a b c : IdMap Val} (h : SsaLe a b) (h' : SsaLe b c) : SsaLe
   | keep _ _ _ ih₁ ih₂ => cases h' with
     | keep _ h₁ h₂ => exact .keep _ (ih₁ h₁) (ih₂ h₂)
 
-theorem FramesLe.trans {a b c : List Frame} (h : FramesLe a b) (h' : FramesLe b c) : FramesLe a c := by
+theorem FramesLe.trans {a b c : List Frame} (h : FramesLe [] a b) (h' : FramesLe [] b c) : FramesLe [] a c := by
   induction h generalizing c with
-  | nil => cases h'; exact .nil
+  | rest => cases h'; exact .rest
   | cons h₁ _ ih => cases h' with
     | cons h₂ hr => exact .cons (h₁.trans h₂) (ih hr)
 
-theorem FramesLe.sites {fs gs : List Frame} (h : FramesLe fs gs) :
+theorem FramesLe.sites {rest fs gs : List Frame} (h : FramesLe rest fs gs) :
     gs.map (fun fr => (fr.method, fr.pc)) = fs.map fun fr => (fr.method, fr.pc) := by
   induction h with
-  | nil => rfl
+  | rest => rfl
   | cons _ _ ih => simp [ih]
 
+/-- The same state, with extra SSA values on the right in the frames above `rest`. -/
+def StateAbove (rest : List Frame) (s t : State) : Prop := ∃ gs, FramesLe rest s.frames gs ∧ t = { s with frames := gs }
+
 /-- The same state, with extra SSA values on the right. -/
-def StateLe (s t : State) : Prop := ∃ gs, FramesLe s.frames gs ∧ t = { s with frames := gs }
+abbrev StateLe : State → State → Prop := StateAbove []
 
 theorem StateLe.refl (s : State) : StateLe s s := ⟨_, .refl _, rfl⟩
 
@@ -194,33 +212,34 @@ theorem evalRhs_mono (s : State) (fr : Frame) {m : IdMap Val} (h : SsaLe fr.ssa 
     · exact .inr rfl
   | _ => exact .inr rfl
 
-theorem complete_mono {s : State} {gs : List Frame} (h : FramesLe s.frames gs) (r : Result BuiltinAction) :
-    StateLe (match r with | .ok a => completeAction s a | r => s.failure r)
+theorem complete_mono {below : List Frame} {s : State} {gs : List Frame} (h : FramesLe below s.frames gs) (r : Result BuiltinAction) :
+    StateAbove below (match r with | .ok a => completeAction s a | r => s.failure r)
       (match r with | .ok a => completeAction { s with frames := gs } a | r => State.failure { s with frames := gs } r) := by
   cases r with
   | ok a => cases a <;> exact ⟨gs, h, rfl⟩
   | _ => exact ⟨gs, h, rfl⟩
 
-theorem stepStatement_mono (s : State) (fr : Frame) {m : IdMap Val} (h : SsaLe fr.ssa m) {rest gs : List Frame}
-    (hr : FramesLe rest gs) (stmt : Stmt) :
+theorem complete_eq (s : State) (r : Result BuiltinAction) :
+    s.complete r = (match r with | .ok a => completeAction s a | r => s.failure r) := by cases r <;> rfl
+
+theorem stepStatement_mono (s : State) (fr : Frame) {m : IdMap Val} (h : SsaLe fr.ssa m) {below rest gs : List Frame}
+    (hr : FramesLe below rest gs) (stmt : Stmt) :
     Undef (stepStatement { s with frames := fr :: rest } fr rest stmt) ∨
-      StateLe (stepStatement { s with frames := fr :: rest } fr rest stmt)
+      StateAbove below (stepStatement { s with frames := fr :: rest } fr rest stmt)
         (stepStatement { s with frames := { fr with ssa := m } :: gs } { fr with ssa := m } gs stmt) := by
   have value (slot : Option Nat) (rhs : Rhs) :
       let f := { fr with resultSlot := slot }
       let a := { s with frames := f :: rest }
       let f' := { fr with ssa := m, resultSlot := slot }
       let b := { s with frames := f' :: gs }
-      Undef (match evalRhs a f rhs with | .ok x => completeAction a x | r => a.failure r) ∨
-        StateLe (match evalRhs a f rhs with | .ok x => completeAction a x | r => a.failure r)
-          (match evalRhs b f' rhs with | .ok x => completeAction b x | r => b.failure r) := by
+      Undef (a.complete (evalRhs a f rhs)) ∨ StateAbove below (a.complete (evalRhs a f rhs)) (b.complete (evalRhs b f' rhs)) := by
     intro f a f' b
     have hb : evalRhs b f' rhs = evalRhs a f' rhs := by cases rhs <;> rfl
     rcases evalRhs_mono a f h rhs with hu | he
     · left; rw [hu]; rfl
-    · right; rw [hb, show evalRhs a f' rhs = evalRhs a f rhs from he]
+    · right; rw [hb, show evalRhs a f' rhs = evalRhs a f rhs from he, complete_eq, complete_eq]
       exact complete_mono (s := a) (gs := f' :: gs) (.cons h hr) _
-  have both : FramesLe (fr :: rest) ({ fr with ssa := m } :: gs) := .cons h hr
+  have both : FramesLe below (fr :: rest) ({ fr with ssa := m } :: gs) := .cons h hr
   cases stmt with
   | eval rhs => exact value none rhs
   | assign i rhs => exact value (some i) rhs
@@ -258,7 +277,7 @@ theorem stepStatement_mono (s : State) (fr : Frame) {m : IdMap Val} (h : SsaLe f
       | _ => exact ⟨_, both, rfl⟩
   | enter dest scope =>
     have stored (v : Val) (hs : List Handler) :
-        FramesLe ({ fr.store v with handlers := hs } :: rest) ({ ({ fr with ssa := m } : Frame).store v with handlers := hs } :: gs) :=
+        FramesLe below ({ fr.store v with handlers := hs } :: rest) ({ ({ fr with ssa := m } : Frame).store v with handlers := hs } :: gs) :=
       .cons (h.insert _ _) hr
     cases scope with
     | none => exact .inr ⟨_, stored _ _, rfl⟩
@@ -271,41 +290,73 @@ theorem stepStatement_mono (s : State) (fr : Frame) {m : IdMap Val} (h : SsaLe f
         | ok v => exact ⟨_, stored _ _, rfl⟩
         | _ => exact ⟨_, both, rfl⟩
 
-theorem failed {α : Type} {w cfg heap exceptions scope control sites nextTVar bindings} {fs gs : List Frame}
-    (h : FramesLe fs gs) (r : Result α) :
-    StateLe (State.failure ⟨w, cfg, heap, fs, exceptions, scope, control, sites, nextTVar, bindings⟩ r)
-      (State.failure ⟨w, cfg, heap, gs, exceptions, scope, control, sites, nextTVar, bindings⟩ r) := by
+theorem failed {α : Type} {w cfg heap exceptions scope control muladds nextTVar bindings} {below fs gs : List Frame}
+    (h : FramesLe below fs gs) (r : Result α) :
+    StateAbove below (State.failure ⟨w, cfg, heap, fs, exceptions, scope, control, muladds, nextTVar, bindings⟩ r)
+      (State.failure ⟨w, cfg, heap, gs, exceptions, scope, control, muladds, nextTVar, bindings⟩ r) := by
   cases r <;> exact ⟨gs, h, rfl⟩
 
-theorem step_mono {s t : State} (h : StateLe s t) : Undef (step s) ∨ StateLe (step s) (step t) := by
-  obtain ⟨gs, hf, rfl⟩ := h
-  obtain ⟨w, cfg, heap, frames, exceptions, scope, control, sites, nextTVar, bindings⟩ := s
-  simp only at hf
+private theorem stepWorldCall_mono {below : List Frame} {s : State} {fs : List Frame}
+    (hf : FramesLe below s.frames fs) (world f : Val) (args : List Val) :
+    StateAbove below (stepWorldCall s world f args) (stepWorldCall { s with frames := fs } world f args) := by
+  have fail : ∀ r : Result Unit, StateAbove below (s.failure r) (State.failure { s with frames := fs } r) :=
+    fun r => by cases r <;> exact ⟨fs, hf, rfl⟩
+  unfold stepWorldCall
+  split
+  · split
+    · exact fail _
+    · split
+      · exact fail _
+      · exact ⟨fs, hf, rfl⟩
+  · exact fail _
+
+private theorem stepModify_mono (f : Frame) {m : IdMap Val} (h : SsaLe f.ssa m)
+    {below rest gs : List Frame} (hr : FramesLe below rest gs)
+    (w : World) (cfg : Config) (heap : Heap) (exceptions : List Val) (scope : Val) (control : Control)
+    (muladds : Nat) (nextTVar : Nat) (bindings : List (Nat × Nat))
+    (op : Builtin) (args : List Val) :
+    StateAbove below
+      (stepModify ⟨w, cfg, heap, f :: rest, exceptions, scope, control, muladds, nextTVar, bindings⟩ op args)
+      (stepModify ⟨w, cfg, heap, { f with ssa := m } :: gs, exceptions, scope, control, muladds, nextTVar, bindings⟩ op args) := by
+  unfold stepModify
+  dsimp only
+  split
+  · exact ⟨_, .same _ (.cons h hr), rfl⟩
+  · exact failed (.cons h hr) _
+
+private theorem stepGlobal_mono {below : List Frame} {s : State} {fs : List Frame}
+    (hf : FramesLe below s.frames fs) (op : Builtin) (args : List Val) :
+    StateAbove below (stepGlobal s op args) (stepGlobal { s with frames := fs } op args) := by
+  unfold stepGlobal
+  dsimp only
+  split
+  · rename_i a b _
+    exact complete_mono (s := { s with bindings := b }) hf (.ok a)
+  · exact failed hf _
+
+theorem step_top {below fs gs : List Frame} (f : Frame) {m : IdMap Val} (h : SsaLe f.ssa m) (hr : FramesLe below fs gs)
+    (w : World) (cfg : Config) (heap : Heap) (exceptions : List Val) (scope : Val) (control : Control) (muladds : Nat)
+    (nextTVar : Nat) (bindings : List (Nat × Nat)) :
+    Undef (step ⟨w, cfg, heap, f :: fs, exceptions, scope, control, muladds, nextTVar, bindings⟩) ∨
+      StateAbove below (step ⟨w, cfg, heap, f :: fs, exceptions, scope, control, muladds, nextTVar, bindings⟩)
+        (step ⟨w, cfg, heap, { f with ssa := m } :: gs, exceptions, scope, control, muladds, nextTVar, bindings⟩) := by
+  have hf := FramesLe.cons h hr
   cases control with
-  | finished o => exact .inr ⟨gs, hf, rfl⟩
-  | returning v =>
-    cases hf with
-    | nil => exact .inr ⟨_, .nil, rfl⟩
-    | cons h hr => exact .inr ⟨_, .cons (h.insert _ _) hr, rfl⟩
+  | finished o => exact .inr ⟨_, hf, rfl⟩
+  | returning v => exact .inr ⟨_, .cons (h.insert _ _) hr, rfl⟩
   | unwinding e =>
-    cases hf with
-    | nil => exact .inr ⟨_, .nil, rfl⟩
-    | @cons f fs gs m h hr =>
-      right
-      simp only [step]
-      cases f.handlers with
-      | nil => exact ⟨_, hr, rfl⟩
-      | cons k ks => simp only []; split <;> exact ⟨_, .cons h hr, rfl⟩
+    right
+    simp only [step]
+    cases f.handlers with
+    | nil => exact ⟨_, hr, rfl⟩
+    | cons k ks => simp only []; split <;> exact ⟨_, .cons h hr, rfl⟩
   | running =>
-    cases hf with
-    | nil => exact .inr ⟨_, .nil, rfl⟩
-    | @cons f fs gs m h hr =>
-      simp only [step]
-      split
-      · exact .inr ⟨_, .cons h hr, rfl⟩
-      · cases f.body.code[f.pc - 1]? with
-        | none => right; cases errorResult (α := Unit) w "`body` expression must terminate in `return`. Use `block` instead." <;> exact ⟨_, .cons h hr, rfl⟩
-        | some stmt => exact stepStatement_mono ⟨w, cfg, heap, [], exceptions, scope, .running, sites, nextTVar, bindings⟩ f h hr stmt
+    simp only [step]
+    split
+    · exact .inr ⟨_, .cons h hr, rfl⟩
+    · cases f.body.code[f.pc - 1]? with
+      | none => right; cases errorResult (α := Unit) w "`body` expression must terminate in `return`. Use `block` instead." <;> exact ⟨_, .cons h hr, rfl⟩
+      | some stmt => exact stepStatement_mono ⟨w, cfg, heap, [], exceptions, scope, .running, muladds, nextTVar, bindings⟩ f h hr stmt
   | call f args =>
     right
     have hsites := hf.sites
@@ -314,27 +365,26 @@ theorem step_mono {s t : State} (h : StateLe s t) : Undef (step s) ∨ StateLe (
     split
     all_goals try (rename_i heq; cases heq)
     all_goals try (exact ⟨_, hf, rfl⟩)
+    all_goals try (exact stepWorldCall_mono hf _ _ _)
+    all_goals try (exact stepModify_mono f h hr w cfg heap exceptions scope _ muladds nextTVar bindings _ _)
+    all_goals try (exact stepGlobal_mono hf _ _)
     all_goals try contradiction
-    case h_9.refl iterate f args =>
+    case h_11.refl iterate f args =>
       cases splitApply w heap cfg args with
       | ok r =>
         obtain ⟨xs, rest⟩ := r
         cases rest with
         | none => exact ⟨_, hf, rfl⟩
         | some r =>
-          cases hf with
-          | nil => exact failed .nil _
-          | cons h hr =>
-            cases hp : tupleVal w heap xs with
-            | ok pre => simp only [hp]; exact ⟨_, .same _ (.cons h hr), rfl⟩
-            | _ => simp only [hp]; exact failed (.cons h hr) _
+          cases hp : tupleVal w heap xs with
+          | ok pre => simp only [hp]; exact ⟨_, .same _ (.cons h hr), rfl⟩
+          | _ => simp only [hp]; exact failed (.cons h hr) _
       | _ => exact failed hf _
-    case h_12.refl =>
-      simp only [hsites]
-      generalize sites.contains _ = c
-      generalize (_ != Builtin.muladd_float) = d
-      cases c <;> cases d <;> simp only [Bool.or_false, Bool.or_true, Bool.false_eq_true, ↓reduceIte] <;>
-        (generalize builtin w heap cfg _ _ _ = r
+    case h_22.refl =>
+      simp only [State.site, hsites]
+      generalize (_ == Builtin.muladd_float) = c
+      cases c <;> simp only [Bool.false_eq_true, ↓reduceIte] <;>
+        (generalize builtin w heap cfg _ _ _ _ = r
          cases r with
          | ok a => cases a <;> exact ⟨_, hf, rfl⟩
          | _ => exact ⟨_, hf, rfl⟩)
@@ -346,28 +396,58 @@ theorem step_mono {s t : State} (h : StateLe s t) : Undef (step s) ∨ StateLe (
         | exact failed hf _
         | (exfalso; simp_all; done)
 
+/-- Once the frames above `rest` are gone, both states are equal, and stay so. -/
+theorem step_mono {rest : List Frame} {s t : State} (h : StateAbove rest s t) :
+    Undef (step s) ∨ t = s ∨ StateAbove rest (step s) (step t) := by
+  obtain ⟨gs, hf, rfl⟩ := h
+  obtain ⟨w, cfg, heap, frames, exceptions, scope, control, muladds, nextTVar, bindings⟩ := s
+  cases hf with
+  | rest => exact .inr (.inl rfl)
+  | cons h hr => exact (step_top _ h hr w cfg heap exceptions scope control muladds nextTVar bindings).imp_right .inr
+
 /-! ## Whole runs -/
 
 theorem run_undef {s : State} (h : Undef s) (n : Nat) : Undef (run n s) := by
   rw [run_finished n s _ h]; exact h
 
-theorem run_mono {s t : State} (h : StateLe s t) (n : Nat) : Undef (run n s) ∨ StateLe (run n s) (run n t) := by
+theorem run_above {rest : List Frame} {s t : State} (h : StateAbove rest s t) (n : Nat) :
+    Undef (run n s) ∨ run n t = run n s ∨ StateAbove rest (run n s) (run n t) := by
   induction n generalizing s t with
-  | zero => exact .inr h
+  | zero => exact .inr (.inr h)
   | succ n ih =>
     have hc : t.control = s.control := by obtain ⟨gs, _, rfl⟩ := h; rfl
     cases hs : s.control with
-    | finished o => right; rw [run_finished _ s o hs, run_finished _ t o (hc.trans hs)]; exact h
+    | finished o => right; right; rw [run_finished _ s o hs, run_finished _ t o (hc.trans hs)]; exact h
     | _ =>
-      simp only [run, hs, hc]
-      rcases step_mono h with hu | hl
-      · exact .inl (run_undef hu n)
-      · exact ih hl
+      rcases step_mono h with hu | rfl | hl
+      · left; simp only [run, hs]; exact run_undef hu n
+      · exact .inr (.inl rfl)
+      · simp only [run, hs, hc]; exact ih hl
 
-theorem stateLe {w cfg heap} (f : Frame) (m : IdMap Val) {rest exceptions scope control sites nextTVar bindings}
+theorem run_mono {s t : State} (h : StateLe s t) (n : Nat) : Undef (run n s) ∨ StateLe (run n s) (run n t) := by
+  rcases run_above h n with h | h | h
+  · exact .inl h
+  · right; rw [h]; exact .refl _
+  · exact .inr h
+
+/-- A run that gets back to the frames `rest` does so with extra SSA values too, and to the same state. -/
+theorem run_back {s t : State} {n : Nat} (h : StateAbove (run n s).frames s t) (hc : ∀ o, (run n s).control ≠ .finished o) :
+    run n t = run n s := by
+  rcases run_above h n with hu | h | ⟨gs, hf, ht⟩
+  · exact absurd hu (hc _)
+  · exact h
+  · rw [ht, hf.eq_rest]
+
+theorem stateAbove {w cfg heap} (f : Frame) (m : IdMap Val) {rest exceptions scope control muladds nextTVar bindings}
     (h : SsaLe f.ssa m) :
-    StateLe ⟨w, cfg, heap, f :: rest, exceptions, scope, control, sites, nextTVar, bindings⟩
-      ⟨w, cfg, heap, { f with ssa := m } :: rest, exceptions, scope, control, sites, nextTVar, bindings⟩ :=
+    StateAbove rest ⟨w, cfg, heap, f :: rest, exceptions, scope, control, muladds, nextTVar, bindings⟩
+      ⟨w, cfg, heap, { f with ssa := m } :: rest, exceptions, scope, control, muladds, nextTVar, bindings⟩ :=
+  ⟨_, .cons h .rest, rfl⟩
+
+theorem stateLe {w cfg heap} (f : Frame) (m : IdMap Val) {rest exceptions scope control muladds nextTVar bindings}
+    (h : SsaLe f.ssa m) :
+    StateLe ⟨w, cfg, heap, f :: rest, exceptions, scope, control, muladds, nextTVar, bindings⟩
+      ⟨w, cfg, heap, { f with ssa := m } :: rest, exceptions, scope, control, muladds, nextTVar, bindings⟩ :=
   ⟨_, .cons h (.refl _), rfl⟩
 
 end J2L.Import

@@ -30,12 +30,27 @@ def splatCode (w : World) (iterate f pre x : Val) (rest : List Val) : CodeInfo :
     .ret (.ssa 12)]
   { code := IdMap.ofList code, inbounds := #[], slotNames := #[0, 0], propagateInbounds := false }
 
+/-- Short fixed lowered code shared by `modifyfield!`, `memoryrefmodify!`,
+`modifyglobal!` and `atomic_pointermodify`, whichever `form` is: call `op(old, rhs)`,
+store the new value and build `Pair{ft, ft}(old, new)`. Slots hold `op`, `old`, `rhs`
+and the `n` values of `ModifyPlan.place`. -/
+def modifyCode (form : Builtin) (n : Nat) (pairTy : JType) : CodeInfo :=
+  let place := (List.range n).map fun i => Arg.slot (4 + i)
+  let code : List Stmt := [
+    .eval (.call (.slot 1) [.slot 2, .slot 3]),
+    .eval (.call (.lit (.builtin .modifyStore)) (.lit (.builtin form) :: .slot 2 :: .ssa 1 :: place)),
+    .eval (.new_ (.lit (.type_ pairTy)) [.slot 2, .ssa 1]),
+    .ret (.ssa 3)]
+  { code := IdMap.ofList code, inbounds := #[], slotNames := #[], propagateInbounds := false }
+
 /-- Where a frame's code comes from: the method's lowered body, the staged code at
-index `k` of a `@generated` method, or splatting code (`splatCode`). -/
+index `k` of a `@generated` method, splatting code (`splatCode`), or modify code
+(`modifyCode`). -/
 inductive FrameCode where
   | method
   | staged (k : Nat)
   | splat (iterate f pre x : Val) (rest : List Val)
+  | modify (form : Builtin) (n : Nat) (pairTy : JType)
   deriving Inhabited
 
 /-- The code a frame of method `method` runs. -/
@@ -43,6 +58,7 @@ def frameCode (w : World) (method : Nat) : FrameCode -> Option CodeInfo
   | .method => (w.methods[method]?).bind (·.body)
   | .staged k => (w.methods[method]?).bind fun m => (m.staged[k]?).map (·.2)
   | .splat iterate f pre x rest => some (splatCode w iterate f pre x rest)
+  | .modify form n pairTy => some (modifyCode form n pairTy)
 
 structure Frame where
   method : Nat
@@ -72,13 +88,15 @@ structure State where
   exceptions : List Val := []
   scope : Val
   control : Control
-  /-- The `muladd` call sites (`Config.fusedMuladd`) the run consulted, in first-use
-  order, so a check can try the other choices. -/
-  muladdSites : List (List (Nat × Nat)) := []
+  /-- How many `muladd`s ran so far (`Config.fusedMuladd`). -/
+  muladds : Nat := 0
   /-- The id the next TypeVar the run creates gets (`World.nextTVar` at the start). -/
   nextTVar : Nat
   /-- The binding objects this run created (`cFunction`): global id and heap address. -/
   bindings : List (Nat × Nat) := []
+
+/-- Where a state is: the method id and program counter of each frame, innermost first. -/
+def State.site (s : State) : List (Nat × Nat) := s.frames.map fun fr => (fr.method, fr.pc)
 
 /-- src/interpreter.c:eval_value. Julia's slots and SSA operands are one-based. -/
 def evalArg (w : World) (fr : Frame) : Arg → Result Val
@@ -107,11 +125,6 @@ def Frame.store (fr : Frame) (v : Val) : Frame :=
       | none => fr.slots
     pc := fr.pc+1
     resultSlot := none }
-
-/-- src/gf.c:jl_method_error. World age and the argument tuple are Julia values. -/
-def methodError (w : World) (heap : Heap) (f : Val) (args : List Val) : Result α := do
-  let tup ← tupleVal w heap args
-  raise w w.wk.methodError [f,tup,uintVal w w.age]
 
 /-- src/gf.c:jl_method_table_for. Constructor buckets also include generic Type methods. -/
 def typeHead (w : World) : JType → Option Nat
@@ -174,6 +187,7 @@ jl_gf_invoke_by_method. The arguments must be an instance of `T`; the method is 
 most specific one for `Tuple{typeof(f), T...}`, and its static parameters come from the
 actual argument types. No such method throws `MethodError(f, T, world)`. -/
 def invokeDispatch (w : World) (heap : Heap) (f T : Val) (args : List Val) : Result (Nat × List Val) := do
+  if containsAddress T then return ← .gap addressChoiceGap
   let tt ← match T with
     | .type_ t => pure t
     | _ => .gap "invoke with a Method or CodeInstance"
@@ -265,29 +279,18 @@ def iterateFrame (w : World) (method : Nat) (iterate f pre x : Val) (rest : List
     slots := .empty
     staticParams := #[] }
 
-/-- src/datatype.c:jl_new_structv. Uninitialized inline bits storage is zeroed;
-an uninitialized reference remains undefined. Union tag layouts need metadata. -/
-def zeroField (fuel : Nat) (w : World) (t : JType) : Result (Option Val) := do
-  match fuel with
-  | 0 => .gap "zero field-layout depth exhausted"
-  | fuel+1 =>
-    match t with
-    | .union _ => return ← .gap "uninitialized union field layout"
-    | _ => pure ()
-    match primitiveWidth w t with
-    | some bits => pure (some (.bits t bits 0))
-    | none =>
-      if !(← isBitsType fuel w t) then return none
-      let fields ← fieldTypes w t
-      let zeroed ← fields.mapM (zeroField fuel w)
-      let values ← zeroed.mapM (fun v => match v with
-        | some v => Result.ok v
-        | none => .gap "undefined reference inside an isbits field")
-      pure (some (.struct_ t values))
+/-- A frame running `modifyCode`; it keeps the calling method's id. -/
+def modifyFrame (method : Nat) (p : ModifyPlan) : Frame :=
+  { method
+    body := modifyCode p.form p.place.length p.pairTy
+    code := .modify p.form p.place.length p.pairTy
+    ssa := .empty
+    slots := IdMap.ofList (p.op :: p.old :: p.rhs :: p.place)
+    staticParams := #[] }
 
 /-- src/datatype.c:jl_new_structv. Check arity and every initialized field type
 before allocating, preserving heap aliases for mutable instances. -/
-def newStruct (w : World) (heap : Heap) (ty : Val) (args : List Val) : Result (Val × Heap) := do
+def newStruct (w : World) (heap : Heap) (cfg : Config) (ty : Val) (args : List Val) : Result (Val × Heap) := do
   let t ← match ty with | .type_ t => pure t | _ => typeError w "new" (.dt w.wk.dataType []) ty
   let n ← match t with | .dt n _ => pure n | _ => typeError w "new" (.dt w.wk.dataType []) ty
   let d ← match w.typenames[n]? with | some d => pure d | none => .gap "missing allocation type"
@@ -300,14 +303,17 @@ def newStruct (w : World) (heap : Heap) (ty : Val) (args : List Val) : Result (V
     return ← errorResult w "invalid struct allocation"
   let _ ← (args.zip fs).mapM (fun (v,ft) => do
     if ← isa w heap v ft then pure () else typeError w "new" ft v)
-  let trailing ← (fs.drop args.length).mapM (zeroField (relationFuel w) w)
+  let unset := (fs.drop args.length).zipIdx args.length
   match d.kind with
   | .struct_ true =>
-    let fields := (args.map some ++ trailing).toArray
+    -- Immutable composites carry their fields by value. Only a heap store
+    -- needs to rule out symbolic words hidden inside those fields.
+    if containAddresses args then return ← .gap addressChoiceGap
+    let fields := (args.map some ++ unset.map fun _ => none).toArray
     pure (.obj heap.size,heap.push { ty := t, fields := fields })
   | .struct_ false =>
-    -- Fields `new` leaves out are zeroed when stored inline and NULL references
-    -- otherwise; a struct value holds its defined prefix (`definedPrefix`).
+    -- A struct value holds its defined prefix (`definedPrefix`).
+    let trailing ← unset.mapM fun (ft, k) => uninitializedField (relationFuel w) w cfg heap.size k ft
     match definedPrefix trailing with
     | some fields => pure (.struct_ t (args ++ fields),heap)
     | none => .gap "undefined reference field before a defined field"
@@ -318,7 +324,7 @@ def evalRhs (s : State) (fr : Frame) : Rhs → Result BuiltinAction
   | .arg a => do pure (.value (← evalArg s.world fr a) s.heap)
   | .call f as => do pure (.call (← evalArg s.world fr f) (← as.mapM (evalArg s.world fr)) s.heap)
   | .new_ t as => do
-    let (v,h) ← newStruct s.world s.heap (← evalArg s.world fr t) (← as.mapM (evalArg s.world fr))
+    let (v,h) ← newStruct s.world s.heap s.config (← evalArg s.world fr t) (← as.mapM (evalArg s.world fr))
     pure (.value v h)
   | .splatnew t a => do
     let ty ← evalArg s.world fr t
@@ -326,7 +332,7 @@ def evalRhs (s : State) (fr : Frame) : Rhs → Result BuiltinAction
     let fields ← match v with
       | .struct_ (.dt n _) fs => if n == s.world.wk.tuple then pure fs else typeError s.world "new" (.dt s.world.wk.tuple []) v
       | _ => typeError s.world "new" (.dt s.world.wk.tuple []) v
-    let (v,h) ← newStruct s.world s.heap ty fields
+    let (v,h) ← newStruct s.world s.heap s.config ty fields
     pure (.value v h)
   | .staticParam i => do
     match fr.staticParams[i-1]? with
@@ -343,7 +349,10 @@ def evalRhs (s : State) (fr : Frame) : Rhs → Result BuiltinAction
     | some _ => if i == 0 then .gap "zero static-parameter index" else .ok (.value (boolVal s.world true) s.heap)
     | none => errorResult s.world "could not determine static parameter value"
   | .isdefinedGlobal g => match s.world.globals[g]? with
-    | some d => if d.value.isSome then .ok (.value (boolVal s.world true) s.heap) else .gap "unexported global definedness"
+    | some d =>
+      if d.value.isSome || (writtenGlobal? s.world s.heap s.bindings g).isSome then
+        .ok (.value (boolVal s.world true) s.heap)
+      else .gap "unexported global definedness"
     | none => .gap "missing global definedness"
   | .boundscheck _ => .ok (.value (boolVal s.world (!s.config.elideBounds)) s.heap)
   | .gcPreserveBegin _ | .gcPreserveEnd _ => .ok (.value (nothingVal s.world) s.heap)
@@ -351,7 +360,9 @@ def evalRhs (s : State) (fr : Frame) : Rhs → Result BuiltinAction
     let (v,h,b) ← cFunctionWithIdSet s.world s.heap s.bindings s.config name (foreignReturnType s.world fr ret) (← as.mapM (evalArg s.world fr))
     pure (.foreign v h b)
   | .copyast a => do
-    let (v,h) ← copyAst s.world s.config (s.heap.size + 1) s.heap (← evalArg s.world fr a)
+    let arg ← evalArg s.world fr a
+    if containsAddress arg then return ← .gap addressChoiceGap
+    let (v,h) ← copyAst s.world s.config (s.heap.size + 1) s.heap arg
     pure (.value v h)
   | .other head => .gap ("lowered expression: " ++ head)
 
@@ -371,6 +382,59 @@ def completeAction (s : State) (a : BuiltinAction) : State :=
   | .call f as h => { s with heap := h, control := .call f as }
   | .foreign v h b => { s with heap := h, bindings := b, control := .returning v }
 
+/-- Go on from `s` with the result of a statement. -/
+def State.complete (s : State) (r : Result BuiltinAction) : State :=
+  match r with
+  | .ok a => completeAction s a
+  | .thrown e => s.throw e
+  | .gap m => { s with control := .finished (.gap m) }
+  | .ub m => { s with control := .finished (.ub m) }
+
+def stepWorldCall (s : State) (world f : Val) (args : List Val) : State :=
+  match world with
+  | .bits (.dt n []) 64 b =>
+    if n != s.world.wk.uint64 then s.failure (typeError (α := Unit) s.world "invoke_in_world" (.dt s.world.wk.uint64 []) world)
+    else if b.toNat < s.world.age then s.failure (Result.gap "invoke_in_world in an older world" : Result Unit)
+    else { s with control := .call f args }
+  | _ => s.failure (if containsAddress world then .gap addressChoiceGap else
+      typeError (α := Unit) s.world "invoke_in_world" (.dt s.world.wk.uint64 []) world)
+
+def stepModify (s : State) (op : Builtin) (args : List Val) : State :=
+  let plan : Result ModifyPlan :=
+    if containAddresses args then .gap addressChoiceGap
+    else match op, args with
+      | .«modifyfield!», [v, k, f, x] => prepModifyField s.world s.heap s.bindings s.config v k f x
+      | .«modifyfield!», [v, k, f, x, o] => prepModifyField s.world s.heap s.bindings s.config v k f x (some o)
+      | .«memoryrefmodify!», [r, f, x, o, b] => prepMemoryRefModify s.world s.heap s.bindings s.config r f x o b
+      | .«modifyglobal!», [m, k, f, x] => prepModifyGlobal s.world s.heap s.bindings s.config m k f x
+      | .«modifyglobal!», [m, k, f, x, o] => prepModifyGlobal s.world s.heap s.bindings s.config m k f x (some o)
+      | .atomic_pointermodify, [p, f, x, o] => prepAtomicPointerModify s.world s.heap s.bindings s.config p f x o
+      | _, _ => .gap ("unmodelled intrinsic or arity: " ++ op.name)
+  match plan with
+  | .ok p =>
+    let caller := (s.frames.head?.map (·.method)).getD 0
+    { s with heap := p.heap, bindings := p.bindings, frames := modifyFrame caller p :: s.frames, control := .running }
+  | r => s.failure r
+
+def stepGlobal (s : State) (op : Builtin) (args : List Val) : State :=
+  let res : Result (BuiltinAction × List (Nat × Nat)) :=
+    if containAddresses args then .gap addressChoiceGap
+    else match op, args with
+      | .«setglobal!», [m, k, x] => do pure (← setGlobal s.world s.heap s.bindings s.config m k x, s.bindings)
+      | .«setglobal!», [m, k, x, o] => do pure (← setGlobal s.world s.heap s.bindings s.config m k x (some o), s.bindings)
+      | .«swapglobal!», [m, k, x] => swapGlobal s.world s.heap s.bindings s.config m k x
+      | .«swapglobal!», [m, k, x, o] => swapGlobal s.world s.heap s.bindings s.config m k x (some o)
+      | .«replaceglobal!», [m, k, e, x] => do pure (← replaceGlobal s.world s.heap s.bindings s.config m k e x, s.bindings)
+      | .«replaceglobal!», [m, k, e, x, o] => do pure (← replaceGlobal s.world s.heap s.bindings s.config m k e x (some o), s.bindings)
+      | .«replaceglobal!», [m, k, e, x, o, f] => do pure (← replaceGlobal s.world s.heap s.bindings s.config m k e x (some o) (some f), s.bindings)
+      | .«setglobalonce!», [m, k, x] => do pure (← setGlobalOnce s.world s.heap s.bindings s.config m k x, s.bindings)
+      | .«setglobalonce!», [m, k, x, o] => do pure (← setGlobalOnce s.world s.heap s.bindings s.config m k x (some o), s.bindings)
+      | .«setglobalonce!», [m, k, x, o, f] => do pure (← setGlobalOnce s.world s.heap s.bindings s.config m k x (some o) (some f), s.bindings)
+      | _, _ => .gap ("unmodelled intrinsic or arity: " ++ op.name)
+  match res with
+  | .ok (a, b) => completeAction { s with bindings := b } a
+  | r => s.failure r
+
 /-- src/interpreter.c:eval_body. Enter saves the exception-stack height; leave
 restores handlers without erasing the exception stack, and pop_exception erases it. -/
 def stepStatement (s : State) (fr : Frame) (rest : List Frame) (stmt : Stmt) : State :=
@@ -379,9 +443,7 @@ def stepStatement (s : State) (fr : Frame) (rest : List Frame) (stmt : Stmt) : S
   let evaluate := fun slot rhs =>
     let fr := { fr with resultSlot := slot }
     let s := { s with frames := fr::rest }
-    match evalRhs s fr rhs with
-    | .ok a => completeAction s a
-    | r => s.failure r
+    s.complete (evalRhs s fr rhs)
   match stmt with
   | .eval rhs => evaluate none rhs
   | .assign i rhs => evaluate (some i) rhs
@@ -415,13 +477,18 @@ def stepStatement (s : State) (fr : Frame) (rest : List Frame) (stmt : Stmt) : S
     | r => s.failure r
   | .nop => advance fr
 
+/-- An internal return can pass a pointer-derived integer to another frame.
+A final result must also determine its numeric value. -/
+def observedReturn (v : Val) : Outcome :=
+  if containsAddress v then .gap addressChoiceGap else .returned v
+
 /-- src/interpreter.c:eval_body, jl_fptr_interpret_call. Each call, return,
 statement and handler unwind is a machine step, with an explicit frame stack. -/
 def step (s : State) : State :=
   match s.control with
   | .finished _ => s
   | .returning v => match s.frames with
-    | [] => { s with control := .finished (.returned v) }
+    | [] => { s with control := .finished (observedReturn v) }
     | fr::rest => { s with frames := fr.store v::rest, control := .running }
   | .unwinding e => match s.frames with
     | [] => { s with control := .finished (.threw e) }
@@ -436,15 +503,12 @@ def step (s : State) : State :=
   -- code cannot define methods, so that is the newest world.
   | .call (.builtin .invokelatest) (f :: args) | .call (.builtin ._call_latest) (f :: args) =>
     { s with control := .call f args }
-  -- src/builtins.c:jl_f_invoke_in_world: a call in the given world, capped at the
-  -- newest one. Only the recorded (newest) world's method table is exported.
-  | .call (.builtin .invoke_in_world) (world :: f :: args) =>
-    match world with
-    | .bits (.dt n []) 64 b =>
-      if n != s.world.wk.uint64 then s.failure (typeError (α := Unit) s.world "invoke_in_world" (.dt s.world.wk.uint64 []) world)
-      else if b.toNat < s.world.age then s.failure (Result.gap "invoke_in_world in an older world" : Result Unit)
-      else { s with control := .call f args }
-    | _ => s.failure (typeError (α := Unit) s.world "invoke_in_world" (.dt s.world.wk.uint64 []) world)
+  -- src/builtins.c:jl_f_invoke_in_world, jl_f__call_in_world_total; base/boot.jl:_call_in_world:
+  -- a call in the given world, capped at the newest one. Only the recorded world's table is exported.
+  | .call (.builtin .invoke_in_world) (world :: f :: args)
+  | .call (.builtin ._call_in_world) (world :: f :: args)
+  | .call (.builtin ._call_in_world_total) (world :: f :: args) =>
+    stepWorldCall s world f args
   -- src/builtins.c:jl_f_applicable: whether dispatch in the current world finds a unique
   -- most specific method; an ambiguous call is not applicable.
   | .call (.builtin .applicable) (f :: args) =>
@@ -473,12 +537,18 @@ def step (s : State) : State :=
       | .ok fr => { s with frames := fr::s.frames, control := .running }
       | r => s.failure r
     | r => s.failure r
+  | .call (.builtin .«modifyfield!») args => stepModify s .«modifyfield!» args
+  | .call (.builtin .«memoryrefmodify!») args => stepModify s .«memoryrefmodify!» args
+  | .call (.builtin .«modifyglobal!») args => stepModify s .«modifyglobal!» args
+  | .call (.builtin .atomic_pointermodify) args => stepModify s .atomic_pointermodify args
+  | .call (.builtin .«setglobal!») args => stepGlobal s .«setglobal!» args
+  | .call (.builtin .«swapglobal!») args => stepGlobal s .«swapglobal!» args
+  | .call (.builtin .«replaceglobal!») args => stepGlobal s .«replaceglobal!» args
+  | .call (.builtin .«setglobalonce!») args => stepGlobal s .«setglobalonce!» args
   | .call (.builtin op) args =>
-    -- Only `muladd` reads its site, so other builtins skip building it.
-    let site := if op == .muladd_float then s.frames.map fun fr => (fr.method, fr.pc) else []
-    let s := if op != .muladd_float || s.muladdSites.contains site then s
-      else { s with muladdSites := s.muladdSites ++ [site] }
-    match builtin s.world s.heap s.config op args site with
+    let fuse := if op == .muladd_float then s.config.fusedMuladd.map (· s.muladds s.site) else none
+    let s := if op == .muladd_float then { s with muladds := s.muladds + 1 } else s
+    match builtin s.world s.heap s.config op args fuse s.bindings with
     | .ok a => completeAction s a
     | r => s.failure r
   | .call f args =>

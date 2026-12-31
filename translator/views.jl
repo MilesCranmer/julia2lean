@@ -1,217 +1,367 @@
 using TOML
 
-# `nothing` leaves that part of a Nullable unconstrained. A child index
-# denotes a binder, with zero reserved for self.
-struct ViewSlot
-    null::Union{Nothing, Bool}
-    child::Union{Nothing, Int}
+# The right-hand side of a view's line, checked against Julia's types.
+abstract type Pattern end
+"""`_` or an omitted field: any value of the declared type."""
+struct Free <: Pattern
+    type::Type
 end
-
-isviewslot(S, t) = isconcretetype(S) && nameof(S) === :Nullable && !ismutabletype(S) &&
-                   fieldtypes(S) == (Bool, t)
-
-const ViewField = Union{Bool, UInt8, Int, Vector{ViewSlot}}
-struct TreeCase
-    types::Vector{DataType}
-    fields::Dict{Symbol, ViewField}
+"""A number, a Boolean or `nothing`."""
+struct Literal <: Pattern
+    value::Any
 end
-
-struct TreeView
-    name::String
+"""The argument of the Lean constructor with this index."""
+struct Binder <: Pattern
+    index::Int
+    type::Type
+end
+"""The object that the line describes."""
+struct Self <: Pattern end
+"""A struct or a tuple with all its fields in order."""
+struct Composite <: Pattern
     type::DataType
-    nullable::Union{Nothing, DataType}
-    cases::Vector{TreeCase}
+    fields::Vector{Pattern}
 end
 
-const VIEWS = Dict{DataType, TreeView}()
+struct ViewCase
+    name::String
+    args::Vector{String}
+    types::Vector{Type}
+    pattern::Pattern
+end
+
+struct View
+    name::String
+    type::Type
+    cases::Vector{ViewCase}
+end
+
+const VIEWS = Dict{Type, View}()
 
 leanarg(t) = haskey(VIEWS, t) ? VIEWS[t].name : t === Float64 ? "Float" : string(t)
-canview(t) = t isa DataType && isconcretetype(t) && ismutabletype(t) && isstructtype(t) && parentmodule(t) !== Core
 
-function layout(e, t)
-    v = VIEWS[t]
-    (; name=v.name, type=J2LTranslator.jtype(e, t), fields=string.(fieldnames(t)),
-       nullable=isnothing(v.nullable) ? "" : J2LTranslator.jtype(e, v.nullable))
+"""Can a `julia_view` describe values of type `t`?"""
+function canview(t)
+    t isa Union && return all(u -> u === Nothing || canview(u), Base.uniontypes(t))
+    t isa DataType && t !== Any && parentmodule(t) !== Core &&
+        (isabstracttype(t) ? parentmodule(t) !== Base : isconcretetype(t) && isstructtype(t))
 end
 
-# Resolve only names and type parameters, never calls or other Julia expressions.
-function viewtype(text)
-    bad() = fail("cannot resolve julia_view type `$text`: expected a Julia type name in the imported file")
+valuetype(p::Literal) = typeof(p.value)
+valuetype(p::Union{Binder, Composite}) = p.type
+
+"""The types of the values that the views describe for a parameter of type `t`, if any do. `nothing`
+has many other uses."""
+function viewedtypes(t)
+    t <: Nothing && return nothing
+    types = Type[valuetype(c.pattern) for v in values(VIEWS) if t <: v.type for c in v.cases]
+    isempty(types) ? nothing : unique!(filter!(u -> u <: t, types))
+end
+
+listed(names) = join(("`$n`" for n in names), ", ")
+plural(n, word) = "$n $word" * (n == 1 ? "" : "s")
+openparameters(t) = t isa UnionAll ? [t.var.name; openparameters(t.body)] : Symbol[]
+
+"""The type that `text` names in one of `modules`. Resolves only names and type parameters, never
+calls or other Julia expressions."""
+function namedtype(text, modules, bad)
+    unknown() = bad("cannot find the Julia type `$text` in the imported file")
     function lookup(x)
         x isa Int && return x
         if Meta.isexpr(x, :curly)
-            args = map(lookup, x.args)
-            first(args) isa UnionAll || bad()
-            return Core.apply_type(args...)
+            f, params... = map(lookup, x.args)
+            f === Union || f isa UnionAll || unknown()
+            return try Core.apply_type(f, params...) catch; bad("`$text` is not a Julia type") end
         end
-        mod, name = if x isa Symbol
-            Main, x
-        elseif Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode
-            lookup(first(x.args)), x.args[2].value
-        else
-            bad()
+        path = Symbol[]
+        while Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode
+            pushfirst!(path, x.args[2].value)
+            x = x.args[1]
         end
-        name isa Symbol && Base.isidentifier(name) && mod isa Module && isdefined(mod, name) || bad()
-        getglobal(mod, name)
+        x isa Symbol && all(Base.isidentifier, path) || unknown()
+        i = findfirst(m -> isdefined(m, x), modules)
+        i === nothing && unknown()
+        foldl(path; init=getglobal(modules[i], x)) do m, name
+            m isa Module && isdefined(m, name) || unknown()
+            getglobal(m, name)
+        end
     end
     t = lookup(Meta.parse(text; raise=false))
-    canview(t) || fail("unsupported julia_view type `$text`: expected a concrete mutable struct")
-    for (i, key) in enumerate(fieldnames(t))
-        (isconst(t, key) || Base.isfieldatomic(t, i)) && fail("julia_view `$text`: unsupported const or atomic field `$key`")
-    end
+    t isa Type ? t : unknown()
+end
+
+closetype(t, text, bad) = t isa UnionAll ?
+    bad("the type parameter $(listed(openparameters(t))) of $(nameof(t)) is left open in `$text`. " *
+        "Write every parameter, as in `$(nameof(t)){$(join(Base.unwrap_unionall(t).parameters, ", "))}`") : t
+
+function viewtype(text)
+    bad(message) = fail("julia_view for \"$text\": $message")
+    t = closetype(namedtype(text, [Main], bad), text, bad)
+    canview(t) || bad("expected a struct type, a union of struct types and Nothing, or an abstract type of your own")
     t
 end
+
+"""The struct type that `text(...)` stands for as a value of type `F`. The result is not a subtype of `F` if
+it does not fit."""
+function structtype(text, F, modules, bad)
+    named = [t for t in Base.uniontypes(F) if t isa DataType && string(nameof(t)) == text]
+    t = length(named) == 1 ? only(named) : namedtype(text, modules, bad)
+    if t isa UnionAll
+        # The declared type can determine the parameters.
+        s = typeintersect(t, F)
+        s === Union{} && return t
+        t = closetype(s, text, bad)
+    end
+    isabstracttype(t) && bad("`$text` is an abstract type. Name one of its subtypes")
+    isconcretetype(t) && isstructtype(t) || bad("`$text` is not a struct type")
+    t
+end
+
+"""The number that a literal stands for as a value of type `F`, if there is one."""
+function literal(text, F)
+    isint = !occursin(r"[.eE]", text)
+    default = isint ? Int64 : Float64
+    fits = [t for t in SUPPORTED if t <: F && t !== Bool && (isint || t <: AbstractFloat)]
+    t = default in fits ? default : length(fits) == 1 ? only(fits) : return nothing
+    t <: AbstractFloat && return parse(t, text)
+    n = parse(BigInt, text)
+    typemin(t) <= n <= typemax(t) ? t(n) : nothing
+end
+
+"""Is a field of type `F` always set? Julia stores such data in place, and an unset field is a reference."""
+alwaysset(F) = isbitstype(F) || Base.isbitsunion(F)
+
+"""The first field that can be unset in a value of the immutable type `t`, if the view leaves the fields
+`open`, and `nothing` if there is none. `new` sets the first fields, as many as it gets."""
+function firstunset(t, open)
+    set = max(Base.datatype_min_ninitialized(t), something(findlast(i -> !open[i] && !alwaysset(fieldtype(t, i)), eachindex(open)), 0))
+    findfirst(i -> i > set && !alwaysset(fieldtype(t, i)), eachindex(open))
+end
+firstunset(p::Composite) = ismutabletype(p.type) ? nothing : firstunset(p.type, [q isa Free for q in p.fields])
+
+function readcase(c, view, V, types)
+    name = c["name"]
+    bad(message) = fail("julia_view $view.$name: $message")
+    args = c["args"]
+    length(args) == length(c["types"]) && allunique(args) && all(Base.isidentifier, args) ||
+        bad("expected a distinct, typed name for each argument")
+    ts = Type[get(() -> bad("unsupported argument type `$u`"), types, u) for u in c["types"]]
+    used = falses(length(args))
+    function read(x, F, place, modules, outer)
+        inside(t, what) = t <: F || bad("$what is a value of type $t, but $place has type $F")
+        composite(t, values) = begin
+            n = fieldcount(t)
+            names = t <: Tuple ? "" : " ($(join(fieldnames(t), ", ")))"
+            length(values) == n || bad("$t has $(plural(n, "field"))$names, but this line gives $(plural(length(values), "value"))")
+            where = unique([modules; parentmodule(t)])
+            self = outer === nothing ? t : outer
+            p = Composite(t, [read(v, fieldtype(t, i), t <: Tuple ? "part $i of $place" : "field `$(fieldname(t, i))` of $t", where, self)
+                              for (i, v) in enumerate(values)])
+            unset = firstunset(p)
+            named = unset === nothing ? nothing : findnext(q -> !(q isa Free), p.fields, unset)
+            named === nothing || bad("field `$(fieldname(t, unset))` of $t can be unset, and the field `$(fieldname(t, named))` after it " *
+                                     "always has a value. Such an object is not modelled. Give `$(fieldname(t, unset))` a value too")
+            p
+        end
+        if x isa Bool
+            inside(Bool, "`$x`")
+            Literal(x)
+        elseif x == "_"
+            Free(F)
+        elseif x == "nothing"
+            inside(Nothing, "`nothing`")
+            Literal(nothing)
+        elseif x == "self"
+            outer === nothing && bad("`self` cannot be a whole line")
+            ismutabletype(outer) || bad("`self` has no meaning here: $outer is immutable, so there is no object to refer to")
+            inside(outer, "`self`")
+            Self()
+        elseif x isa String
+            i = findfirst(==(x), args)
+            i === nothing && bad("no argument is called `$x`")
+            used[i] && bad("the argument `$x` occurs twice")
+            used[i] = true
+            inside(ts[i], "the argument `$x`")
+            outer === nothing && ts[i] === V && bad("a line cannot be just `$x`, a value of the same view")
+            Binder(i, ts[i])
+        elseif haskey(x, "number")
+            v = literal(x["number"], F)
+            v === nothing && bad("`$(x["number"])` does not fit $place, which has type $F")
+            Literal(v)
+        elseif haskey(x, "type")
+            t = structtype(x["type"], F, modules, bad)
+            t <: F || bad(outer === nothing ? "$t is not one of the types in $F" : "$t does not fit $place, which has type $F")
+            outer !== nothing && ismutabletype(t) &&
+                bad("$t is mutable, and only immutable structs can stand inside a line. Write `_` for any value")
+            any(i -> Base.isfieldatomic(t, i), 1:fieldcount(t)) && bad("$t has an atomic field, which is not supported")
+            composite(t, x["values"])
+        else
+            n = length(x["values"])
+            t = typeintersect(NTuple{n, Any}, F)
+            t === Union{} && bad("a tuple of $(plural(n, "value")) does not fit $place, which has type $F")
+            parts = composite(t, x["values"]).fields
+            # A tuple's type has the types of its values, not the declared ones.
+            stored = [q isa Self ? outer : q isa Free ? q.type : valuetype(q) for q in parts]
+            i = findfirst(!isconcretetype, stored)
+            i === nothing || bad("part $i of $place can have several types, and so can the tuple. That is not supported")
+            Composite(Tuple{stored...}, parts)
+        end
+    end
+    pattern = if haskey(c, "value")
+        read(c["value"], V, "a value of the view $view", [Main], nothing)
+    else
+        if !isconcretetype(V)
+            t = first([[t for t in Base.uniontypes(V) if t !== Nothing && isconcretetype(t)]; V])
+            bad("`field = value` needs a view of one struct type. For $V, write all fields in order, as in `$t(...)`")
+        end
+        fields = c["fields"]
+        for f in keys(fields)
+            hasfield(V, Symbol(f)) || bad("no field `$f` in $V, which has the fields $(join(fieldnames(V), ", "))")
+        end
+        value = Dict("type" => string(nameof(V)), "values" => [get(fields, string(f), "_") for f in fieldnames(V)])
+        read(value, V, "a value of the view $view", [Main], nothing)
+    end
+    all(used) || bad("the argument `$(args[findfirst(!, used)])` does not occur in its value")
+    ViewCase(name, args, ts, pattern)
+end
+
+"""Can one Julia value match both patterns? They stand at the same place in two lines of `cases`,
+whose view has the type `V`. A value that refers to itself can match many lines, so a child
+overlaps with `self`. `asked` has the questions that this one is a part of: a value that answers one of them
+again would hold a smaller value that does too."""
+function overlap(p, q, V, cases, asked=())
+    any(((a, b),) -> a === p && b === q, asked) && return false
+    both(a, b) = overlap(a, b, V, cases, ((p, q), asked...))
+    p isa Free || q isa Free ? true :
+    p isa Binder && p.type === V ? (q isa Union{Self, Binder} && valuetypeis(q, V) || any(c -> both(c.pattern, q), cases)) :
+    q isa Binder && q.type === V ? both(q, p) :
+    p isa Self || q isa Self ? p isa Self && q isa Self :
+    p isa Literal && q isa Literal ? p.value === q.value :
+    p isa Composite && q isa Composite ?
+        p.type === q.type && all(((a, b),) -> both(a, b), zip(p.fields, q.fields)) :
+    valuetype(p) === valuetype(q)
+end
+valuetypeis(q, V) = q isa Self || q.type === V
 
 function readview(spec)
     name = spec["name"]
     all(Base.isidentifier, split(name, '.')) || fail("invalid julia_view name `$name`")
-    t = viewtype(spec["julia"])
-    types = Dict(leanarg(u) => u for u in SUPPORTED)
-    types[last(split(name, '.'))] = t
-    nullable = nothing
-    cases = TreeCase[]
-    for c in spec["cases"]
-        bad(msg) = fail("julia_view $name.$(c["name"]) for $t: $msg")
-        args = c["args"]
-        length(args) == length(c["types"]) && allunique(args) && all(Base.isidentifier, args) ||
-            bad("expected a distinct, typed name for each argument")
-        ts = DataType[haskey(types, u) ? types[u] : bad("unsupported argument type `$u`") for u in c["types"]]
-        count(==(t), ts) <= 2 || bad("at most two children are supported")
-        used = falses(length(args))
-        function binder(x, expected)
-            i = findfirst(==(x), args)
-            isnothing(i) && bad("no argument `$x`")
-            used[i] && bad("repeated argument `$x`")
-            ts[i] === expected || bad("argument `$x` needs $(leanarg(expected)), got $(c["types"][i])")
-            used[i] = true
-            i
-        end
-        fields = Dict{Symbol, ViewField}()
-        for (key, value) in c["fields"]
-            f = Symbol(key)
-            hasfield(t, f) || bad("no field `$key` on $t")
-            value == "_" && continue
-            F = fieldtype(t, f)
-            fields[f] = if value isa Bool
-                F === Bool || bad("field $key has type $F, expected Bool")
-                value
-            elseif value isa Integer
-                F === UInt8 || bad("field $key has type $F, expected UInt8")
-                UInt8(value)
-            elseif value isa Vector
-                slots = value
-                F <: Tuple && isconcretetype(F) && 1 <= length(slots) <= 2 && fieldcount(F) == length(slots) ||
-                    bad("field $key has type $F, got $(length(slots)) children slots")
-                slot = fieldtype(F, 1)
-                F === NTuple{length(slots),slot} && isviewslot(slot, t) && nullable in (nothing, slot) ||
-                    bad("field $key must be a tuple of child slots with fields (Bool, $t)")
-                nullable = slot
-                map(slots) do s
-                    if haskey(s, "ctor") && s["ctor"] != string(nameof(slot))
-                        bad("field $key needs $(nameof(slot)), got $(s["ctor"])")
-                    end
-                    child = get(s, "child", nothing)
-                    ViewSlot(get(s, "flag", nothing),
-                             isnothing(child) ? nothing : child == "self" ? 0 : binder(child, t))
-                end
-            else
-                F in SUPPORTED || bad("unsupported field $key of type $F")
-                binder(value, F)
-            end
-        end
-        all(used) || bad("argument $(args[findfirst(!, used)]) is missing from the fields")
-        push!(cases, TreeCase(ts, fields))
+    V = viewtype(spec["julia"])
+    types = Dict{String, Type}(leanarg(u) => u for u in SUPPORTED)
+    types[last(split(name, '.'))] = V
+    cases = [readcase(c, name, V, types) for c in spec["cases"]]
+    for (i, c) in enumerate(cases), d in cases[1:i-1]
+        overlap(d.pattern, c.pattern, V, cases) &&
+            fail("julia_view $name: the lines `$(d.name)` and `$(c.name)` overlap: one Julia value can match both. " *
+                 "Check the field names and values, or merge the lines")
     end
-    any(c -> !(t in c.types), cases) || fail("julia_view $name needs a case without children")
-    TreeView(name, t, nullable, cases)
+    any(c -> !(V in c.types), cases) || fail("julia_view $name needs a line without an argument of type `$name`")
+    View(name, V, cases)
 end
 
+# What Lean needs to state the predicate: `julia_layout` in ViewSyntax.lean reads it.
+
+"""Any value of type `t`, as far as its type determines how it is stored."""
+function describefree(e, t)
+    t in SUPPORTED && return (; kind="any", type=leanarg(t))
+    t === Nothing && return (; kind="nothing")
+    isconcretetype(t) && isstructtype(t) && (t <: Tuple || parentmodule(t) !== Core) || return (; kind="any", type="")
+    ismutabletype(t) && return (; kind="reference")
+    n = something(firstunset(t, trues(fieldcount(t))), fieldcount(t) + 1)
+    (; kind="struct", type=J2LTranslator.jtype(e, t), fields=[describefree(e, u) for u in fieldtypes(t)[1:n-1]], unset=n <= fieldcount(t))
+end
+
+describe(e, c, p::Free) = describefree(e, p.type)
+describe(e, c, ::Self) = (; kind="self")
+describe(e, c, p::Binder) = (; kind="argument", name=c.args[p.index])
+function describe(e, c, p::Literal)
+    x = p.value
+    x === nothing ? (; kind="nothing") : (; kind="number", type=leanarg(typeof(x)), value=argument(x))
+end
+function describe(e, c, p::Composite)
+    if !ismutabletype(p.type)
+        n = something(firstunset(p), length(p.fields) + 1)
+        return (; kind="struct", type=J2LTranslator.jtype(e, p.type), fields=[describe(e, c, q) for q in p.fields[1:n-1]], unset=n <= length(p.fields))
+    end
+    # A field of an object can also be uninitialized.
+    (; kind="object", type=J2LTranslator.jtype(e, p.type),
+       fields=[q isa Free ? (; kind="field") : describe(e, c, q) for q in p.fields])
+end
+describe(e, v::View) = (; name=v.name, cases=[(; name=c.name, value=describe(e, c, c.pattern)) for c in v.cases])
+
+# Sample values
+
+"""An object with the first fields `xs`, made without a constructor. The other fields are unset."""
 @generated rawstruct(::Type{T}, xs...) where T = Expr(:new, T, [:(xs[$i]) for i in eachindex(xs)]...)
 
-function construct(view, c, args, variant)
-    t = view.type
-    # As in Julia's base/deepcopy.jl, allocate before filling the fields. A null
-    # slot can point back to the parent even when it has no zero-argument constructor.
+"""A value of type `F` for a place that the view leaves open, or `missing`. Nothing may depend on it, so
+there are two: `variant` chooses. `object` is the object that the place belongs to, and `depth` counts the
+objects made for this place, one inside the other."""
+function spare(view, F, object, variant, depth=0)
+    F in SUPPORTED && return variant ? typemax(F) : zero(F)
+    F === Nothing && return nothing
+    F === String && return variant ? "unused" : ""
+    F === Symbol && return variant ? :unused : :_
+    F isa DataType && F <: Tuple && !Base.isvatuple(F) && return Tuple(known(view, spare(view, u, object, variant, depth), u) for u in fieldtypes(F))
+    isconcretetype(F) && isstructtype(F) && !ismutabletype(F) && return spareobject(view, F, object, variant, depth)
+    leaves = variant ? [construct(view, c, zero.(c.types), false) for c in view.cases if !(view.type in c.types)] : []
+    for x in (leaves..., object)
+        x !== nothing && x isa F && return x
+    end
+    (!variant || depth > 2) && Nothing <: F && return nothing
+    for u in (F isa Union ? Base.uniontypes(F) : [t for t in SUPPORTED if t <: F])
+        u === Nothing && continue
+        x = spare(view, u, object, variant, depth)
+        x === missing || return x
+    end
+    Nothing <: F && return nothing
+    if isconcretetype(F)
+        ours(parentmodule(F)) && isstructtype(F) && return spareobject(view, F, object, variant, depth)
+        return applicable(F) ? F() : missing
+    end
+    F === Function && return variant ? abs : identity
+    subtypes = isabstracttype(F) && ours(parentmodule(F)) ? leaftypes(F) : [typeintersect(S, F) for S in (String, Vector, Dict)]
+    for u in filter(isconcretetype, subtypes)
+        x = spare(view, u, object, variant, depth)
+        x === missing || return x
+    end
+    missing
+end
+
+"""An object of the user's type `F`, made without its constructors. Only a type that holds itself without end
+has none."""
+function spareobject(view, F, object, variant, depth)
+    depth > 8 && return missing
+    build(Composite(F, [Free(u) for u in fieldtypes(F)]), view, (), object, variant, depth + 1)
+end
+
+known(view, x, F) = x === missing ? fail("julia_view $(view.name): cannot make a value of type $F for an open place") : x
+
+build(p::Literal, view, args, object, variant, depth) = p.value
+build(p::Binder, view, args, object, variant, depth) = args[p.index]
+build(::Self, view, args, object, variant, depth) = object
+build(p::Free, view, args, object, variant, depth) = spare(view, p.type, object, variant, depth)
+function build(p::Composite, view, args, object, variant, depth)
+    t = p.type
+    if !ismutabletype(t)
+        n = something(variant ? nothing : firstunset(p), length(p.fields) + 1)
+        return rawstruct(t, (known(view, build(q, view, args, object, variant, depth), fieldtype(t, i)) for (i, q) in enumerate(p.fields[1:n-1]))...)
+    end
+    # As in Julia's base/deepcopy.jl, allocate before filling the fields: they can refer to the object.
     a = ccall(:jl_new_struct_uninit, Any, (Any,), t)
-    # A spare reference may point anywhere, including back to this node.
-    function spare()
-        variant || return a
-        leaf = first(c for c in view.cases if !(t in c.types))
-        construct(view, leaf, zero.(leaf.types), false)
-    end
-    function slot(S, s=ViewSlot(nothing, nothing))
-        null = something(s.null, !variant)
-        x = isnothing(s.child) ? spare() : s.child == 0 ? a : args[s.child]
-        rawstruct(S, null, x)
-    end
-    for (i, f) in enumerate(fieldnames(t))
-        v = get(c.fields, f, nothing)
-        if isnothing(v)
-            F = fieldtype(t, f)
-            # A compiled getfield can omit the undef check for fields all Julia
-            # constructors initialize. Never leave such a reference unassigned.
-            optional = i > Base.datatype_min_ninitialized(t)
-            if F in SUPPORTED
-                v = variant ? typemax(F) : zero(F)
-            elseif optional && !variant
-                continue
-            elseif isviewslot(F, t)
-                v = slot(F)
-            elseif F <: Tuple && isconcretetype(F) && all(u -> isviewslot(u, t), fieldtypes(F))
-                v = ntuple(i -> slot(fieldtype(F, i)), fieldcount(F))
-            elseif String <: F
-                v = variant ? "unused" : ""
-            elseif t <: F
-                v = spare()
-            elseif Nothing <: F
-                v = nothing
-            elseif optional
-                continue
-            else
-                fail("julia_view $(view.name): cannot initialize omitted field `$f` of type $F on $t")
-            end
-        elseif v isa Vector{ViewSlot}
-            v = Tuple(slot(view.nullable, s) for s in v)
-        elseif v isa Int
-            v = args[v]
-        end
-        setfield!(a, f, v)
+    for (i, q) in enumerate(p.fields)
+        # A compiled getfield can omit the undef check for fields all Julia constructors
+        # initialize. Never leave such a reference unassigned.
+        optional = q isa Free && i > Base.datatype_min_ninitialized(t) && !(q.type in SUPPORTED)
+        optional && !variant && continue
+        x = build(q, view, args, a, variant, depth)
+        x === missing && optional && continue
+        # Unlike setfield!, this also sets `const` fields.
+        ccall(:jl_set_nth_field, Cvoid, (Any, Csize_t, Any), a, i - 1, known(view, x, fieldtype(t, i)))
     end
     a
 end
-
-# Check the package independently of the functions being imported. Their answers
-# alone may not detect, for instance, a view that swaps the left and right child.
-function checknode(view)
-    t = view.type
-    nameof(Base.moduleroot(parentmodule(t))) === :DynamicExpressions || return
-    nameof(t) === :GraphNode && fail("julia_view $(view.name): GraphNode is not supported")
-    nameof(t) === :Node || return
-    fieldcount(fieldtype(t, :children)) == 2 || fail("julia_view $(view.name): expected two children slots on $t")
-    for c in view.cases
-        bad(field) = fail("julia_view $(view.name): $t constructor disagrees on $field")
-        degree = count(==(t), c.types)
-        payload = degree > 0 ? :op : haskey(c.fields, :val) ? :val : :feature
-        length(c.types) == degree + 1 && get(c.fields, payload, nothing) isa Int || bad(payload)
-        scalar = one(fieldtype(t, payload))
-        args = [u === t ? t(; val=zero(fieldtype(t, :val))) : scalar for u in c.types]
-        children = Tuple(x for x in args if x isa t)
-        a = construct(view, c, args, false)
-        b = payload === :val ? t(; val=scalar) : payload === :feature ? t(; feature=scalar) : t(; op=scalar, children)
-        for f in (:degree, payload, isempty(children) ? :constant : :children)
-            haskey(c.fields, f) && isdefined(b, f) || bad(f)
-            if f === :children
-                for (s, x, y) in zip(c.fields[f], getfield(a, f), getfield(b, f))
-                    isnothing(s.null) || x.null === y.null || bad(f)
-                    isnothing(s.child) || x.x === (y.x === b ? a : y.x) || bad(f)
-                end
-            else
-                getfield(a, f) === getfield(b, f) || bad(f)
-            end
-        end
-        length(c.fields) == 3 || bad("fields the constructor leaves unset")
-    end
-end
+construct(view, c, args, variant) = build(c.pattern, view, args, nothing, variant, 0)
 
 function loadviews(file)
     path = joinpath(dirname(dirname(file)), "views.toml")
@@ -223,19 +373,27 @@ function loadviews(file)
     end
 end
 
-struct TreeSample
-    view::TreeView
+"""A value of a view, as the Lean constructors in preorder: `tokens` has the index of each,
+followed by its arguments. With `variant`, equal nodes are one object, and what the view leaves
+open holds other values."""
+struct ViewSample
+    view::View
     tokens::String
     variant::Bool
 end
 
-argument(x::TreeSample) = x.tokens
-input(x) = x
+argument(x::ViewSample) = x.tokens
 
-function input(sample::TreeSample)
+"""The Julia arguments for a sample. The nodes that they share are in one table."""
+function materialize(sample)
+    nodes = IdDict{Any, Any}()
+    map(x -> x isa ViewSample ? input(x, nodes) : x, sample)
+end
+
+function input(sample::ViewSample, nodes=IdDict{Any, Any}())
     view = sample.view
     tokens = Iterators.Stateful(split(sample.tokens, ','))
-    next() = isempty(tokens) ? fail("incomplete $(view.name) tree input") : popfirst!(tokens)
+    next() = isempty(tokens) ? fail("incomplete $(view.name) input") : popfirst!(tokens)
     function node()
         index = parse(Int, next()) + 1
         checkbounds(Bool, view.cases, index) || fail("unknown $(view.name) constructor $(index-1)")
@@ -244,10 +402,12 @@ function input(sample::TreeSample)
             t === view.type && return node()
             t <: AbstractFloat ? reinterpret(t, parse(uinttype(t), next())) : parse(t, next())
         end
-        construct(view, c, args, sample.variant)
+        sample.variant || return construct(view, c, args, false)
+        # Two tuples are the same key when their parts are `===`.
+        get!(() -> construct(view, c, args, true), nodes, (view, index, args...))
     end
     root = node()
-    isempty(tokens) || fail("extra tokens in $(view.name) tree input")
+    isempty(tokens) || fail("extra tokens in $(view.name) input")
     root
 end
 
@@ -257,13 +417,15 @@ const CALL_TREES = Dict{Tuple{String, String}, Any}()
 function treeinput(name, tokens)
     get!(CALL_TREES, (name, tokens)) do
         for view in values(VIEWS)
-            view.name == name && return input(TreeSample(view, tokens, false))
+            view.name == name && return input(ViewSample(view, tokens, false))
         end
         fail("unknown julia_view `$name`")
     end
 end
 
-function treecodes(view)
+"""Values of a view as `tokens`: every constructor with every edge case of its numbers, then larger
+ones that nest each constructor at each of its places."""
+function viewcodes(view)
     t = view.type
     function pool(u)
         u === t && return String[]
@@ -274,53 +436,51 @@ function treecodes(view)
         [x isa Bool ? string(Int(x)) : argument(x) for x in xs]
     end
     pools = [map(pool, c.types) for c in view.cases]
-    function code(i, seed, children...)
+    # Constructor `i` with numbers from place `seed` of their pools, and these children in turn.
+    function code(i, seed, children)
         args = String[string(i - 1)]
         j = 0
         for xs in pools[i]
-            push!(args, isempty(xs) ? children[j += 1] : xs[mod1(seed, length(xs))])
+            push!(args, isempty(xs) ? children[mod1(j += 1, length(children))] : xs[mod1(seed, length(xs))])
         end
         join(args, ',')
     end
     degrees = [count(==(t), c.types) for c in view.cases]
-    leaves = [code(i, 1) for i in findall(==(0), degrees)]
+    leaves = [code(i, 1, String[]) for i in findall(==(0), degrees)]
     corners = String[]
     shapes = String[]
     for (i, degree) in enumerate(degrees)
         for seed in 1:maximum(length, pools[i]; init=1)
-            push!(corners, code(i, seed, first(leaves), last(leaves)))
+            push!(corners, code(i, seed, [first(leaves), last(leaves)]))
         end
         degree == 0 && continue
         tree = first(leaves)
         for n in 1+degree:degree:12
-            if degree == 2
-                push!(shapes, code(i, n, last(leaves), tree))
-                tree = code(i, n, tree, last(leaves))
-            else
-                tree = code(i, n, tree)
-            end
-            push!(shapes, tree)
+            nested = [code(i, n, [j == k ? tree : last(leaves) for j in 1:degree]) for k in degree:-1:1]
+            append!(shapes, nested)
+            tree = last(nested)
+            # Equal subtrees, which a variant sample shares.
+            degree > 1 && n <= 6 && push!(shapes, code(i, n + 1, [tree]))
         end
         for leaf in Iterators.take(corners, 5)
-            push!(shapes, code(i, 2, leaf, last(leaves)))
+            push!(shapes, code(i, 2, [leaf, last(leaves)]))
         end
     end
-    # The dispatch trace uses just the first sample. Exercise both arities there.
+    # The dispatch trace uses just the first sample. It has every constructor with children.
     trace = first(leaves)
-    for degree in (1, 2)
-        i = findfirst(==(degree), degrees)
-        isnothing(i) || (trace = code(i, 2, trace, last(leaves)))
+    for i in sort(findall(>(0), degrees); by=i -> degrees[i])
+        trace = code(i, 2, [trace; reverse(leaves)])
     end
     unique!([trace; corners; shapes])
 end
 
-function treesamples(types)
-    pools = [haskey(VIEWS, t) ? treecodes(VIEWS[t]) : edges(t) for t in types]
+function viewsamples(types)
+    pools = [haskey(VIEWS, t) ? viewcodes(VIEWS[t]) : edges(t) for t in types]
     # Compare identical trees, then adjacent pairs in both orders, including +0 and -0.
     function sample(i, j, offset, variant)
         t, pool = types[j], pools[j]
         x = pool[mod1(i + (j-1)*offset, length(pool))]
-        haskey(VIEWS, t) ? TreeSample(VIEWS[t], x, variant) : x
+        haskey(VIEWS, t) ? ViewSample(VIEWS[t], x, variant) : x
     end
     [[ntuple(j -> sample(i, j, offset, variant), length(types))
       for i in 1:maximum(length, pools) for variant in (false, true)]

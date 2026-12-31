@@ -1,0 +1,37 @@
+name = "everyday_edges"
+defaultTargets = ["Runs", "Open", "ValueLaws", "Messages"]
+
+[[require]]
+name = "julia2lean"
+path = "../../../.."
+
+[[input_file]]
+name = "runs.jl"
+
+[[input_file]]
+name = "open.jl"
+
+[[input_file]]
+name = "values.jl"
+
+[[input_file]]
+name = "messages.jl"
+
+[[lean_lib]]
+name = "Runs"
+needs = ["runs.jl"]
+
+[[lean_lib]]
+name = "Open"
+needs = ["open.jl"]
+
+[[lean_lib]]
+name = "Values"
+needs = ["values.jl"]
+
+[[lean_lib]]
+name = "Messages"
+needs = ["messages.jl"]
+
+[[lean_lib]]
+name = "ValueLaws"

@@ -69,6 +69,12 @@ mutual
 
   def decVal (a b : Val) : Decidable (a = b) := by
     cases a with
+    | address t p =>
+      cases b with
+      | address s q =>
+        letI := decJType t s
+        exact decidable_of_iff (t = s ∧ p = q) (by simp)
+      | _ => exact isFalse (by intro h; cases h)
     | bits t n x =>
       cases b with
       | bits s m y =>

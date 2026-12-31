@@ -5,7 +5,7 @@ import Julia2Lean.Import.FloatOps
 /-!
 # What `f.agrees` says
 
-An imported function returns a plain value, `Except JuliaError α` when the Julia method can
+An imported function returns a plain value (`JuliaReturn`), `Except JuliaError α` when the Julia method can
 throw, and `Option` of either when it may never return. `Agrees` ties such a result to the
 interpreter.
 -/
@@ -14,20 +14,43 @@ namespace J2L
 
 /-- Lean types that stand for Julia's primitive types. -/
 class JuliaPrim (α : Type) where
+  /-- The Julia type. -/
+  type : World → JType
   /-- The interpreter's value for a number or a Boolean. -/
   val : World → α → Val
   /-- What a returned value represents. Lean's floats identify all NaN encodings. -/
   represents : World → α → Val → Prop := fun w x v => v = val w x
+  /-- A represented result determines its bits independently of pointer placement. -/
+  concrete : ∀ (w : World) (x : α) (v : Val), represents w x v → containsAddress v = false := by
+    intro w x v h; cases h; rfl
 
-instance : JuliaPrim Int8 where val w x := .bits (.dt w.wk.int8 []) 8 x.toBitVec
-instance : JuliaPrim Int16 where val w x := .bits (.dt w.wk.int16 []) 16 x.toBitVec
-instance : JuliaPrim Int32 where val w x := .bits (.dt w.wk.int32 []) 32 x.toBitVec
-instance : JuliaPrim Int64 where val w x := .bits (.dt w.wk.int64 []) 64 x.toBitVec
-instance : JuliaPrim UInt8 where val w x := .bits (.dt w.wk.uint8 []) 8 x.toBitVec
-instance : JuliaPrim UInt16 where val w x := .bits (.dt w.wk.uint16 []) 16 x.toBitVec
-instance : JuliaPrim UInt32 where val w x := .bits (.dt w.wk.uint32 []) 32 x.toBitVec
-instance : JuliaPrim UInt64 where val w x := .bits (.dt w.wk.uint64 []) 64 x.toBitVec
-instance : JuliaPrim Bool where val := boolVal
+instance : JuliaPrim Int8 where
+  type w := .dt w.wk.int8 []
+  val w x := .bits (.dt w.wk.int8 []) 8 x.toBitVec
+instance : JuliaPrim Int16 where
+  type w := .dt w.wk.int16 []
+  val w x := .bits (.dt w.wk.int16 []) 16 x.toBitVec
+instance : JuliaPrim Int32 where
+  type w := .dt w.wk.int32 []
+  val w x := .bits (.dt w.wk.int32 []) 32 x.toBitVec
+instance : JuliaPrim Int64 where
+  type w := .dt w.wk.int64 []
+  val w x := .bits (.dt w.wk.int64 []) 64 x.toBitVec
+instance : JuliaPrim UInt8 where
+  type w := .dt w.wk.uint8 []
+  val w x := .bits (.dt w.wk.uint8 []) 8 x.toBitVec
+instance : JuliaPrim UInt16 where
+  type w := .dt w.wk.uint16 []
+  val w x := .bits (.dt w.wk.uint16 []) 16 x.toBitVec
+instance : JuliaPrim UInt32 where
+  type w := .dt w.wk.uint32 []
+  val w x := .bits (.dt w.wk.uint32 []) 32 x.toBitVec
+instance : JuliaPrim UInt64 where
+  type w := .dt w.wk.uint64 []
+  val w x := .bits (.dt w.wk.uint64 []) 64 x.toBitVec
+instance : JuliaPrim Bool where
+  type w := .dt w.wk.bool []
+  val := boolVal
 
 def represents64 (w : World) (x : Float) : Val → Prop
   | .bits t 64 b => t = .dt w.wk.float64 [] ∧ Import.read64 b = x
@@ -37,11 +60,75 @@ def represents32 (w : World) (x : Float32) : Val → Prop
   | _ => False
 
 instance : JuliaPrim Float where
+  type w := .dt w.wk.float64 []
   val w x := .bits (.dt w.wk.float64 []) 64 x.toBits.toBitVec
   represents := represents64
+  concrete := by
+    intro w x v h; unfold represents64 at h; split at h <;> first | rfl | contradiction
 instance : JuliaPrim Float32 where
+  type w := .dt w.wk.float32 []
   val w x := .bits (.dt w.wk.float32 []) 32 x.toBits.toBitVec
   represents := represents32
+  concrete := by
+    intro w x v h; unfold represents32 at h; split at h <;> first | rfl | contradiction
+
+end J2L
+
+/-- A Julia `Symbol`, such as `:odd`. -/
+structure JuliaSymbol where
+  name : String
+  deriving DecidableEq, Repr, Inhabited
+
+namespace J2L
+
+/-- Lean types for what a method can return: a number, a Boolean, `Unit` for `nothing`, a string, a symbol,
+or a tuple of these. -/
+class JuliaReturn (α : Type) where
+  /-- The Julia type. -/
+  type : World → JType
+  /-- The Julia value `v` is `x`. -/
+  represents : World → α → Val → Prop
+
+instance {α : Type} [JuliaPrim α] : JuliaReturn α where
+  type := JuliaPrim.type α
+  represents := JuliaPrim.represents
+
+instance : JuliaReturn Unit where
+  type w := .dt w.wk.nothing []
+  represents w _ v := v = nothingVal w
+
+/-- A Julia string is its UTF-8 bytes. -/
+instance : JuliaReturn String where
+  type w := .dt w.wk.string []
+  represents _ s v := v = stringVal s
+
+instance : JuliaReturn JuliaSymbol where
+  type w := .dt w.wk.symbol []
+  represents w s v := ∃ id, v = .sym id ∧ w.symbols[id]? = some s.name
+
+/-- The elements of a Julia tuple. `α × β × γ` stands for a tuple of three. -/
+class JuliaElements (α : Type) where
+  types : World → List TParam
+  represent : World → α → List Val → Prop
+
+instance (priority := low) {α : Type} [JuliaReturn α] : JuliaElements α where
+  types w := [.ty (JuliaReturn.type α w)]
+  represent w x vs := match vs with
+    | [v] => JuliaReturn.represents w x v
+    | _ => False
+
+instance {α β : Type} [JuliaReturn α] [JuliaElements β] : JuliaElements (α × β) where
+  types w := .ty (JuliaReturn.type α w) :: JuliaElements.types β w
+  represent w x vs := match vs with
+    | v :: vs => JuliaReturn.represents w x.1 v ∧ JuliaElements.represent w x.2 vs
+    | [] => False
+
+/-- A tuple has the type of its elements and contains them in order. -/
+instance {α β : Type} [JuliaReturn α] [JuliaElements β] : JuliaReturn (α × β) where
+  type w := .dt w.wk.tuple (JuliaElements.types (α × β) w)
+  represents w x v := match v with
+    | .struct_ t vs => t = .dt w.wk.tuple (JuliaElements.types (α × β) w) ∧ JuliaElements.represent w x vs
+    | _ => False
 
 end J2L
 
@@ -83,26 +170,35 @@ def typeNameOf (w : World) : Val → Option String
   | _ => none
 
 /-- The interpreter ended with the value or the exception that `r` names. -/
-def Ends {R : Type} [JuliaPrim R] (w : World) (r : Except JuliaError R) (o : Outcome) : Prop :=
+def Ends {R : Type} [JuliaReturn R] (w : World) (r : Except JuliaError R) (o : Outcome) : Prop :=
   match r with
   | .ok v => match o with
-    | .returned x => JuliaPrim.represents w v x
+    | .returned x => JuliaReturn.represents w v x
     | _ => False
   | .error e => ∃ x, o = .threw x ∧ typeNameOf w x = some e.typeName
 
 /-- For `some r`, the interpreter ends with `r` once it has enough fuel.
 For `none`, no amount of fuel is enough. -/
-def AgreesOn {R : Type} [JuliaPrim R] (w : World) (run : Nat → Outcome) (r : Option (Except JuliaError R)) : Prop :=
+def AgreesOn {R : Type} [JuliaReturn R] (w : World) (run : Nat → Outcome) (r : Option (Except JuliaError R)) : Prop :=
   match r with
   | some r => ∃ enough, ∀ fuel, enough ≤ fuel → Ends w r (run fuel)
   | none => ∀ fuel, run fuel = .outOfFuel
 
-def Agrees {R : Type} [JuliaPrim R] (w : World) (f : Val) (args : List Val) (r : Option (Except JuliaError R)) : Prop :=
+def Agrees {R : Type} [JuliaReturn R] (w : World) (f : Val) (args : List Val) (r : Option (Except JuliaError R)) : Prop :=
   AgreesOn w (fun fuel => callIn w fuel f args) r
 
-def AgreesWith {R : Type} [JuliaPrim R] (w : World) (cfg : Config) (f : Val) (args : List Val)
+def AgreesWith {R : Type} [JuliaReturn R] (w : World) (cfg : Config) (f : Val) (args : List Val)
     (r : Option (Except JuliaError R)) : Prop :=
   AgreesOn w (fun fuel => callInWith w cfg fuel f args) r
+
+/-- The interpreter, where the `n`-th `muladd` of a run rounds once if `fused n`, and otherwise twice. -/
+def Config.fusing (w : World) (fused : Nat → Bool) : Config :=
+  { Config.forWorld w with fusedMuladd := some fun n _ => fused n }
+
+/-- `cfg`, where pointers into two different allocations are equal if `same` says so. Julia may reuse the memory of an
+object that is no longer needed. -/
+def Config.sharing (cfg : Config) (same : Location → Location → Bool) : Config :=
+  { cfg with addressEquality := some same }
 
 namespace Import
 
@@ -110,6 +206,23 @@ abbrev NaNChoice := Option (Builtin → Nat → Nat → Bool × Nat)
 
 def withNaNs (w : World) (choice : NaNChoice) (negative : Bool) : Config :=
   { Config.forWorld w with nanChoice := choice, negativeDefaultNaN := negative }
+
+/-- `withNaNs`, where the `n`-th `muladd` of a run rounds once if `fused n`, and `same` compares pointers into
+different allocations. Without `same`, a run stops at such a comparison. -/
+def withChoices (w : World) (choice : NaNChoice) (negative : Bool) (fused : Nat → Bool)
+    (same : Option (Location → Location → Bool)) : Config :=
+  { withNaNs w choice negative with fusedMuladd := some fun n _ => fused n, addressEquality := same }
+
+def neverSame (_ _ : Location) : Bool := false
+
+/-- Choices for the `muladd`s of a run: number `n`, counted from 0, rounds twice if `twice` has the bit `n`, or the bit
+`n % period` for a pattern that repeats. The others round once. -/
+def fusedBy (period twice n : Nat) : Bool := !twice.testBit (if period = 0 then n else n % period)
+
+/-- The interpreter's own choice for each `muladd`. -/
+def defaultFused (w : World) (n : Nat) : Bool := match (Config.forWorld w).fusedMuladd with
+  | some fuse => fuse n []
+  | none => false
 
 /-- Every Julia bit pattern is an input, including every encoding of a NaN. -/
 theorem allFloat64 (w : World) (P : Float → Val → Prop)
@@ -163,6 +276,11 @@ theorem ite {q q' : Prop} [Decidable q] [Decidable q'] {a b : Option T} {x y : O
   by_cases h : q
   · rw [ite_eq_left h, ite_eq_left (hq.mp h)]; exact h₁ h
   · rw [ite_eq_right h, ite_eq_right ((not_congr hq).mp h)]; exact h₂ h
+
+/-- Both sides give the same result, so `q` does not matter. -/
+theorem either {q : Prop} [Decidable q] {a b : Option T} {x : Option Z} (h₁ : Same rel a x) (h₂ : Same rel b x) :
+    Same rel (if q then a else b) x := by
+  split <;> assumption
 
 /-- `ite` when both sides end. -/
 theorem ite_some {q q' : Prop} [Decidable q] [Decidable q'] {a b : Option T} {x y : Z} (hq : q ↔ q')
@@ -267,10 +385,10 @@ theorem outcome_running {s : State} (h : ∀ o, s.control ≠ .finished o) : s.o
   · rfl
 
 /-- A plain value is compared with an outcome as one that cannot be an exception. -/
-def Returns {R : Type} [JuliaPrim R] (w : World) (v : R) : Outcome → Prop := Ends w (.ok v)
+def Returns {R : Type} [JuliaReturn R] (w : World) (v : R) : Outcome → Prop := Ends w (.ok v)
 
 section
-variable {R : Type} [JuliaPrim R] {w : World} {f : Val} {args : List Val} {r : Option (Empty ⊕ Outcome)}
+variable {R : Type} [JuliaReturn R] {w : World} {f : Val} {args : List Val} {r : Option (Empty ⊕ Outcome)}
 
 theorem not_ends_undef {v : Except JuliaError R} : ¬Ends w v (.gap undef) := by
   cases v with
@@ -278,15 +396,16 @@ theorem not_ends_undef {v : Except JuliaError R} : ¬Ends w v (.gap undef) := by
   | error e => rintro ⟨_, h, _⟩; cases h
 
 /-- A call that may never end and may throw. -/
-theorem agrees {cfg : Config} {v : Option (Except JuliaError R)} (h : Does noHeads (startState w cfg f args) r)
+theorem agrees {cfg : Config} {v : Option (Except JuliaError R)} (h : Runs noHeads (startState w cfg f args) r)
     (hr : Same (AtEnd (Ends w)) r v) : AgreesWith w cfg f args v := by
   match v, r, hr with
   | none, _, rfl =>
-    rcases h with h | h
+    intro fuel
+    rcases h (some fuel) with h | h
     · cases h
-    · exact fun fuel => outcome_running (h fuel)
+    · exact outcome_running (h fuel rfl)
   | some v, _, ⟨.inr o, rfl, he⟩ =>
-    rcases h with h | ⟨n, h⟩
+    rcases h none with h | ⟨n, h⟩
     · cases h; exact absurd he not_ends_undef
     · refine ⟨n, fun fuel hf => ?_⟩
       obtain ⟨k, rfl⟩ := Nat.le.dest hf
@@ -295,7 +414,7 @@ theorem agrees {cfg : Config} {v : Option (Except JuliaError R)} (h : Does noHea
       rw [this]; exact he
 
 /-- A call that may never end and never throws. -/
-theorem agrees_ok {cfg : Config} {v : Option R} (h : Does noHeads (startState w cfg f args) r)
+theorem agrees_ok {cfg : Config} {v : Option R} (h : Runs noHeads (startState w cfg f args) r)
     (hr : Same (AtEnd (Returns w)) r v) : AgreesWith w cfg f args (v.map .ok) :=
   agrees h (by cases v <;> exact hr)
 

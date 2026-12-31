@@ -77,7 +77,7 @@ abbrev Heap := Array HeapObject
 object at heap address `a`, or the fields of the mutable object there (the address
 `pointer_from_objref` gives), start at `memoryAddress a` and must fit in a window of
 `memoryWindow` bytes; the layout of entry `i` of `World.dataTypes` is at
-`layoutAddress i`. The regions never overlap, so pointers to different objects differ.
+`layoutAddress i`. These regions distinguish allocations, even when Julia reuses storage.
 These values only identify what a `Ptr` points at. Julia's real addresses differ from
 run to run, so the number a program sees comes from `Config.addressNumber`. -/
 def memoryWindow : Nat := 2^41
@@ -90,6 +90,13 @@ does not export as `opaqueBase + 16 * i`. The bytes of this constant do not occu
 of small integer fields, so `initialHeap` recognises the words that hold one. -/
 def opaqueBase : Nat := 0x15a5a5a0000
 def isOpaque (p : Nat) : Bool := opaqueBase ≤ p && p < opaqueBase + 2^16
+
+/-- src/rtutils.c:431, base/pointer.jl:299-303. `jl_value_ptr` returns the
+object itself. The translator uses multiples of 16 for opaque C pointers;
+other residues distinguish identities in the session's separate tables.
+The header of a `Memory` or `String` is distinct from its data pointer.
+Literal strings lack an identity, so their header token permits only null tests. -/
+def literalHeader : Nat := opaqueBase + 1
 
 /-- How far before an object a pointer still counts as pointing at that object, as in
 `pointer(a) - 1 + i`. -/
@@ -200,6 +207,107 @@ inductive AtomicOrder where
 def addressChoiceGap : String :=
   "the result depends on where Julia places an object in memory, which differs from run to run"
 
+def sessionPointer (w : World) (v : Val) : Result Nat := do
+  let (tag, i) ← match v with
+    | .sym i => pure (2, i)
+    | .typeName i => pure (3, i)
+    | .module_ i => pure (4, i)
+    | .tvar (.mk i ..) => pure (5, i)
+    | .obj i => pure (6, i)
+    | .type_ (.dt i []) => pure (7, i)
+    | .type_ t => match w.dataTypes.findIdx? (fun (s, _) => typeEgal [] s t) with
+      | some i => pure (8, i)
+      | none => .gap "address of a type without recorded metadata"
+    | .str _ => pure (1, 0)
+    | _ => .gap "address of a value without an identity"
+  let p := opaqueBase + 16 * i + tag
+  if !isOpaque p then return ← .gap "too many opaque session objects"
+  return p
+
+mutual
+  /-- Tuples and simple vectors may carry a pointer-derived integer across calls.
+  It cannot escape through a result, a type parameter, a store or a C call. -/
+  def containsAddress (v : Val) : Bool :=
+    match v with
+    | .address .. => true
+    | .struct_ _ vs | .svec vs => containAddresses vs
+    | _ => false
+  termination_by structural v
+
+  def containAddresses (vs : List Val) : Bool :=
+    match vs with
+    | [] => false
+    | x :: xs => containsAddress x || containAddresses xs
+  termination_by structural vs
+end
+
+def ElementStorage.elsize : ElementStorage → Nat
+  | .inline n _ => n
+  | .boxed => 8
+  | .union n _ _ => n
+
+/-- Bytes the memory object's data occupies: elements, then union selector bytes. -/
+def MemoryData.extent (m : MemoryData) : Nat :=
+  m.length * m.storage.elsize + (match m.storage with | .union .. => m.length | _ => 0)
+
+def typeInfo (w : World) (t : JType) : Result DataTypeInfo :=
+  match dataTypeInfo w t with
+  | some (_, info) => .ok info
+  | none => .gap ("unexported DataType metadata: " ++ typeLabel w 3 t)
+
+/-- Field `k` of a `Base.DataTypeLayout`: size, nfields, npointers, first_ptr,
+alignment, flags. -/
+def layoutWord (info : DataTypeInfo) (k : Nat) : Result Nat :=
+  match info.layout with
+  | some (.struct_ _ fs) => match fs[k]? with
+    | some (.bits _ _ b) => .ok b.toNat
+    | _ => .gap "malformed DataType layout"
+  | _ => .gap "DataType without a layout"
+
+/-- What a pointer names, independent of the address Julia chose for it. -/
+inductive Allocation where
+  | object (index : Nat)
+  | layout (index : Nat)
+  | session (index : Nat)
+  deriving DecidableEq
+
+abbrev Location := Allocation × Int
+
+def location (p : Nat) : Option Location :=
+  match pointee p with
+  | .object a x => some (.object a, x)
+  | .layout i x => some (.layout i, x)
+  | .session => some (.session p, 0)
+  | .raw => none
+
+/-- base/pointer.jl:18,65-88; src/genericmemory.c:30-68; src/datatype.c:626-628.
+Even empty memory has a non-null data pointer. Include one past the last byte.
+For a layout we know the 20-byte header (src/julia.h:618-628); the size of
+an opaque session allocation is unknown. -/
+def inAllocation (w : World) (heap : Heap) (loc : Location) : Bool :=
+  let (a, x) := loc
+  if x == 0 then true else if x < 0 then false else
+  match a with
+  | .session _ => false
+  | .layout _ => x ≤ 20
+  | .object i =>
+    match heap[i]? with
+    | some { memory := some md, .. } => x.toNat ≤ md.extent
+    | some o => match (typeInfo w o.ty).bind (layoutWord · 0) with
+      | .ok n => x.toNat ≤ n
+      | _ => false
+    | none => false
+
+/-- base/pointer.jl:310-315; src/jlapi.c:291. The model interns equal string
+literals by content. Two uses need not refer to the same Julia allocation. -/
+def offsetDifference (w : World) (heap : Heap) (a b : Location) : Result Int := do
+  if a.1 != b.1 || !inAllocation w heap a || !inAllocation w heap b then
+    return ← .gap addressChoiceGap
+  if a.1 == .session literalHeader then return ← .gap addressChoiceGap
+  if let .object i := a.1 then
+    if ((heap[i]?).bind (·.memory)).any (·.readOnly) then return ← .gap addressChoiceGap
+  return a.2 - b.2
+
 inductive TargetArch where
   | aarch64 | x86_64 | unknown
   deriving DecidableEq, Inhabited
@@ -216,14 +324,14 @@ structure FloatIntInput where
 
 structure Config where
   elideBounds : Bool := false
-  /-- Whether the `muladd` called at `site` rounds once, as `fma` does, or twice. A site
-  is the frame stack of the call: the method id and program counter of each frame,
-  innermost first. Julia lets the compiler choose for each compiled call site: LLVM
-  fuses a multiply and an add only when nothing else uses the product, so a `muladd(x,
-  y, z)` whose `x*y` is also computed nearby stays unfused (`Base.Math.pow_body`).
-  AArch64 code fuses where it can and so does the C runtime, Float16 included; on x86
-  fusion also depends on the CPU's features, so `none` makes `muladd` a gap. -/
-  fusedMuladd : Option (List (Nat × Nat) → Bool) := none
+  /-- Whether the `n`-th `muladd` of a run, counted from 0 and called at `site`, rounds
+  once, as `fma` does, or twice. A site is the frame stack of the call: the method id and
+  program counter of each frame, innermost first. Julia leaves the choice to the compiler:
+  LLVM fuses a multiply and an add only when nothing else uses the product, so a
+  `muladd(x, y, z)` whose `x*y` is also computed nearby stays unfused
+  (`Base.Math.pow_body`), and copies of one call, such as the passes of an unrolled loop,
+  can differ. `none` makes `muladd` a gap. -/
+  fusedMuladd : Option (Nat → List (Nat × Nat) → Bool) := none
   /-- The sign and payload of a NaN that floating-point intrinsic `op` of width `n`
   returns, given the bits the target's instruction gives. LLVM leaves both unspecified
   (LangRef, "Behavior of Floating-Point NaN values"), so its optimizations change them,
@@ -234,10 +342,13 @@ structure Config where
   atomicException : Option Nat := none
   outOfMemoryException : Option Nat := none
   targetArch : TargetArch := .unknown
+  /-- Hardware FMA support for `(Float32, Float64)` on the target CPU
+  (`src/runtime_intrinsics.c:jl_have_fma`). -/
+  haveFma : Option (Bool × Bool) := none
   floatToIntChoice : Option (FloatIntInput → Nat) := none
-  /-- The value of byte `offset` of never-written memory in the memory object at heap
-  address `addr`. Julia leaves such memory uninitialized, so any byte is allowed;
-  `none` reads zero. -/
+  /-- The value of byte `offset` of never-written memory in the object at heap address
+  `addr`. Julia leaves such memory uninitialized, and data fields for which `new` gets no
+  value, so any byte is allowed; `none` makes reading one a gap (`unwrittenGap`). -/
   uninitializedByte : Option (Nat → Nat → Nat) := none
   /-- The largest allocation in bytes that succeeds; larger ones throw
   `OutOfMemoryError`. The real limit depends on the machine. Values above
@@ -246,15 +357,36 @@ structure Config where
   /-- Where objects lie in memory, which differs from run to run of Julia. A seed picks
   one placement (`AddressLayout.start`), used for every number made from a pointer and
   for the identity hash of every mutable struct the call allocates; seeds `2k` and `2k+1`
-  place any two objects in opposite orders. `none` makes each such number the gap
-  `addressChoiceGap`. -/
+  place any two objects in opposite orders. `none` keeps the address symbolic. -/
   addressChoice : Option Nat := none
+  /-- src/builtins.c:310 and base/pointer.jl:310 compare bits. Different
+  allocations may reuse storage. Without a placement, `none` leaves equality
+  across allocations open, including when one pointer is one past the end. -/
+  addressEquality : Option (Location → Location → Bool) := none
   deriving Inhabited
+
+/-- src/builtins.c:310,529; base/pointer.jl:18,310. A plain nonzero number
+might be a real address, even when it happens to equal an internal pointer word. -/
+def addressEqual (w : World) (heap : Heap) (cfg : Config) (p q : Nat) : Result Bool := do
+  match location p, location q with
+  | none, none => return p == q
+  | some a, none | none, some a =>
+    if (p == 0 || q == 0) && inAllocation w heap a then return false
+    .gap addressChoiceGap
+  | some a, some b =>
+    if a.1 == b.1 then return (← offsetDifference w heap a b) == 0
+    let some eq := cfg.addressEquality | return ← .gap addressChoiceGap
+    return eq a b
+
+def equalToNumber (w : World) (heap : Heap) (p n : Nat) : Result Bool :=
+  if n == 0 then addressEqual w heap {} p 0 else .gap addressChoiceGap
 
 def Config.forWorld (w : World) : Config :=
   { negativeDefaultNaN := w.arch == "x86_64"
-    fusedMuladd := if w.arch == "aarch64" then some (fun _ => true) else none
+    -- Code for a CPU with FMA instructions fuses where it can, and so does the C runtime.
+    fusedMuladd := if w.arch == "aarch64" then some fun _ _ => true else w.haveFma.map fun (_, double) _ _ => double
     targetArch := if w.arch == "aarch64" then .aarch64 else if w.arch == "x86_64" then .x86_64 else .unknown
+    haveFma := w.haveFma.orElse fun _ => if w.arch == "aarch64" then some (true, true) else none
     atomicException := w.typenames.findKey? (fun d => d.name == "Core.ConcurrencyViolationError")
     outOfMemoryException := w.typenames.findKey? (fun d => d.name == "Core.OutOfMemoryError") }
 
@@ -314,7 +446,7 @@ def Config.alternateSharing (cfg : Config) : Bool :=
   | none => false
 
 def sessionAddressGap : String :=
-  "the address of an object that existed before the call and was not recorded"
+  "a numeric address the Julia session did not record"
 
 /-- The number Julia code reads from a `Ptr` whose value is `p`. -/
 def Config.addressNumber (cfg : Config) (p : Nat) : Result Nat :=
@@ -417,6 +549,7 @@ def symbolId (w : World) (name : String) : Result Nat :=
 Field counts are checked against the exported declaration, so the runtime never
 manufactures an exception with the wrong layout. -/
 def exceptionVal (w : World) (name : Nat) (fields : List Val) : Result Val :=
+  if containAddresses fields then .gap addressChoiceGap else
   match w.typenames[name]? with
   | none => .gap "missing exception type"
   | some d =>

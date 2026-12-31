@@ -16,19 +16,19 @@ structure Around where
   rest : List Frame
   exceptions : List Val
   scope : Val
-  muladdSites : List (List (Nat × Nat))
+  muladds : Nat
   nextTVar : Nat
   bindings : List (Nat × Nat)
 
 /-- The machine when `f` is about to be called with `args`. -/
 def Around.calling (k : Around) (w : World) (heap : Heap) (f : Val) (args : List Val) (cfg : Config := Config.forWorld w) : State :=
   { world := w, config := cfg, heap, frames := k.rest, exceptions := k.exceptions, scope := k.scope,
-    control := .call f args, muladdSites := k.muladdSites, nextTVar := k.nextTVar, bindings := k.bindings }
+    control := .call f args, muladds := k.muladds, nextTVar := k.nextTVar, bindings := k.bindings }
 
 /-- The machine when a call has just returned `v`. -/
 def Around.returning (k : Around) (w : World) (heap : Heap) (v : Val) (cfg : Config := Config.forWorld w) : State :=
   { world := w, config := cfg, heap, frames := k.rest, exceptions := k.exceptions, scope := k.scope,
-    control := .returning v, muladdSites := k.muladdSites, nextTVar := k.nextTVar, bindings := k.bindings }
+    control := .returning v, muladds := k.muladds, nextTVar := k.nextTVar, bindings := k.bindings }
 
 /-- Called on the heap `heap`, `f args` returns `v` to whoever called it, and leaves `heap'`. -/
 def CallReturns (w : World) (f : Val) (args : List Val) (heap : Heap) (v : Val) (heap' : Heap)
@@ -37,7 +37,7 @@ def CallReturns (w : World) (f : Val) (args : List Val) (heap : Heap) (v : Val) 
 
 /-- Nothing is around a call that starts the machine. -/
 def Around.none (w : World) : Around :=
-  { rest := [], exceptions := [], scope := nothingVal w, muladdSites := [], nextTVar := w.nextTVar, bindings := w.literalBindings }
+  { rest := [], exceptions := [], scope := nothingVal w, muladds := 0, nextTVar := w.nextTVar, bindings := w.literalBindings }
 
 /-- The machine after at most `fuel` steps of the call `f args`, started on the heap `heap`. -/
 def runOn (w : World) (heap : Heap) (fuel : Nat) (f : Val) (args : List Val) : State :=
@@ -48,38 +48,31 @@ theorem runOn_session {w : World} {heap : Heap} (h : initialHeap w = .ok heap) (
     (runOn w heap fuel f args).outcome = callIn w fuel f args := by
   simp only [callIn, callInWith, runCall, startState, h, runOn]; rfl
 
-/-- A call that starts the machine ends with the same value and heap, given enough fuel. -/
+/-- A closed call also observes the numeric value of any pointer-derived integer. -/
 theorem CallReturns.closed {w : World} {f : Val} {args : List Val} {heap heap' : Heap} {v : Val} (h : CallReturns w f args heap v heap') :
     ∃ enough, ∀ fuel, enough ≤ fuel →
-      (runOn w heap fuel f args).outcome = .returned v ∧ (runOn w heap fuel f args).heap = heap' := by
+      (runOn w heap fuel f args).outcome = observedReturn v ∧ (runOn w heap fuel f args).heap = heap' := by
   obtain ⟨n, hn⟩ := h (.none w)
   refine ⟨n + 1, fun fuel hf => ?_⟩
   obtain ⟨m, rfl⟩ := Nat.le.dest hf
   have h₁ : run (n + 1) ((Around.none w).calling w heap f args) =
-      { (Around.none w).returning w heap' v with control := .finished (.returned v) } := by
+      { (Around.none w).returning w heap' v with control := .finished (observedReturn v) } := by
     rw [run_add, hn]; rfl
   unfold runOn
-  rw [run_add, h₁, run_finished m _ (.returned v) rfl]
+  rw [run_add, h₁, run_finished m _ (observedReturn v) rfl]
   exact ⟨rfl, rfl⟩
 
 theorem CallReturns.closed_grown {w : World} {f : Val} {args : List Val} {heap : Heap} {v : Val} {P : Heap → Prop}
     (h : ∃ heap', CallReturns w f args heap v heap' ∧ P heap') :
     ∃ heap', (∃ enough, ∀ fuel, enough ≤ fuel →
-      (runOn w heap fuel f args).outcome = .returned v ∧ (runOn w heap fuel f args).heap = heap') ∧ P heap' := by
+      (runOn w heap fuel f args).outcome = observedReturn v ∧ (runOn w heap fuel f args).heap = heap') ∧ P heap' := by
   obtain ⟨heap', h₁, h₂⟩ := h
   exact ⟨heap', h₁.closed, h₂⟩
-
-theorem CallReturns.closed_object {w : World} {f : Val} {args : List Val} {heap : Heap} {P : Heap → Nat → Prop}
-    (h : ∃ heap' b, CallReturns w f args heap (.obj b) heap' ∧ P heap' b) :
-    ∃ heap' b, (∃ enough, ∀ fuel, enough ≤ fuel →
-      (runOn w heap fuel f args).outcome = .returned (.obj b) ∧ (runOn w heap fuel f args).heap = heap') ∧ P heap' b := by
-  obtain ⟨heap', b, h₁, h₂⟩ := h
-  exact ⟨heap', b, h₁.closed, h₂⟩
 
 theorem CallReturns.closed_represented {w : World} {f : Val} {args : List Val} {heap : Heap} {P : Heap → Val → Prop}
     (h : ∃ heap' v, CallReturns w f args heap v heap' ∧ P heap' v) :
     ∃ heap' v, (∃ enough, ∀ fuel, enough ≤ fuel →
-      (runOn w heap fuel f args).outcome = .returned v ∧ (runOn w heap fuel f args).heap = heap') ∧ P heap' v := by
+      (runOn w heap fuel f args).outcome = observedReturn v ∧ (runOn w heap fuel f args).heap = heap') ∧ P heap' v := by
   obtain ⟨heap', v, h₁, h₂⟩ := h
   exact ⟨heap', v, h₁.closed, h₂⟩
 
@@ -306,8 +299,8 @@ theorem address_fits {a : Nat} (h : a + 1 < 2 ^ 21) : ¬ memoryAddress a ≥ lay
   rw [← Nat.pow_add] at h₁
   exact Nat.not_le.mpr h₁
 
-theorem builtin_memorynew (w : World) (heap : Heap) (cfg : Config) (t n : Val) :
-    builtin w heap cfg .memorynew [t, n] [] = (memoryNew w heap cfg t n).bind fun (v, h) => .ok (.value v h) := rfl
+theorem builtin_memorynew (w : World) (heap : Heap) (cfg : Config) (bindings : List (Nat × Nat)) (t n : Val) :
+    builtin w heap cfg .memorynew [t, n] none bindings = (memoryNew w heap cfg t n).bind fun (v, h) => .ok (.value v h) := rfl
 
 theorem memoryNew_zero {w : World} {heap : Heap} {cfg : Config} {n : Nat} {ps : List TParam} {info : DataTypeInfo}
     {storage : ElementStorage} {zeroinit : Bool} (hk : (n == w.wk.genericMemory) = true)
@@ -331,17 +324,18 @@ theorem memoryNew_empty {w : World} {heap : Heap} {cfg : Config} {n : Nat} {ps :
     (hi : typeInfo w (.dt n ps) = .ok info) (hh : info.hasInstance = true)
     (hs : memoryStorage w (.dt n ps) = .ok (storage, zeroinit)) (hp : plainType (.dt n ps) = true)
     (tidy : heap.Tidy w) (room : heap.size + 1 < 2 ^ 21) :
-    ∃ heap' a, builtin w heap cfg .memorynew [.type_ (.dt n ps), .bits (.dt w.wk.int64 []) 64 0#64] [] = .ok (.value (.obj a) heap') ∧
+    ∃ heap' a, (∀ bindings, builtin w heap cfg .memorynew [.type_ (.dt n ps), .bits (.dt w.wk.int64 []) 64 0#64] none bindings =
+        .ok (.value (.obj a) heap')) ∧
       heap.Grown w heap' ∧ heap'.size ≤ heap.size + 1 ∧
       heap'[a]? = some { ty := .dt n ps, fields := #[some (intVal w 0), some (ptrVal w (memoryAddress a))]
                          memory := some { storage, zeroinit, length := 0, isInstance := true } } := by
   have empty (a : Nat) : emptyMemory w (.dt n ps) a = some
       { ty := .dt n ps, fields := #[some (intVal w 0), some (ptrVal w (memoryAddress a))]
         memory := some { storage, zeroinit, length := 0, isInstance := true } } := by unfold emptyMemory; rw [hs]
-  rw [builtin_memorynew, memoryNew_zero hk hi hh hs room]
+  simp only [builtin_memorynew, memoryNew_zero hk hi hh hs room]
   cases hf : heap.toList.findIdx? (fun o => (o.memory.map (·.isInstance)).getD false && typeEgal [] o.ty (.dt n ps)) with
   | some a =>
-    refine ⟨heap, a, rfl, .refl w heap, Nat.le_succ _, ?_⟩
+    refine ⟨heap, a, fun _ => rfl, .refl w heap, Nat.le_succ _, ?_⟩
     obtain ⟨ha, hq, _⟩ := List.findIdx?_eq_some_iff_getElem.mp hf
     obtain ⟨hm, ht⟩ := both_true hq
     have hget : heap[a]? = some heap.toList[a] := by
@@ -356,7 +350,7 @@ theorem memoryNew_empty {w : World} {heap : Heap} {cfg : Config} {n : Nat} {ps :
       rw [ht, empty] at this
       rw [hget, ← this]
   | none =>
-    refine ⟨_, heap.size, rfl, ⟨.push _ _, fun ht a x m hx hm hi' => ?_⟩, by rw [Array.size_push]; exact Nat.le_refl _, Array.getElem?_push_size⟩
+    refine ⟨_, heap.size, fun _ => rfl, ⟨.push _ _, fun ht a x m hx hm hi' => ?_⟩, by rw [Array.size_push]; exact Nat.le_refl _, Array.getElem?_push_size⟩
     rcases Nat.lt_or_ge a heap.size with ha | ha
     · rw [Array.getElem?_push_lt ha] at hx
       exact ht a x m (by rw [Array.getElem?_eq_getElem ha]; exact hx) hm hi'
@@ -368,18 +362,18 @@ theorem memoryNew_empty {w : World} {heap : Heap} {cfg : Config} {n : Nat} {ps :
       exact empty _
 
 /-- A state as a function of what is around the call, component by component. -/
-abbrev Open := List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → State
+abbrev Open := List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → State
 
 /-- The machine when a call ended with the value or the exception `r`. -/
-def ended (w : World) (cfg : Config) (r : Except Val Val) (heap : Heap) : Open := fun rest exceptions scope sites nextTVar bindings =>
+def ended (w : World) (cfg : Config) (r : Except Val Val) (heap : Heap) : Open := fun rest exceptions scope muladds nextTVar bindings =>
   match r with
-  | .ok v => ⟨w, cfg, heap, rest, exceptions, scope, .returning v, sites, nextTVar, bindings⟩
-  | .error e => ⟨w, cfg, heap, rest, e :: exceptions, scope, .unwinding e, sites, nextTVar, bindings⟩
+  | .ok v => ⟨w, cfg, heap, rest, exceptions, scope, .returning v, muladds, nextTVar, bindings⟩
+  | .error e => ⟨w, cfg, heap, rest, e :: exceptions, scope, .unwinding e, muladds, nextTVar, bindings⟩
 
 /-- From `S` the machine gets back to what is around the call, with a result and a heap that satisfy `Q`. -/
 def Ends (w : World) (cfg : Config) (S : Open) (Q : Except Val Val → Heap → Prop) : Prop :=
-  ∃ r heap, Q r heap ∧ ∀ rest exceptions scope sites nextTVar bindings,
-    ∃ n, run n (S rest exceptions scope sites nextTVar bindings) = ended w cfg r heap rest exceptions scope sites nextTVar bindings
+  ∃ r heap, Q r heap ∧ ∀ rest exceptions scope muladds nextTVar bindings,
+    ∃ n, run n (S rest exceptions scope muladds nextTVar bindings) = ended w cfg r heap rest exceptions scope muladds nextTVar bindings
 
 namespace Ends
 variable {w : World} {cfg : Config} {S S' : Open} {Q : Except Val Val → Heap → Prop}
@@ -404,8 +398,8 @@ theorem split {α : Type} {P : α → Except Val Val → Heap → Prop} {q q' : 
 
 /-- Use what is known about a call: `callee`, with other frames around it. -/
 theorem call {heap : Heap} {f : Val} {args : List Val} {P : Except Val Val → Heap → Prop}
-    {F : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Frame}
-    {E : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Val}
+    {F : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Frame}
+    {E : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Val}
     (callee : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) P)
     (next : ∀ r heap', P r heap' → Ends w cfg (fun a b c d e g => ended w cfg r heap' (F a b c d e g) (E a b c d e g) c d e g) Q) :
     Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, F a b c d e g, E a b c d e g, c, .call f args, d, e, g⟩) Q := by
@@ -419,6 +413,17 @@ theorem call {heap : Heap} {f : Val} {args : List Val} {P : Except Val Val → H
 theorem mono {Q' : Except Val Val → Heap → Prop} (h : Ends w cfg S Q) (hq : ∀ r heap, Q r heap → Q' r heap) : Ends w cfg S Q' := by
   obtain ⟨r, heap, h₁, h₂⟩ := h
   exact ⟨r, heap, hq _ _ h₁, h₂⟩
+
+/-- What `S'` has in addition to `S`, SSA values of earlier passes of a loop, does not matter. -/
+theorem extra (h : Ends w cfg S Q) (more : ∀ a b c d e f, StateAbove a (S a b c d e f) (S' a b c d e f)) : Ends w cfg S' Q := by
+  obtain ⟨r, heap, hq, hr⟩ := h
+  refine ⟨r, heap, hq, fun a b c d e f => ?_⟩
+  obtain ⟨n, hn⟩ := hr a b c d e f
+  have back : run n (S' a b c d e f) = run n (S a b c d e f) := by
+    refine run_back ?_ ?_ <;> rw [hn]
+    · cases r <;> exact more a b c d e f
+    · intro o ho; cases r <;> cases ho
+  exact ⟨n, back.trans hn⟩
 
 /-- Two ways to the same end. -/
 theorem both {q : Prop} (h₁ : q → Ends w cfg S Q) (h₂ : ¬q → Ends w cfg S Q) : Ends w cfg S Q := (Classical.em q).elim h₁ h₂
@@ -438,10 +443,11 @@ private theorem address_lt {a : Nat} (h : a + 1 < 2 ^ 21) : memoryAddress a < 2 
 
 theorem refIndex_start (md : MemoryData) {a : Nat} (hs : md.storage.byIndex = false) (ho : md.owner = none) (room : a + 1 < 2 ^ 21) :
     refIndex md a (BitVec.ofNat 64 (refPointer md a 0)).toNat = 0 := by
-  unfold refIndex refPointer MemoryData.base
-  rw [hs, ho]
-  simp only [Bool.false_eq_true, ite_false, Option.getD_none]
-  exact offset_zero _ _ (address_lt room)
+  unfold refIndex refPointer MemoryData.layout
+  rw [ho]
+  match h : md.storage, hs with
+  | .inline (n+1) _, _ => exact offset_zero _ _ (address_lt room)
+  | .boxed, _ => exact offset_zero _ _ (address_lt room)
 
 theorem splat_empty {w : World} {heap : Heap} {cfg : Config} {p n r g a kind : Nat} {ps rs qs : List TParam} {elem pt it tt : JType}
     {fields : Array (Option Val)} {md : MemoryData}
@@ -456,7 +462,7 @@ theorem splat_empty {w : World} {heap : Heap} {cfg : Config} {p n r g a kind : N
     unfold memoryObject; rw [hmemory]; simp only [Option.bind_some, ho]
   have hread : memoryElements w heap cfg a 0 0 = .ok [] := by
     unfold memoryElements; rw [hobj]
-    simp only [bind, Result.bind, hparts, hkind, hl, Bool.false_eq_true, ite_false, Nat.add_zero, Nat.lt_irrefl, gt_iff_lt]
+    simp only [bind, Result.bind, hparts, hkind, hl, ite_false, Nat.add_zero, Nat.lt_irrefl, gt_iff_lt]
     rfl
   have htarget : refTarget w heap "_apply_iterate" (.struct_ (.dt r rs) [.bits pt 64 (BitVec.ofNat 64 (refPointer md a 0)), .obj a]) =
       .ok (.dt r rs, a, md, 0) := by
@@ -481,10 +487,10 @@ theorem splitApply_cons {w : World} {heap : Heap} {cfg : Config} {a : Val} {as x
   unfold splitApply; simp only [h, h', bind, Result.bind]; rfl
 
 /-- `f(args...)` when each argument is a tuple or an array. -/
-theorem step_apply {w cfg heap frames exceptions scope iterate f args xs sites nextTVar bindings}
+theorem step_apply {w cfg heap frames exceptions scope iterate f args xs muladds nextTVar bindings}
     (h : splitApply w heap cfg args = .ok (xs, none)) :
-    run 1 ⟨w, cfg, heap, frames, exceptions, scope, .call (.builtin ._apply_iterate) (iterate :: f :: args), sites, nextTVar, bindings⟩ =
-      ⟨w, cfg, heap, frames, exceptions, scope, .call f xs, sites, nextTVar, bindings⟩ := by
+    run 1 ⟨w, cfg, heap, frames, exceptions, scope, .call (.builtin ._apply_iterate) (iterate :: f :: args), muladds, nextTVar, bindings⟩ =
+      ⟨w, cfg, heap, frames, exceptions, scope, .call f xs, muladds, nextTVar, bindings⟩ := by
   simp only [run, step, h]
 
 /-! ## Results
@@ -495,10 +501,9 @@ stands for `x : α`. -/
 def IsPrim (w : World) {α : Type} [JuliaPrim α] (_ : Heap) (v : Val) (x : α) : Prop := JuliaPrim.represents w x v
 def IsVal (_ : Heap) (v : Val) (x : Val) : Prop := v = x
 def IsNothing (w : World) (_ : Heap) (v : Val) (_ : Unit) : Prop := v = nothingVal w
-def IsObject {α : Type} (At : Heap → Nat → α → Prop) (heap : Heap) (v : Val) (x : α) : Prop := ∃ a, v = .obj a ∧ At heap a x
 
-/-- The call returns `nothing`, and the object at `a` now stands for `x`. -/
-def IsUpdate (w : World) {α : Type} (Owns : Heap → Nat → α → List Nat → Prop) (a : Nat) (s : List Nat) (heap : Heap) (v : Val) (x : α) : Prop :=
+/-- The call returns `nothing`, and its argument `a` now stands for `x`. -/
+def IsUpdate (w : World) {α : Type} (Owns : Heap → Val → α → List Nat → Prop) (a : Val) (s : List Nat) (heap : Heap) (v : Val) (x : α) : Prop :=
   v = nothingVal w ∧ Owns heap a x s
 
 /-- The call returns something that stands for `x`; `H heap'` holds for the heap it leaves. -/
@@ -535,8 +540,8 @@ end Gives
 
 section
 variable (w : World) (cfg : Config) (Q : Except Val Val → Heap → Prop) (α : Type) (H : Heap → Prop) (E : Heap → Val → α → Prop) (heap : Heap)
-  (f : Val) (args : List Val) (F : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Frame)
-  (X : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Val)
+  (f : Val) (args : List Val) (F : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Frame)
+  (X : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Val)
 
 /-- Go on after a call that returned. -/
 theorem call_ok (x : α)
@@ -577,10 +582,7 @@ theorem same_float32 {w : World} {x : Float32} {C : Val → Prop}
     ∀ v, JuliaPrim.represents w x v → C v :=
   fun v hv => allFloat32 w (fun y v => y = x → C v) h x v hv rfl
 
-theorem same_object {α : Type} {At : Heap → Nat → α → Prop} {heap : Heap} {x : α} {C : Val → Prop}
-    (h : ∀ a, At heap a x → C (.obj a)) : ∀ v, IsObject At heap v x → C v := by rintro _ ⟨a, rfl, ha⟩; exact h a ha
-
-theorem same_update {w : World} {α : Type} {Owns : Heap → Nat → α → List Nat → Prop} {a : Nat} {s : List Nat} {heap : Heap} {x : α}
+theorem same_update {w : World} {α : Type} {Owns : Heap → Val → α → List Nat → Prop} {a : Val} {s : List Nat} {heap : Heap} {x : α}
     {C : Val → Prop} (h : Owns heap a x s → C (nothingVal w)) : ∀ v, IsUpdate w Owns a s heap v x → C v := by
   rintro _ ⟨rfl, ho⟩; exact h ho
 
@@ -619,8 +621,8 @@ theorem grown_written {w : World} {h₀ heap heap' : Heap} {b : Nat} (e : h₀.G
 /-- An allocation of length 0: on any tidy heap, the shared empty memory is there or is made. -/
 theorem Ends.emptyMemory {w : World} {cfg : Config} {Q : Except Val Val → Heap → Prop} {heap : Heap} {n : Nat} {ps : List TParam} {info : DataTypeInfo}
     {storage : ElementStorage} {zeroinit : Bool}
-    {F : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Frame}
-    {X : List Frame → List Val → Val → List (List (Nat × Nat)) → Nat → List (Nat × Nat) → List Val}
+    {F : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Frame}
+    {X : List Frame → List Val → Val → Nat → Nat → List (Nat × Nat) → List Val}
     (hk : (n == w.wk.genericMemory) = true) (hi : typeInfo w (.dt n ps) = .ok info) (hh : info.hasInstance = true)
     (hs : memoryStorage w (.dt n ps) = .ok (storage, zeroinit)) (hp : plainType (.dt n ps) = true)
     (tidy : heap.Tidy w) (room : heap.size + 1 < 2 ^ 21)
@@ -631,7 +633,7 @@ theorem Ends.emptyMemory {w : World} {cfg : Config} {Q : Except Val Val → Heap
     Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, F a b c d e g, X a b c d e g, c,
       .call (.builtin .memorynew) [.type_ (.dt n ps), .bits (.dt w.wk.int64 []) 64 0#64], d, e, g⟩) Q := by
   obtain ⟨heap', a, h, grown, size, get⟩ := memoryNew_empty (cfg := cfg) hk hi hh hs hp tidy room
-  exact .step (fun _ _ _ _ _ _ => step_value rfl h) (next heap' a grown size get)
+  exact .step (fun _ _ _ _ _ _ => step_value rfl (h _)) (next heap' a grown size get)
 
 theorem kept_written {heap heap' : Heap} {a b : Nat} {o : HeapObject} (h : ∀ a, a ≠ b → heap'[a]? = heap[a]?)
     (ha : heap[a]? = some o) (hab : a ≠ b) : heap'[a]? = some o := by rw [h a hab]; exact ha
@@ -646,13 +648,6 @@ theorem apart_call {w : World} {heap heap' : Heap} {s s' : List Nat} (h : heap.C
 
 theorem kept_call {w : World} {heap heap' : Heap} {s : List Nat} {a : Nat} {o : HeapObject} (h : heap.Changed w heap' s) (ha : a ∉ s)
     (hr : heap[a]? = some o) : heap'[a]? = some o := (h.kept a ha).trans hr
-
-/-! ## Calls and dispatch -/
-
-theorem dispatch_of {w : World} {heap : Heap} {f : Val} {args : List Val} {ts : List JType} {ids : List Nat} {r : Nat × List Val}
-    (ht : (f :: args).mapM (dispatchType w heap) = .ok ts) (hc : candidateMethods w heap f = .ok ids)
-    (hm : mostSpecific w ids ts = .ok (some r)) : dispatch w heap f args = .ok r := by
-  unfold dispatch; rw [ht]; simp only [bind, Result.bind]; rw [hc]; simp only [hm]; rfl
 
 /-! ## Theorems for the user -/
 
@@ -673,26 +668,26 @@ theorem returns_represented_of {w : World} {cfg : Config} {f : Val} {args : List
     (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (Gives H (IsPrim w) x)) :
     ∃ heap' v, CallReturns w f args heap v heap' cfg ∧ H heap' ∧ JuliaPrim.represents w x v := by
   obtain ⟨_, heap', ⟨hh, v, rfl, hv⟩, hr⟩ := h
-  exact ⟨heap', v, fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings, hh, hv⟩
+  exact ⟨heap', v, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings, hh, hv⟩
 
 theorem returns_nothing_of {w : World} {cfg : Config} {f : Val} {args : List Val} {heap : Heap} {x : Unit}
     (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (Gives (· = heap) (IsNothing w) x)) :
     CallReturns w f args heap (nothingVal w) heap cfg := by
   obtain ⟨_, _, ⟨rfl, _, rfl, rfl⟩, hr⟩ := h
-  exact fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings
+  exact fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings
 
-theorem returns_update_of {w : World} {cfg : Config} {f : Val} {args : List Val} {heap : Heap} {α : Type} {Owns : Heap → Nat → α → List Nat → Prop}
-    {a : Nat} {s : List Nat} {x : α} {H : Heap → Prop}
+theorem returns_update_of {w : World} {cfg : Config} {f : Val} {args : List Val} {heap : Heap} {α : Type} {Owns : Heap → Val → α → List Nat → Prop}
+    {a : Val} {s : List Nat} {x : α} {H : Heap → Prop}
     (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (Gives H (IsUpdate w Owns a s) x)) :
     ∃ heap', CallReturns w f args heap (nothingVal w) heap' cfg ∧ H heap' ∧ Owns heap' a x s := by
   obtain ⟨_, heap', ⟨hh, _, rfl, rfl, ho⟩, hr⟩ := h
-  exact ⟨heap', fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings, hh, ho⟩
+  exact ⟨heap', fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings, hh, ho⟩
 
-theorem returns_object_of {w : World} {cfg : Config} {f : Val} {args : List Val} {heap : Heap} {α : Type} {At : Heap → Nat → α → Prop} {x : α} {H : Heap → Prop}
-    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (Gives H (IsObject At) x)) :
-    ∃ heap' b, CallReturns w f args heap (.obj b) heap' cfg ∧ H heap' ∧ At heap' b x := by
-  obtain ⟨_, heap', ⟨hh, _, rfl, b, rfl, hb⟩, hr⟩ := h
-  exact ⟨heap', b, fun k => hr k.rest k.exceptions k.scope k.muladdSites k.nextTVar k.bindings, hh, hb⟩
+theorem returns_object_of {w : World} {cfg : Config} {f : Val} {args : List Val} {heap : Heap} {α : Type} {At : Heap → Val → α → Prop} {x : α} {H : Heap → Prop}
+    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (Gives H At x)) :
+    ∃ heap' v, CallReturns w f args heap v heap' cfg ∧ H heap' ∧ At heap' v x := by
+  obtain ⟨_, heap', ⟨hh, v, rfl, hv⟩, hr⟩ := h
+  exact ⟨heap', v, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings, hh, hv⟩
 
 end Import
 end J2L

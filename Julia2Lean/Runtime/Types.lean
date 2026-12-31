@@ -31,6 +31,7 @@ mutual
   def substVal (env : TypeEnv) (v : Val) : Val :=
     match v with
     | .bits t n b => .bits (substType env t) n b
+    | .address t p => .address (substType env t) p
     | .struct_ t fs => .struct_ (substType env t) (substVals env fs)
     | .type_ t => .type_ (substType env t)
     | .tvar v => .tvar (substVar env v)
@@ -64,7 +65,7 @@ def parameterEnv (vs : List TVar) (ps : List TParam) : TypeEnv :=
 
 /-- src/jltypes.c:jl_typeof. Type objects have the runtime meta-type, not Type{T}. -/
 def typeOf (w : World) (heap : Heap) : Val → Result JType
-  | .bits t .. | .struct_ t .. => .ok t
+  | .bits t .. | .struct_ t .. | .address t _ => .ok t
   | .obj a => match heap[a]? with | some o => .ok o.ty | none => .gap "invalid heap address"
   | .type_ (.dt ..) => .ok (.dt w.wk.dataType [])
   | .type_ (.unionAll ..) => .ok (.dt w.wk.unionAll [])
@@ -166,10 +167,37 @@ mutual
   termination_by structural p
 end
 
+def outerVars : JType → List TVar × JType
+  | .unionAll v b => let (vs,t) := outerVars b; (v::vs,t)
+  | t => ([],t)
+
+/-- A type name's `UnionAll` wrapper, e.g. `GenericMemory`, the expected type in
+Julia's argument type errors. -/
+def typeNameWrapper (w : World) (n : Nat) : JType :=
+  match w.typenames[n]? with
+  | some d => d.params.foldr .unionAll (.dt n (d.params.map (fun v => .ty (.var v.id))))
+  | none => .dt n []
+
+/-- src/jltypes.c:inst_datatype_inner, "normalize types equal to wrappers": as a parameter, a type that equals the
+wrapper of its type name, such as `Type{<:Any}`, becomes that wrapper, `Type`. The two are equal if every parameter is
+a variable of its own with the declared bounds, in any order of the variables. -/
+def normalizeWrapper (w : World) (t : JType) : JType :=
+  match outerVars t with
+  | (vs@(_ :: _), .dt n ps) => Id.run do
+    let some d := w.typenames[n]? | return t
+    let ids := ps.filterMap fun | .ty (.var i) => some i | _ => none
+    unless ids.length == ps.length && ids.length == vs.length && d.params.length == ps.length && ids.eraseDups == ids do return t
+    let pairs := ids.zip (d.params.map (·.id))
+    let same := (ids.zip d.params).all fun (i, p) => match vs.find? (·.id == i) with
+      | some v => typeEgal pairs v.lower p.lower && typeEgal pairs v.upper p.upper
+      | none => false
+    return if same then typeNameWrapper w n else t
+  | _ => t
+
 /-- src/jltypes.c:jl_inst_arg_tuple_type with `leaf`: a type-valued argument
 dispatches as `Type{T}`. -/
 def dispatchType (w : World) (heap : Heap) : Val → Result JType
-  | .type_ t => .ok (.dt w.wk.type_ [.ty t])
+  | .type_ t => .ok (.dt w.wk.type_ [.ty (normalizeWrapper w t)])
   | v => typeOf w heap v
 
 /-- src/subtype.c:widen_Type. Argument-slot type variables bind `typeof(T)` for a
@@ -216,10 +244,29 @@ mutual
   termination_by structural ps
 end
 
-abbrev MatchEnv := List (Nat × (TParam × Bool))
+/-- Whether Julia keeps one object for all types equal to `t`. src/jltypes.c:inst_datatype_inner
+looks a type up before it makes one, except for a tuple type with an element type that is
+not concrete and for a type with free type variables. -/
+def storedOnce (w : World) (t : JType) : Result Bool :=
+  match t with
+  | .dt n ps => if n == w.wk.tuple then concreteParams w ps else .ok (freeParams ps == [])
+  | _ => .ok false
 
+/-- src/subtype.c:jl_varbinding_t: what a match has found out about a variable of the pattern. -/
+structure Binding where
+  /-- Its value, if an invariant position fixed it. Otherwise the least type above what its covariant positions
+  hold, which for the argument `Int` is `Type{Int}`. -/
+  value : TParam
+  fixed : Bool
+  /-- How many covariant positions of tuples held it so far. -/
+  covariant : Nat
+  deriving Repr, BEq
+
+abbrev MatchEnv := List (Nat × Binding)
+
+/-- The variables with a value that later positions cannot change. -/
 def MatchEnv.values (env : MatchEnv) : TypeEnv :=
-  env.map (fun (i,(p,_)) => (i,p))
+  env.filterMap fun (i, b) => if b.fixed then some (i, b.value) else none
 
 inductive MatchResult where
   | matched (env : MatchEnv) (alternatives : List MatchEnv := [])
@@ -243,6 +290,17 @@ def andThen (r : MatchResult) (f : MatchEnv → MatchResult) : MatchResult :=
   | .noMatch => .noMatch
   | .unsupported s => .unsupported s
 
+/-- src/subtype.c:forall_exists_subtype on a union inside the left type: Julia repeats the whole comparison for each
+member. These are the results of the members at their place, from the same environment. -/
+def forEach : List MatchResult → MatchResult
+  | [] => .noMatch
+  | [r] => r
+  | r :: rs => match r, forEach rs with
+    | .noMatch, _ | _, .noMatch => .noMatch
+    | .unsupported s, _ | _, .unsupported s => .unsupported s
+    | .matched e es, .matched f fs =>
+      if e == f && es == fs then r else .unsupported "a union whose members give a type variable different values"
+
 end MatchResult
 
 /-- src/subtype.c:subtype_tuple: on the left of a relation, a tuple type whose only
@@ -258,48 +316,35 @@ def quantifiedLengthTuple (w : World) (locals : List TVar) (qs : List TParam) : 
     else none
   | _, _ => none
 
-def addOccurrences (a b : Nat × Bool) : Nat × Bool := (a.1+b.1,a.2 || b.2)
-
 mutual
-  /-- src/subtype.c:diagonal constraints. Invariance and repeated covariance
-  are counted structurally; an unbounded Vararg can repeat its element type. A
-  UnionAll binding the same variable shadows it: Julia reuses a struct's `TypeVar` in
+  /-- src/subtype.c:var_occurs_inside: does the variable `id` occur in an invariant position of `t`, itself inside one
+  if `inv`? A UnionAll binding the same variable shadows it: Julia reuses a struct's `TypeVar` in
   its default constructor, `Complex(re::T, im::T) where T` with `Type{Complex}`. -/
-  def occurrences (w : World) (id : Nat) (inv : Bool) (t : JType) : Nat × Bool :=
+  def occursInvariant (w : World) (id : Nat) (inv : Bool) (t : JType) : Bool :=
     match t with
-    | .var i => if i == id then (if inv then 0 else 1, inv) else (0,false)
-    | .dt n ps => paramOccurrences w id (inv || n != w.wk.tuple) ps
-    | .union ts => unionOccurrences w id inv ts
-    | .unionAll v b => if v.id == id then (0,false) else occurrences w id inv b
-    | .vararg (some t) count =>
-      let c := occurrences w id inv t
-      let repeats := match count with
-        | some (.val (.bits _ _ n)) => min 2 n.toNat
-        | _ => 2
-      (c.1*repeats,c.2)
-    | .vararg none _ | .bottom => (0,false)
+    | .var i => i == id && inv
+    | .dt n ps => paramOccursInvariant w id (inv || n != w.wk.tuple) ps
+    | .union ts => anyOccursInvariant w id inv ts
+    | .unionAll (.mk i _ l u) b =>
+      i != id && (occursInvariant w id inv l || occursInvariant w id inv u || occursInvariant w id inv b)
+    | .vararg (some t) (some (.ty n)) => occursInvariant w id inv t || occursInvariant w id true n
+    | .vararg (some t) _ => occursInvariant w id inv t
+    | .vararg none _ | .bottom => false
   termination_by structural t
 
-  def paramOccurrences (w : World) (id : Nat) (inv : Bool) (ps : List TParam) : Nat × Bool :=
+  def paramOccursInvariant (w : World) (id : Nat) (inv : Bool) (ps : List TParam) : Bool :=
     match ps with
-    | [] => (0,false)
-    | .ty t::ps => addOccurrences (occurrences w id inv t) (paramOccurrences w id inv ps)
-    | .val _::ps => paramOccurrences w id inv ps
+    | [] => false
+    | .ty t::ps => occursInvariant w id inv t || paramOccursInvariant w id inv ps
+    | .val _::ps => paramOccursInvariant w id inv ps
   termination_by structural ps
 
-  def unionOccurrences (w : World) (id : Nat) (inv : Bool) (ts : List JType) : Nat × Bool :=
+  def anyOccursInvariant (w : World) (id : Nat) (inv : Bool) (ts : List JType) : Bool :=
     match ts with
-    | [] => (0,false)
-    | t::ts =>
-      let a := occurrences w id inv t
-      let b := unionOccurrences w id inv ts
-      (max a.1 b.1,a.2 || b.2)
+    | [] => false
+    | t::ts => occursInvariant w id inv t || anyOccursInvariant w id inv ts
   termination_by structural ts
 end
-
-def outerVars : JType → List TVar × JType
-  | .unionAll v b => let (vs,t) := outerVars b; (v::vs,t)
-  | t => ([],t)
 
 /-- src/subtype.c:forall_exists_equal on two quantified types over the same invariant
 type name `D` (not `Tuple`): `a = D{…, Y, …} where …` can never equal
@@ -353,33 +398,64 @@ def alphaRenamed (a b : JType) : Option (JType × JType × List Nat) :=
   then some (abody, substType (pairs.map fun (x, y) => (y, .ty (.var x))) bbody, avs.map (·.id))
   else none
 
+/-- src/subtype.c:simple_join, up to the form of the union. -/
 def joinType (a b : JType) : JType :=
-  if typeEgal [] a b then a else .union [a,b]
+  let members := fun (t : JType) => match t with | .union ts => ts | .bottom => [] | t => [t]
+  match (members b).filter fun t => !(members a).any (typeEgal [] · t) with
+  | [] => a
+  | new => if a == .bottom then b else .union (members a ++ new)
+
+/-- src/subtype.c:is_leaf_bound. -/
+def isLeafBound (w : World) (t : JType) : Result Bool :=
+  match t with
+  | .bottom => .ok true
+  | .dt n _ => if n == w.wk.type_ then .ok true else isConcrete w t
+  | _ => .ok false
+
+/-- src/subtype.c:subtype_unionall, the diagonal rule: a variable `v` that occurs more than once, and only in covariant
+positions of its scope `body`, stands for a concrete type, unless its own lower bound is not one. Does `b` break it? -/
+def breaksDiagonal (w : World) (v : TVar) (body : JType) (b : Binding) : Result Bool :=
+  if b.fixed || b.covariant <= 1 then .ok false
+  else if occursInvariant w v.id false body then .ok false
+  else do
+    if !(← isLeafBound w v.lower) then return false
+    match b.value with
+    | .ty t => return !(← isLeafBound w (← covariantType w (joinType v.lower t)))
+    | .val _ => return false
+
+/-- `breaksDiagonal` for the variables `vs` of `body`, the outermost first. Later ones belong to the scope of each. -/
+def checkDiagonals (w : World) : List TVar → JType → MatchEnv → MatchResult
+  | [], _, env => .matched env
+  | v::vs, body, env =>
+    match (env.lookup v.id).map (breaksDiagonal w v (vs.foldr .unionAll body)) with
+    | some (.ok true) => .noMatch
+    | some (.gap s) => .unsupported s
+    | some (.thrown _) | some (.ub _) => .unsupported "invalid concrete-type test"
+    | none | some (.ok false) => checkDiagonals w vs body env
 
 mutual
-  /-- src/subtype.c:subtype_var. Covariance contributes lower bounds; invariant
-  occurrences fix the parameter, independently of the order of arguments. -/
-  def bindParam (fuel : Nat) (w : World) (root : JType) (inv : Bool)
+  /-- src/subtype.c:subtype_var, var_gt, var_lt. Covariance contributes lower bounds; invariant
+  occurrences fix the parameter, independently of the order of arguments. `counted` says that
+  the variable stands in a tuple, not alone as a bound. `checkBound` compares the result with the bounds. -/
+  def bindParam (fuel : Nat) (w : World) (inv counted : Bool)
       (id : Nat) (value : TParam) (env : MatchEnv) : MatchResult :=
     match fuel with
     | 0 => .unsupported "variable binding depth exhausted"
     | fuel+1 =>
-      let set := fun p fixed => MatchResult.matched ((id,(p,fixed))::env.filter (fun p => p.1 != id))
+      let set := fun value fixed covariant =>
+        MatchResult.matched ((id,{ value, fixed, covariant })::env.filter (fun p => p.1 != id))
+      let here := if counted && !inv then 1 else 0
       match env.lookup id with
-      | none => set value inv
-      | some (old,fixed) =>
-        if paramEgal [] old value then set old (fixed || inv)
-        else match old,value with
+      | none => set value inv here
+      | some old =>
+        if paramEgal [] old.value value then set old.value (old.fixed || inv) (old.covariant + here)
+        else match old.value,value with
         | .ty a,.ty b =>
-          if fixed then
-            if inv then .noMatch
+          if old.fixed then
+            if inv then (closedEqual fuel w a b env).getD (.unsupported "a type variable with an open value")
             else (subtype fuel w b a).andThen (fun _ => .matched env)
-          else if inv then (subtype fuel w a b).andThen (fun _ => set value true)
-          else
-            let (count,hasInv) := occurrences w id false
-              (substType (env.values.filter (fun p => p.1 != id)) (outerVars root).2)
-            if !hasInv && count > 1 then .noMatch
-            else set (.ty (joinType a b)) false
+          else if inv then (subtype fuel w a b).andThen (fun _ => set value true old.covariant)
+          else set (.ty (joinType a b)) false (old.covariant + here)
         | _,_ => .noMatch
 
   /-- src/subtype.c:jl_subtype_env, subtype, subtype_tuple, subtype_unionall.
@@ -393,34 +469,56 @@ mutual
     | 0 => .unsupported "type relation depth exhausted"
     | fuel+1 =>
       if b == .dt w.wk.any [] || a == .bottom || typeEgal [] a b then .matched []
-      else
+      else match a with
+      -- src/subtype.c:forall_exists_subtype compares each member afresh, with variables of its own.
+      | .union ts => ts.foldl (fun r t => r.andThen fun _ => subtype fuel w t b) (.matched [])
+      | _ =>
       let (vs,body) := outerVars b
       let late := match a with | .unionAll .. => vs.map (·.id) | _ => []
-      (matchType fuel w vs b late false a body []).andThen (checkBounds fuel w vs)
+      ((matchType fuel w vs b late false false a body []).andThen (checkBounds fuel w vs)).andThen (checkDiagonals w vs body)
 
-  /-- src/subtype.c:subtype_ccheck, subtype_unionall. A local binder checks its
-  own bound; rechecking every enclosing binder here recursively reopens that scope. -/
+  /-- src/subtype.c:var_gt, var_lt, subtype_ccheck. A local binder checks its
+  own bound; rechecking every enclosing binder here recursively reopens that scope.
+  A lower bound restricts only a fixed variable: Julia joins it to the type of any other. -/
   def checkBound (fuel : Nat) (w : World) (scope : List TVar) (v : TVar) (env : MatchEnv) : MatchResult :=
     match fuel with
     | 0 => .unsupported "type bound depth exhausted"
     | fuel+1 => match env.lookup v.id with
       | none => .matched env
-      | some (.val _,_) =>
-        if v.lower == .bottom && v.upper == .dt w.wk.any [] then .matched env else .noMatch
-      | some (.ty t,_) =>
-        let lower := substType env.values v.lower
-        let upper := substType env.values v.upper
-        (matchType fuel w scope lower [] false lower t env).andThen (fun e =>
-          matchType fuel w scope upper [] false t upper e)
+      | some b =>
+        let any := JType.dt w.wk.any []
+        match b.value with
+        | .val _ => if v.lower == .bottom && v.upper == any then .matched env else .noMatch
+        | .ty t =>
+          let (lower, upper) := (substType env.values v.lower, substType env.values v.upper)
+          let below := fun (_ : Unit) => matchType fuel w scope upper [] false false t upper env
+          if lower == .bottom then below ()
+          else if freeType lower != [] then .unsupported "a type variable with another one in its lower bound"
+          else
+            -- Julia takes an argument whose type is the lower bound even if the upper bound excludes it.
+            let ordered := upper == any || freeType upper == [] &&
+              match subtype fuel w lower upper with | .matched .. => true | _ => false
+            if !ordered then .unsupported "a type variable with a lower bound that may not be below its upper bound"
+            else if b.fixed then (subtype fuel w lower t).andThen (fun _ => below ())
+            else below ()
 
+  /-- Check the bounds of `vs`, again whenever a bound changed the value of another variable. -/
   def checkBounds (fuel : Nat) (w : World) (vs : List TVar) (env : MatchEnv) : MatchResult :=
     match fuel with
     | 0 => .unsupported "type bounds depth exhausted"
     | fuel+1 =>
       let checked : MatchResult := vs.foldl
         (fun r v => r.andThen (checkBound fuel w vs v)) (.matched env)
-      checked.andThen (fun e =>
-        if e.length > env.length then checkBounds fuel w vs e else .matched e)
+      if vs.all (fun v => freeType v.upper == []) then checked
+      else checked.andThen fun e =>
+        let same := vs.all fun v => match env.lookup v.id, e.lookup v.id with
+          | some a, some b => a.fixed == b.fixed && paramEgal [] a.value b.value
+          | none, none => true
+          | _, _ => false
+        if same then .matched e
+        -- Checking a bound again finds the same covariant positions.
+        else (checkBounds fuel w vs e).andThen fun e' => .matched (e'.map fun (i, b) =>
+          (i, { b with covariant := ((e.lookup i).map (·.covariant)).getD b.covariant }))
 
   /-- src/subtype.c:forall_exists_equal: types that mention no TypeVar once the fixed
   bindings of `env` are substituted are equal exactly when each is a subtype of the
@@ -429,8 +527,7 @@ mutual
     match fuel with
     | 0 => none
     | fuel+1 =>
-      let fixed := env.filterMap fun (i, (p, f)) => if f then some (i, p) else none
-      let (a, b) := (substType fixed a, substType fixed b)
+      let (a, b) := (substType env.values a, substType env.values b)
       if freeType a != [] || freeType b != [] then none
       else some (match subtype fuel w a b with
         | .matched .. => match subtype fuel w b a with
@@ -441,39 +538,27 @@ mutual
   /-- `late` lists the variables of `vars` chosen after the left type's own UnionAll
   variables at this position (src/subtype.c opens a left UnionAll first). -/
   def matchType (fuel : Nat) (w : World) (vars : List TVar) (root : JType) (late : List Nat)
-      (inv : Bool) (a b : JType) (env : MatchEnv) : MatchResult :=
+      (inv counted : Bool) (a b : JType) (env : MatchEnv) : MatchResult :=
     match fuel with
     | 0 => .unsupported "type matching depth exhausted"
     | fuel+1 =>
       if (!inv && a == .bottom) || typeEgal [] a b then .matched env
-      else match a with
-      | .union ts =>
-        if inv then matchTypeCore fuel w vars root late inv a b env
-        else ts.foldl (fun r t => r.andThen (fun e => matchType fuel w vars root late false t b e)) (.matched env)
-      | _ => matchTypeCore fuel w vars root late inv a b env
+      else match a, b with
+      | .union _, .var _ => matchTypeCore fuel w vars root late inv counted a b env
+      | .union ts, _ =>
+        if inv then matchTypeCore fuel w vars root late inv counted a b env
+        else .forEach (ts.map fun t => matchType fuel w vars root late false counted t b env)
+      | _, _ => matchTypeCore fuel w vars root late inv counted a b env
 
   def matchTypeCore (fuel : Nat) (w : World) (vars : List TVar) (root : JType) (late : List Nat)
-      (inv : Bool) (a b : JType) (env : MatchEnv) : MatchResult :=
+      (inv counted : Bool) (a b : JType) (env : MatchEnv) : MatchResult :=
     match fuel with
     | 0 => .unsupported "type matching depth exhausted"
     | fuel+1 =>
       if typeEgal [] a b then .matched env
       else match b with
       | .var i =>
-        if vars.any (fun v => v.id == i) then
-          let (count,hasInv) := occurrences w i false (substType (env.values.filter (fun p => p.1 != i)) (outerVars root).2)
-          let actual := if inv || hasInv then Result.ok a else covariantType w a
-          match actual with
-          | .ok a =>
-            if !inv && !hasInv && count > 1 then
-              match isConcrete w a with
-              | .ok true => bindParam fuel w root inv i (.ty a) env
-              | .ok false => .noMatch
-              | .gap s => .unsupported s
-              | _ => .unsupported "invalid concrete-type test"
-            else bindParam fuel w root inv i (.ty a) env
-          | .gap s => .unsupported s
-          | _ => .unsupported "invalid covariant type kind"
+        if vars.any (fun v => v.id == i) then bindParam fuel w inv counted i (.ty a) env
         else .unsupported "free TypeVar in signature"
       | .unionAll v body =>
         if inv then
@@ -492,25 +577,26 @@ mutual
             if distinctlyNamed w a b || invariantlyDistinct w a b || invariantlyDistinct w b a then .noMatch
             else match alphaRenamed a b with
               | some (abody, renamed, bound) =>
-                match matchType fuel w vars root [] true abody renamed env with
+                match matchType fuel w vars root [] true false abody renamed env with
                 | .matched e alts =>
                   let captures := (e :: alts).any fun e =>
-                    e.any fun (_, (p, _)) => (freeParam p).any bound.contains
+                    e.any fun (_, b) => (freeParam b.value).any bound.contains
                   if captures then gap () else .matched e alts
                 | _ => gap ()
               | none => gap ()
           | _ => gap ()
         else
           let late := match a with | .unionAll .. => v.id :: late | _ => late
-          (matchType fuel w (v::vars) body late false a body env).andThen (fun e =>
+          (matchType fuel w (v::vars) body late false counted a body env).andThen (fun e =>
             (checkBound fuel w (v::vars) v e).andThen (fun e =>
-              .matched (e.filter (fun p => p.1 != v.id))))
+              (checkDiagonals w [v] body e).andThen (fun e =>
+                .matched (e.filter (fun p => p.1 != v.id)))))
       | .union ts =>
         if inv then
           let excluded := ts.any (fun t => freeType t == [] &&
             match subtype fuel w t a with | .noMatch => true | _ => false)
           if excluded then .noMatch else .unsupported "invariant union parameter relation"
-        else ts.foldl (fun r t => r.orElse (matchType fuel w vars root late false a t env)) .noMatch
+        else ts.foldl (fun r t => r.orElse (matchType fuel w vars root late false counted a t env)) .noMatch
       | .bottom => .noMatch
       | .vararg .. => .unsupported "Vararg outside a tuple"
       | .dt n ps =>
@@ -519,7 +605,7 @@ mutual
         | .bottom => if inv then .noMatch else .matched env
         | .union ts =>
           if inv then .noMatch
-          else ts.foldl (fun r t => r.andThen (fun e => matchType fuel w vars root late false t b e)) (.matched env)
+          else ts.foldl (fun r t => r.andThen (fun e => matchType fuel w vars root late false counted t b e)) (.matched env)
         | .unionAll .. =>
           if inv then
             if n == w.wk.tuple then
@@ -540,7 +626,7 @@ mutual
                 | .ok parent =>
                   let free := freeType parent
                   let lifted := (localVars.filter (fun v => free.contains v.id)).foldr JType.unionAll parent
-                  matchType fuel w vars root late false lifted b env
+                  matchType fuel w vars root late false counted lifted b env
                 | .gap s => .unsupported s
                 | _ => .unsupported "invalid quantified supertype relation"
             | _ => .unsupported "left UnionAll type relation"
@@ -581,7 +667,7 @@ mutual
               | _ => .unsupported "invalid kind of a Type parameter"
             | _ => .unsupported "Type with other than one parameter"
           else match superType w a with
-            | .ok s => if s == a then .noMatch else matchType fuel w vars root [] false s b env
+            | .ok s => if s == a then .noMatch else matchType fuel w vars root [] false counted s b env
             | .gap s => .unsupported s
             | _ => .unsupported "invalid supertype relation"
 
@@ -593,9 +679,9 @@ mutual
       | [],[] => .matched env
       | p::ps,q::qs =>
         let r := if paramEgal [] p q then .matched env else match p,q with
-          | _,.ty (.var i) => if vars.any (fun v => v.id == i) then bindParam fuel w root true i p env
+          | _,.ty (.var i) => if vars.any (fun v => v.id == i) then bindParam fuel w true false i p env
                               else .unsupported "free invariant parameter"
-          | .ty a,.ty b => matchType fuel w vars root [] true a b env
+          | .ty a,.ty b => matchType fuel w vars root [] true false a b env
           | .val a,.val b => if egal a b then .matched env else .noMatch
           | _,_ => .noMatch
         r.andThen (matchParams fuel w vars root ps qs)
@@ -617,9 +703,9 @@ mutual
         let r := match count with
           | none => .matched env
           | some (.ty (.var i)) =>
-            if !unbounded then bindParam fuel w root true i (.val (intVal w actual.length)) env
+            if !unbounded then bindParam fuel w true false i (.val (intVal w actual.length)) env
             else match env.lookup i with
-              | some (.val _,_) => .noMatch
+              | some { value := .val _, .. } => .noMatch
               | some _ => .unsupported "unbounded Vararg against a bound Vararg length"
               | none => match vars.find? (·.id == i) with
                 | some v =>
@@ -630,13 +716,15 @@ mutual
           | some (.val v) => if !unbounded && asNat v == some actual.length then .matched env else .noMatch
           | _ => .unsupported "non-value Vararg length"
         actual.foldl (fun r p => r.andThen (fun e => match p with
-          | .ty (.vararg a none) => matchType fuel w vars root [] false (a.getD any) (elt.getD any) e
-          | .ty a => matchType fuel w vars root [] false a (elt.getD any) e
+          -- Twice, because the actual tuple can have several such elements.
+          | .ty (.vararg a none) => (matchType fuel w vars root [] false true (a.getD any) (elt.getD any) e).andThen
+              (matchType fuel w vars root [] false true (a.getD any) (elt.getD any))
+          | .ty a => matchType fuel w vars root [] false true a (elt.getD any) e
           | _ => .unsupported "tuple parameter is not a type")) r
       | [],[] => .matched env
       | [.ty (.vararg _ none)],_ => .noMatch
       | .ty a::as,.ty b::bs =>
-        (matchType fuel w vars root [] false a b env).andThen (matchTuple fuel w vars root as bs)
+        (matchType fuel w vars root [] false true a b env).andThen (matchTuple fuel w vars root as bs)
       | _,_ => .noMatch
 
   /-- src/subtype.c:forall_exists_equal on two tuple types: equal element by element. A
@@ -652,23 +740,23 @@ mutual
       let any := JType.dt w.wk.any []
       match actual,pattern with
       | [],[] => .matched env
-      | [.ty (.vararg a none)],[.ty (.vararg b none)] => matchType fuel w vars root [] true (a.getD any) (b.getD any) env
+      | [.ty (.vararg a none)],[.ty (.vararg b none)] => matchType fuel w vars root [] true false (a.getD any) (b.getD any) env
       | [.ty (.vararg ..)],[.ty (.vararg ..)] => .unsupported "invariant Vararg length relation"
       | _,[.ty (.vararg elt count)] =>
         if actual.any isVararg then .unsupported "invariant Vararg against a longer tuple"
         else
           let r := match count with
             | none => .noMatch
-            | some (.ty (.var i)) => bindParam fuel w root true i (.val (intVal w actual.length)) env
+            | some (.ty (.var i)) => bindParam fuel w true false i (.val (intVal w actual.length)) env
             | some (.val v) => if asNat v == some actual.length then .matched env else .noMatch
             | _ => .unsupported "non-value Vararg length"
           actual.foldl (fun r p => r.andThen (fun e => match p with
-            | .ty a => matchType fuel w vars root [] true a (elt.getD any) e
+            | .ty a => matchType fuel w vars root [] true false a (elt.getD any) e
             | _ => .noMatch)) r
       | [.ty (.vararg _ none)],_ => .noMatch
       | [.ty (.vararg ..)],_ => .unsupported "invariant Vararg length relation"
       | .ty a::as,.ty b::bs =>
-        (matchType fuel w vars root [] true a b env).andThen (matchTupleInvariant fuel w vars root as bs)
+        (matchType fuel w vars root [] true false a b env).andThen (matchTupleInvariant fuel w vars root as bs)
       | _,_ => .noMatch
 
   /-- src/subtype.c:subtype_unionall with the left type's variables `locals` universally
@@ -743,44 +831,79 @@ where
         | _ => none
     | _, _ => none
 
+/-- The names of the DataTypes that `t` is made of, or `none` if a type variable or `Any` is among them. A DataType
+that is a subtype of `t` has one of these names on its supertype chain. -/
+def headNames (w : World) : JType → Option (List Nat)
+  | .dt n _ => if n == w.wk.any then none else some [n]
+  | .union ts => unionNames ts
+  | .unionAll _ b => headNames w b
+  | .bottom => some []
+  | .var _ | .vararg .. => none
+where
+  unionNames : List JType → Option (List Nat)
+    | [] => some []
+    | t::ts => match headNames w t, unionNames ts with
+      | some ns, some ms => some (ns ++ ms)
+      | _, _ => none
+
+/-- `headNames` of a tuple parameter in a signature with the variables `vs`: an argument for the parameter `T` is
+below the upper bound of `T`, unless its type is a lower bound (`checkBound`). -/
+def paramNames (w : World) (vs : List TVar) : TParam → Option (List Nat)
+  | .ty (.var i) => (vs.find? (·.id == i)).bind fun v => if v.lower == .bottom then headNames w v.upper else none
+  | .ty t => headNames w t
+  | .val _ => none
+
+/-- Is one of these `names` on the supertype chain of the argument, as far as both are known? -/
+def namesFit : Option (List Nat) → Option (List Nat) → Bool
+  | some names, some chain => names.any chain.contains
+  | _, _ => true
+
 /-- src/typemap.c: like Julia's method-table index, rule out a signature cheaply
 before the full subtype test. `false` only when `matchSignatureTypes` finds no
-match: the arity does not fit, or a fixed tuple parameter names a DataType other
-than `Any` that is not on the argument's supertype chain (`chains`, from
-`headChain`). -/
+match: the arity does not fit, or none of the DataTypes that a tuple parameter
+is made of is on the argument's supertype chain (`chains`, from `headChain`). -/
 def mayMatch (w : World) (sig : JType) (chains : List (Option (List Nat))) : Bool :=
   match (outerVars sig).2 with
-  | .dt n ps => n != w.wk.tuple || go ps chains
+  | .dt n ps => n != w.wk.tuple || go (outerVars sig).1 ps chains
   | _ => true
 where
-  go : List TParam → List (Option (List Nat)) → Bool
+  go (vs : List TVar) : List TParam → List (Option (List Nat)) → Bool
     | .ty (.vararg ..)::_, _ => true
     | [], [] => true
     | [], _::_ | _::_, [] => false
-    | p::ps, c::cs =>
-      (match p, c with
-        | .ty (.dt n _), some chain => n == w.wk.any || chain.contains n
-        | _, _ => true) && go ps cs
+    | p::ps, c::cs => namesFit (paramNames w vs p) c && go vs ps cs
 
 /-- A gap from the relation `a <: b`; running out of depth names the two types. -/
 def relationGap (w : World) (s : String) (a b : JType) : Result α :=
   if s.endsWith "depth exhausted" then .gap s!"{s}: {typeLabel w 5 a} <: {typeLabel w 5 b}" else .gap s
 
+/-- src/subtype.c:subtype_unionall, "fill variable values into `envout`": the value that a match gives the static
+parameter `v`. It is `v` itself, which Julia reports as undefined, unless `v` is fixed or its least value is concrete. -/
+def staticParameter (w : World) (env : MatchEnv) (v : TVar) : Result Val := do
+  if freeType v.lower != [] then return ← .gap "a type variable with another one in its lower bound"
+  match env.lookup v.id with
+  | some { value := .val x, .. } => return x
+  | some { value := .ty t, fixed := true, .. } =>
+    -- Julia returns the lower bound itself if the two are equal, and `===` can tell them apart.
+    if v.lower != .bottom && !typeEgal [] v.lower t (names := true) then
+      match subtype (relationFuel w) w t v.lower with
+      | .noMatch => pure ()
+      | _ => return ← .gap "a type variable that equals its lower bound, written in another way"
+    return .type_ t
+  | loose =>
+    let least ← covariantType w (match loose with | some { value := .ty t, .. } => joinType v.lower t | _ => v.lower)
+    if least != .bottom && (← isLeafBound w least) then return .type_ least else return .tvar v
+
 /-- src/gf.c:jl_type_intersection_env_s on the dispatch types of the arguments.
 Keep static parameters in where order. -/
 def matchSignatureTypes (w : World) (sig : JType) (actual : List JType) : Result (Option (List Val)) := do
   let (vs,body) := outerVars sig
-  let r := (matchType (relationFuel w) w vs sig [] false
-    (.dt w.wk.tuple (actual.map TParam.ty)) body []).andThen (checkBounds (relationFuel w) w vs)
+  let r := ((matchType (relationFuel w) w vs sig [] false false
+    (.dt w.wk.tuple (actual.map TParam.ty)) body []).andThen (checkBounds (relationFuel w) w vs)).andThen (checkDiagonals w vs body)
   match r with
   | .noMatch => pure none
   | .unsupported s => relationGap w s (.dt w.wk.tuple (actual.map TParam.ty)) sig
-  | .matched env _ =>
-    let ps := vs.map (fun v => match env.lookup v.id with
-      | some (.ty t,_) => Val.type_ t
-      | some (.val x,_) => x
-      | none => Val.tvar v)
-    pure (some ps)
+  | .matched env _ => return some (← vs.mapM (staticParameter w env))
 
 def matchSignature (w : World) (heap : Heap) (sig : JType) (values : List Val) : Result (Option (List Val)) := do
   matchSignatureTypes w sig (← values.mapM (dispatchType w heap))
@@ -800,6 +923,39 @@ def isSubtype (w : World) (a b : JType) : Result Bool :=
     | .matched _ _ => .ok true
     | .noMatch => .ok false
     | .unsupported s => relationGap w s a b
+
+mutual
+  def quantified : JType → Bool
+    | .unionAll .. => true
+    | .dt _ ps => quantifiedParams ps
+    | .union ts => quantifiedMembers ts
+    | .vararg (some t) _ => quantified t
+    | _ => false
+  def quantifiedParams : List TParam → Bool
+    | [] => false
+    | .ty t :: ps => quantified t || quantifiedParams ps
+    | .val _ :: ps => quantifiedParams ps
+  def quantifiedMembers : List JType → Bool
+    | [] => false
+    | t :: ts => quantified t || quantifiedMembers ts
+end
+
+/-- Is the type object `a` the object `b`? src/jltypes.c:typekey_eq: Julia keeps one object for all equal types with
+the same type name, however their variables are written, except for `Type{T}` and tuple types that no value has. -/
+def sameType (w : World) (a b : JType) (ofValues := false) : Result Bool := do
+  if typeEgal [] a b true then return true
+  if !quantified a && !quantified b then return false
+  match a, b with
+  -- src/builtins.c:egal_types compares the names of the outermost variables first.
+  | .unionAll v _, .unionAll u _ => if v.name != u.name then return false
+  | _, _ => pure ()
+  if !(← isSubtype w a b) then return false
+  if !(← isSubtype w b a) then return false
+  if ofValues then return true
+  match a, b with
+  | .dt n _, .dt m _ => if n == m && n != w.wk.tuple && n != w.wk.type_ then return true
+  | _, _ => pure ()
+  .gap "whether two equal types that are written differently are one object"
 
 mutual
   def flattenUnion (t : JType) : Result (List JType) :=
@@ -950,6 +1106,7 @@ def validValueParameter (fuel : Nat) (w : World) (v : Val) : Result Bool :=
   match fuel with
   | 0 => .gap "nested value parameter depth exhausted"
   | fuel+1 => match v with
+    | .address .. => .gap addressChoiceGap
     | .sym _ => .ok true
     | .struct_ (.dt n _) fs =>
       if n == w.wk.tuple then
@@ -1024,6 +1181,7 @@ mutual
   dispatch can inspect a parameter, including one inside an isbits struct. -/
   def parameterNeedsAddress (w : World) (v : Val) : Bool :=
     match v with
+    | .address .. => true
     | .bits t _ b => isPointerType w t && isAddress b.toNat
     | .struct_ _ fields => parametersNeedAddress w fields
     | _ => false
@@ -1054,6 +1212,10 @@ def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) 
   if head == .dt w.wk.union [] then
     let ts ← ps.mapM (fun p => match p with | .ty t => pure t | .val v => typeArgError w "Union" v)
     return .type_ (← normalizeUnion w ts)
+  let normalize : TParam → TParam
+    | .ty t => .ty (normalizeWrapper w t)
+    | p => p
+  let ps := ps.map normalize
   if tupleHead then
     let ts ← ps.mapM (fun p => match p with
       | .ty t => pure (TParam.ty t)
@@ -1076,7 +1238,7 @@ def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) 
   else
     let env := parameterEnv vs ps
     let _ ← (vs.zip args).mapM (fun (v,x) =>
-      match checkBounds (relationFuel w) w [v] (env.map (fun (i,p) => (i,(p,true)))) with
+      match checkBounds (relationFuel w) w [v] (env.map (fun (i,p) => (i,{ value := p, fixed := true, covariant := 0 }))) with
       | .unsupported s => Result.gap s
       | .noMatch => do
         let name := match body with

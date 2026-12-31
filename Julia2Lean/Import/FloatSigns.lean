@@ -126,4 +126,94 @@ theorem read32_copy (a : BitVec 32) (y : Float32) :
       (float_nan_of_bits32 _ (copy_nan32 Float32.nan.toBits.toBitVec _ (by decide))).symm
   · rw [read32_bits a h]
 
+theorem read64_copy_self (a : BitVec 64) : read64 (copySignBits 64 a a) = read64 a := by
+  unfold copySignBits; dsimp only
+  have h : a.toNat % 2^(64 - 1) + a.toNat / 2^(64 - 1) * 2^(64 - 1) = a.toNat := by omega
+  rw [h, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+theorem read32_copy_self (a : BitVec 32) : read32 (copySignBits 32 a a) = read32 a := by
+  unfold copySignBits; dsimp only
+  have h : a.toNat % 2^(32 - 1) + a.toNat / 2^(32 - 1) * 2^(32 - 1) = a.toNat := by omega
+  rw [h, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+
+theorem abs_read64_copy (a b : BitVec 64) : (read64 (copySignBits 64 a b)).abs = (read64 a).abs := by
+  rw [← read64_abs, ← read64_abs]
+  unfold copySignBits; dsimp only
+  have h : (BitVec.ofNat 64 (a.toNat % 2^(64 - 1) + b.toNat / 2^(64 - 1) * 2^(64 - 1))).toNat % 9223372036854775808 =
+      a.toNat % 9223372036854775808 := by
+    have hb := b.isLt
+    rw [BitVec.toNat_ofNat]
+    omega
+  rw [h]
+
+theorem abs_read32_copy (a b : BitVec 32) : (read32 (copySignBits 32 a b)).abs = (read32 a).abs := by
+  rw [← read32_abs, ← read32_abs]
+  unfold copySignBits; dsimp only
+  have h : (BitVec.ofNat 32 (a.toNat % 2^(32 - 1) + b.toNat / 2^(32 - 1) * 2^(32 - 1))).toNat % 2147483648 =
+      a.toNat % 2147483648 := by
+    have hb := b.isLt
+    rw [BitVec.toNat_ofNat]
+    omega
+  rw [h]
+
+theorem isNaN_read64_copy (a b : BitVec 64) : (read64 (copySignBits 64 a b)).isNaN = (read64 a).isNaN := by
+  unfold copySignBits; dsimp only
+  rw [read64_ofNat, ← float_nan_bits, show (read64 a).isNaN = isNaNBits 64 a.toNat from (float_nan_bits a.toNat).symm]
+  simp only [isNaNBits, show exponentBits 64 = 11 from rfl, show fractionBits 64 = 52 from rfl]
+  have ha := a.isLt; have hb := b.isLt
+  have h1 : (a.toNat % 2^(64 - 1) + b.toNat / 2^(64 - 1) * 2^(64 - 1)) / 2^52 % 2^11 = a.toNat / 2^52 % 2^11 := by omega
+  have h2 : (a.toNat % 2^(64 - 1) + b.toNat / 2^(64 - 1) * 2^(64 - 1)) % 2^52 = a.toNat % 2^52 := by omega
+  rw [h1, h2]
+
+theorem isNaN_read32_copy (a b : BitVec 32) : (read32 (copySignBits 32 a b)).isNaN = (read32 a).isNaN := by
+  unfold copySignBits; dsimp only
+  rw [read32_ofNat, ← float_nan_bits32, show (read32 a).isNaN = isNaNBits 32 a.toNat from (float_nan_bits32 a.toNat).symm]
+  simp only [isNaNBits, show exponentBits 32 = 8 from rfl, show fractionBits 32 = 23 from rfl]
+  have ha := a.isLt; have hb := b.isLt
+  have h1 : (a.toNat % 2^(32 - 1) + b.toNat / 2^(32 - 1) * 2^(32 - 1)) / 2^23 % 2^8 = a.toNat / 2^23 % 2^8 := by omega
+  have h2 : (a.toNat % 2^(32 - 1) + b.toNat / 2^(32 - 1) * 2^(32 - 1)) % 2^23 = a.toNat % 2^23 := by omega
+  rw [h1, h2]
+
+theorem read64_copy_abs_rhs (a b : BitVec 64) :
+    read64 (copySignBits 64 a (BitVec.ofNat 64 (b.toNat % 9223372036854775808))) = (read64 a).abs := by
+  rw [← read64_abs]
+  unfold copySignBits; dsimp only
+  have h : (BitVec.ofNat 64 (b.toNat % 9223372036854775808)).toNat / 2^(64 - 1) = 0 := by
+    rw [BitVec.toNat_ofNat]; omega
+  rw [h, Nat.zero_mul, Nat.add_zero]
+
+theorem read32_copy_abs_rhs (a b : BitVec 32) :
+    read32 (copySignBits 32 a (BitVec.ofNat 32 (b.toNat % 2147483648))) = (read32 a).abs := by
+  rw [← read32_abs]
+  unfold copySignBits; dsimp only
+  have h : (BitVec.ofNat 32 (b.toNat % 2147483648)).toNat / 2^(32 - 1) = 0 := by
+    rw [BitVec.toNat_ofNat]; omega
+  rw [h, Nat.zero_mul, Nat.add_zero]
+
+theorem read64_copy_int (a : BitVec 64) (i : Int) :
+    read64 (copySignBits 64 a (BitVec.ofNat 64 (fromIntegerFloat 64 i))) =
+      copySign64 (read64 a) (Float.ofModel (Float.Model.ofInt i)) := by
+  have hb : BitVec.ofNat 64 (fromIntegerFloat 64 i) = (Float.ofModel (Float.Model.ofInt i)).toBits.toBitVec := by
+    change BitVec.ofNat 64 (Float.ofModel (Float.Model.ofInt i)).toBits.toBitVec.toNat = _
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  rw [hb, read64_copy]
+
+theorem read32_copy_int (a : BitVec 32) (i : Int) :
+    read32 (copySignBits 32 a (BitVec.ofNat 32 (fromIntegerFloat 32 i))) =
+      copySign32 (read32 a) (Float32.ofModel (Float32.Model.ofInt i)) := by
+  have hb : BitVec.ofNat 32 (fromIntegerFloat 32 i) = (Float32.ofModel (Float32.Model.ofInt i)).toBits.toBitVec := by
+    change BitVec.ofNat 32 (Float32.ofModel (Float32.Model.ofInt i)).toBits.toBitVec.toNat = _
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  rw [hb, read32_copy]
+
+theorem read64_copy_nan (b : BitVec 64) : read64 (copySignBits 64 Float.nan.toBits.toBitVec b) = Float.nan := by
+  unfold copySignBits
+  rw [read64_ofNat]
+  exact float_nan_of_bits _ (copy_nan64 Float.nan.toBits.toBitVec b (by decide))
+
+theorem read32_copy_nan (b : BitVec 32) : read32 (copySignBits 32 Float32.nan.toBits.toBitVec b) = Float32.nan := by
+  unfold copySignBits
+  rw [read32_ofNat]
+  exact float_nan_of_bits32 _ (copy_nan32 Float32.nan.toBits.toBitVec b (by decide))
+
 end J2L.Import

@@ -1,0 +1,16 @@
+name = "everydayengine"
+defaultTargets = ["EngineLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../../.."
+
+[[input_file]]
+name = "engine.jl"
+
+[[lean_lib]]
+name = "Engine"
+needs = ["engine.jl"]
+
+[[lean_lib]]
+name = "EngineLaws"

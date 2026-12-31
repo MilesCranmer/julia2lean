@@ -17,15 +17,15 @@ def size : Tree → Nat
   | unary _ l => 1 + l.size
   | binary _ l r => 1 + l.size + r.size
 
-/-- `Made heap t heap' a`: from `heap`, calls of the package's constructors, arguments first,
-return the tree `t` at address `a` and leave `heap'`. -/
-inductive Made : Heap → Tree → Heap → Nat → Prop
-  | const {h h' a x} : CallReturns Package.world Package.constant [number x] h (.obj a) h' → Made h (.const x) h' a
-  | var {h h' a i} : CallReturns Package.world Package.variable [number i] h (.obj a) h' → Made h (.var i) h' a
+/-- `Made heap t heap' v`: from `heap`, calls of the package's constructors, arguments first,
+return `v`, which is the tree `t`, and leave `heap'`. -/
+inductive Made : Heap → Tree → Heap → Val → Prop
+  | const {h h' a x} : CallReturns Package.world Package.constant [number x] h a h' → Made h (.const x) h' a
+  | var {h h' a i} : CallReturns Package.world Package.variable [number i] h a h' → Made h (.var i) h' a
   | unary {h h₁ h' a b op l} : Made h l h₁ a →
-      CallReturns Package.world Package.unary [number op, .obj a] h₁ (.obj b) h' → Made h (.unary op l) h' b
+      CallReturns Package.world Package.unary [number op, a] h₁ b h' → Made h (.unary op l) h' b
   | binary {h h₁ h₂ h' a b c op l r} : Made h l h₁ a → Made h₁ r h₂ b →
-      CallReturns Package.world Package.binary [number op, .obj a, .obj b] h₂ (.obj c) h' → Made h (.binary op l r) h' c
+      CallReturns Package.world Package.binary [number op, a, b] h₂ c h' → Made h (.binary op l r) h' c
 
 theorem made (t : Tree) : ∀ heap, heap.Tidy Package.world → heap.size + 3 * t.size < 2 ^ 21 → ∃ heap' a,
     Made heap t heap' a ∧ heap.Grown Package.world heap' ∧ heap'.size ≤ heap.size + 3 * t.size ∧ At heap' a t := by
@@ -71,7 +71,7 @@ theorem built (t : Tree) (h : t.size ≤ 699000) : ∃ session heap a, initialHe
 returns `x`. -/
 def Computes (f : Val) (t : Tree) (x : Val) : Prop :=
   ∃ session heap a, initialHeap Package.world = .ok session ∧ Made session t heap a ∧
-    ∃ enough, ∀ fuel, enough ≤ fuel → (runOn Package.world heap fuel f [.obj a]).outcome = .returned x
+    ∃ enough, ∀ fuel, enough ≤ fuel → (runOn Package.world heap fuel f [a]).outcome = .returned x
 
 end Tree
 
@@ -106,7 +106,7 @@ theorem hasops_from_scratch (t : Tree) (h : t.size ≤ 699000) : Computes Packag
 theorem same_from_scratch (s t : Tree) (h : s.size + t.size ≤ 699000) :
     ∃ session heap₁ heap a b, initialHeap Package.world = .ok session ∧ Tree.Made session s heap₁ a ∧ Tree.Made heap₁ t heap b ∧
       ∃ enough, ∀ fuel, enough ≤ fuel →
-        (runOn Package.world heap fuel Package.same [.obj a, .obj b]).outcome = .returned (number (same s t)) := by
+        (runOn Package.world heap fuel Package.same [a, b]).outcome = .returned (number (same s t)) := by
   obtain ⟨session, hi, ht, hs⟩ := Tree.session
   obtain ⟨heap₁, a, made₁, grown₁, size₁, layout₁⟩ := s.made session ht (by omega)
   obtain ⟨heap, b, made₂, grown₂, size₂, layout₂⟩ := t.made heap₁ (grown₁.tidy ht) (by omega)

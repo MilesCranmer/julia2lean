@@ -91,104 +91,63 @@ example (t : Tree) : same t t = true := by refute
 
 You need [elan](https://github.com/leanprover/elan) for Lean and [juliaup](https://github.com/JuliaLang/juliaup) for Julia 1.13.3 (`juliaup add 1.13.3`). Set the environment variable `JULIA` to use a Julia 1.13.3 other than `julia +1.13.3`.
 
-To prove laws about your own Julia package, create a `lean/` folder next to `src/`. Run `julia +1.13.3 --project=. -e 'using Pkg; Pkg.instantiate()'` in the package root to install dependencies and create `Manifest.toml`.
+In the root of a Julia package, or any folder with Julia code, run:
 
-In `lean/functions.jl`, call your package with concrete argument types. For the [test package](tests/import/packages/Toy):
+```sh
+curl -fsSL https://raw.githubusercontent.com/MilesCranmer/julia2lean/main/init.sh | sh
+```
+
+It creates a `lean/` folder and leaves everything else untouched:
+
+- `lean/functions.jl`: the Julia functions to verify, starting with `double(x::Int) = 2x` (and `using MyPkg` in a package)
+- `lean/Functions.lean`: imports `functions.jl` into Lean
+- `lean/Laws.lean`: `#print double`, a proved law, and a commented-out false law
+- `lean/lakefile.toml`, `lean/lean-toolchain` and `lean/.gitignore`, plus `lean/Project.toml` and `lean/Manifest.toml` linked to `..` when run in a package
+
+Build the project:
+
+```sh
+cd lean && lake build
+```
+
+Lean imports `functions.jl` and checks `Laws.lean`. Remove the dashes on the false law in `Laws.lean` and run `lake build` again to see `refute` print a counterexample from Julia. The first import takes from half a minute to about ten minutes for functions that run through much of a large package, and about 1 GB of memory per method imported at the same time. Editing only `Laws.lean` reuses the compiled `Functions` module; editing `functions.jl` or the package's source re-runs the import and re-checks the laws.
+
+To verify a function of your own, add a wrapper with concrete argument types in `lean/functions.jl`, state the law in `lean/Laws.lean`, and run `lake build`:
 
 ```julia
-using Toy
+# lean/functions.jl
+using MyPkg
 increment(x::Int64) = stepbyone(x)
 ```
 
-In `lean/Functions.lean`, import the wrapper:
-
 ```lean
-import Julia2Lean
-import_julia "functions.jl"
-```
-
-In `lean/Laws.lean`, import the compiled functions and prove the law:
-
-```lean
+-- lean/Laws.lean
 import Functions
 
 theorem increment_eq (x : Int64) : increment x = x + 1 := by rfl
 ```
 
-Put `leanprover/lean4:v4.34.1` in `lean/lean-toolchain`. Use this `lean/lakefile.toml`:
-
-```toml
-name = "myproject"
-defaultTargets = ["Laws"]
-
-[[require]]
-name = "julia2lean"
-git = "https://github.com/MilesCranmer/julia2lean"
-
-[[input_file]]
-name = "functions.jl"
-
-[[input_file]]
-name = "Project.toml"
-path = "../Project.toml"
-
-[[input_file]]
-name = "Manifest.toml"
-path = "../Manifest.toml"
-
-[[input_dir]]
-name = "src"
-path = "../src"
-
-[[lean_lib]]
-name = "Functions"
-needs = ["functions.jl", "Project.toml", "Manifest.toml", "src"]
-
-[[lean_lib]]
-name = "Laws"
-```
-
-If the package has an `ext/` folder, add `"ext"` to the `needs` of `Functions` and append this block:
-
-```toml
-[[input_dir]]
-name = "ext"
-path = "../ext"
-```
-
-Run `lake build` in `lean/`. Lake checks `Laws.lean` again when any input changes. Track `src/` and `ext/` even if the manifest omits the package itself. Tracking the whole package would include Lake's own build output.
-
-For each **other** local package listed by `path` in the manifest, add an `[[input_dir]]` for its whole folder and list its name in `needs`. Lake resolves paths relative to `lakefile.toml`. For example, if the manifest says `path = "../Other"`, use `path = "../../Other"` in `lean/lakefile.toml`. For registered packages, the manifest records the version and source tree hash. Leave those installed copies unchanged.
-
-For a **standalone Julia file** that uses only Base and the standard library, keep just the Julia file as an input. For the first example, name it `mycode.jl` and set `needs = ["mycode.jl"]`. `import_julia` uses only the Julia project whose `Manifest.toml` you list in `needs`. It ignores `JULIA_PROJECT` and nearby projects.
-
-Put `import_julia` right after the Lean imports. Its path is relative to the Lean file and must name the same file as the Lake input. Import the file itself, not a symbolic link.
-
-For a wrapper in `lean/src/functions.jl`, write `import_julia "src/functions.jl"` in `lean/Functions.lean`. Replace the wrapper's input declaration with the following and use `"wrapper"` in `needs`:
-
-```toml
-[[input_file]]
-name = "wrapper"
-path = "src/functions.jl"
-```
-
-The check for outside inputs at load time runs only on the file you import. Packages can include their own source files. Use packages whose behavior at load time depends only on the tracked files. Lake cannot see a package reading, for example, `ENV` or a preferences file outside those folders.
-
-`import_julia` checks the declarations in `lakefile.toml`. For `lakefile.lean`, declare the same `input_file` and `input_dir` targets and list them in `needs`. Put `set_option julia.checkLakefile false` before `import_julia` to confirm the declarations. For packages, also put `set_option julia.project ".."` there, replacing `..` with the Julia project folder relative to `lakefile.lean`.
-
-The first import takes from half a minute to about ten minutes, for functions that run through much of a large package, and about 1 GB of memory per method imported at the same time. Editing only `Laws.lean` reuses the compiled `Functions` module. Keeping proofs in the file with `import_julia` would make Lean reload the generated code after every proof edit.
+If you write the files by hand, follow the layout in [init.sh](init.sh): put `import_julia` right after the Lean imports (pointing at the file itself, not a symbolic link), declare `functions.jl` and any Julia `Project.toml`, `Manifest.toml` and local package folders as `[[input_file]]` and `[[input_dir]]` targets in `lakefile.toml`, and list them in `Functions`'s `needs`. `import_julia` uses only the Julia project whose `Manifest.toml` is in `needs` (ignoring `JULIA_PROJECT` and nearby projects), checks that every file included by a local package is tracked, and prints the exact lines to add if anything is missing. For `lakefile.lean`, declare the same targets in `needs` and put `set_option julia.checkLakefile false` before `import_julia` (plus `set_option julia.project "."` or `".."` for a package).
 
 ### What can be imported
 
-Methods defined in the named file whose arguments and results are `Int8` to `Int64`, `UInt8` to `UInt64`, `Bool`, `Float32` or `Float64`. They can use branches, `while` and `for` loops, exceptions, small arrays, tuples, structs and calls to Base or packages. Not yet: arrays of unknown length, general recursion, methods with keyword arguments, mutable global state or files that `include` others.
+Methods defined in the named file whose arguments are `Int8` to `Int64`, `UInt8` to `UInt64`, `Bool`, `Float32` or `Float64`. They return such a number, `nothing`, a fixed string or symbol, or a [tuple](docs/laws.md#result-types) of these. They can use branches, `while` and `for` loops, recursion, exceptions, small arrays with `push!`, `sort`, `map` or broadcasting, tuples, structs and calls to Base or packages. Not yet: arrays of unknown length, methods with keyword arguments, error messages that print a value, `BigInt`, large numeric functions of Base such as `exp`, `sin`, `log` and `x^y`, mutable global state or files that `include` others.
 
-For a method that reads a tree, use [`julia_view`](docs/laws.md#trees-and-other-linked-objects) to describe how Julia stores each node. A view describes a mutable struct whose children are stored as in DynamicExpressions, in a tuple of `Nullable` slots. Children in fields of type `Union{Nothing,T}` and immutable node types are not supported yet.
+Methods can also read linked lists, trees and expression types, by recursion or in a loop. Say how Julia stores them with [`julia_view`](docs/laws.md#trees-and-other-linked-objects):
+
+```lean
+julia_view LinkedList for "Union{Nothing,ListNode}" where
+  | nil                                      => nothing
+  | cons (value : Int64) (next : LinkedList) => ListNode(value, next)
+```
+
+The type after `for` can be a struct, a union, or an abstract type with a line for each subtype. [tests/import/views](tests/import/views) has laws about a list, a search tree and an expression type.
 
 Julia's `Float64` becomes Lean's `Float`, and `Float32` keeps its name. The proof covers every NaN encoding, so methods that distinguish NaN encodings are refused. See [floating-point laws](docs/laws.md#floating-point-laws).
 
 The file must load without reading outside state, such as `ENV` or another file. [The guide](docs/laws.md) describes the checks. A name already used by Lean or an earlier import stops the command. Rename the Julia function and update its callers. Other unsupported methods get a warning with the reason. If no methods can be imported, the command fails.
 
-`import_julia` gives up on a method after 300 seconds, or 900 seconds when the Lean file imports a view. To choose another limit, put `set_option julia.timeLimit 1200` before `import_julia`.
+`import_julia` gives up on a method after 300 seconds, or 900 seconds when the Lean file imports a view. Broadcasting, as in `[a, b] .* 2`, can take longer. To choose another limit, put `set_option julia.timeLimit 1200` before `import_julia`.
 
 ## Status
 
@@ -219,12 +178,12 @@ scripts/build.sh build 2>&1 | scripts/replay-summary.sh
 scripts/kernel-checks.sh
 ```
 
-Generating all nine example sets takes a minute or two, and the Lean build of all of them is large: use a machine with many cores, and set `LEAN_NUM_THREADS` (default 4). `scripts/kernel-checks.sh` needs only the set `canaries`, and the full build needs `canaries` and `collections`, which `Checks/` imports. The generated files are data for the runtime and are not meant to be read. Replaying `text` and `collections` takes hours, because calls that look at memory addresses run once for each of eight possible placements.
+Generating all twelve example sets takes a few minutes, and the Lean build of all of them is large: use a machine with many cores, and set `LEAN_NUM_THREADS` (default 4). `scripts/kernel-checks.sh` needs only the set `canaries`, and the full build needs `canaries` and `collections`, which `Checks/` imports. The generated files are data for the runtime and are not meant to be read. Replaying `text` and `collections` takes hours, because calls that look at memory addresses run once for each of eight possible placements.
 
 For the optional DynamicExpressions examples, run `julia +1.13.3 --project=examples/packages -e 'using Pkg; Pkg.instantiate()'` once.
 Then run `scripts/generate.sh packages/dynexpr packages/dynexpr_more` before the replay build.
 
-Replay results depend on the host. The runtime has no default on AMD x86-64 for whether a multiply and an add are fused. Out-of-range `unsafe_trunc` calls can disagree across machines because Julia documents the result as arbitrary.
+Replay results depend on the host: out-of-range `unsafe_trunc` calls can disagree across machines, because Julia documents the result as arbitrary. On an AMD x86-64 machine, 12 of the 2,800 calls of `math` do.
 
 ## Related
 
