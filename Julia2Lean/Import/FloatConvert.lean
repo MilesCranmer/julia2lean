@@ -38,6 +38,32 @@ theorem read32_bits (a : BitVec 32) (h : isNaNBits 32 a.toNat ≠ true) :
     BitVec.ofNat_toNat, BitVec.setWidth_eq] at h ⊢
   exact repack_not_nan .binary32 a rfl h
 
+/-- Two payloads are equal if and only if they decode to the same float, once one of them is known not to be a NaN. -/
+theorem eq_known64 {a b : BitVec 64} {x y : Float} (hb : isNaNBits 64 b.toNat = false) (hx : read64 a = x) (hy : read64 b = y) :
+    a = b ↔ x = y := by
+  subst hx hy
+  refine ⟨fun h => h ▸ rfl, fun h => ?_⟩
+  have hb' : isNaNBits 64 b.toNat ≠ true := by rw [hb]; decide
+  have ha : isNaNBits 64 a.toNat ≠ true := by
+    rw [float_nan_bits] at hb' ⊢
+    have same : (Float.ofBits (UInt64.ofNat a.toNat)) = Float.ofBits (UInt64.ofNat b.toNat) := by
+      simpa only [read64, UInt64.ofNat, BitVec.ofNat_toNat, BitVec.setWidth_eq] using h
+    rw [same]; exact hb'
+  exact (read64_bits a ha).symm.trans ((congrArg (fun x => x.toBits.toBitVec) h).trans (read64_bits b hb'))
+
+/-- Two payloads are equal if and only if they decode to the same float, once one of them is known not to be a NaN. -/
+theorem eq_known32 {a b : BitVec 32} {x y : Float32} (hb : isNaNBits 32 b.toNat = false) (hx : read32 a = x) (hy : read32 b = y) :
+    a = b ↔ x = y := by
+  subst hx hy
+  refine ⟨fun h => h ▸ rfl, fun h => ?_⟩
+  have hb' : isNaNBits 32 b.toNat ≠ true := by rw [hb]; decide
+  have ha : isNaNBits 32 a.toNat ≠ true := by
+    rw [float_nan_bits32] at hb' ⊢
+    have same : (Float32.ofBits (UInt32.ofNat a.toNat)) = Float32.ofBits (UInt32.ofNat b.toNat) := by
+      simpa only [read32, UInt32.ofNat, BitVec.ofNat_toNat, BitVec.setWidth_eq] using h
+    rw [same]; exact hb'
+  exact (read32_bits a ha).symm.trans ((congrArg (fun x => x.toBits.toBitVec) h).trans (read32_bits b hb'))
+
 theorem read64_round (cfg : Config) (mode : Rounding) (a : BitVec 64) :
     read64 (roundPayload cfg mode 64 a) = round64 mode (read64 a) := by
   unfold round64 roundPayload
@@ -78,6 +104,26 @@ theorem fp_truncate (heap : Heap) (t : JType) (signed : Bool) (n m : Nat) (a : B
       else Result.ok (Val.bits t n (BitVec.ofInt n (frozen (some i))))).bind
       (fun v => pure (BuiltinAction.value v heap)) =
       .ok (.value (.bits t n (BitVec.ofInt n (truncated signed n m a frozen))) heap) := by
+  unfold truncated
+  split
+  · rfl
+  · cases floatTruncParts m a.toNat with
+    | mk i rest => cases rest; dsimp only; split <;> split <;> rfl
+
+private theorem low_bit : ∀ b : BitVec 8, (b.toNat % 2 == 1) = decide (b &&& 1#8 = 1#8) := by decide
+
+/-- A conversion to `Bool` keeps the lowest bit (`integerValue`). -/
+theorem fp_truncate_bool (w : World) (heap : Heap) (signed : Bool) (m : Nat) (a : BitVec m) (frozen : Option Int → Nat) :
+    (if a.toNat / 2^(fractionBits m) % 2^(exponentBits m) == 2^(exponentBits m)-1 then
+      Result.ok (boolVal w ((BitVec.ofInt 8 (frozen none)).toNat % 2 == 1))
+    else
+      let (i,_,_) := floatTruncParts m a.toNat
+      let valid := if signed then signedMin 8 <= i && i <= signedMax 8 else 0 <= i && i < Int.ofNat (2^8)
+      if valid then Result.ok (boolVal w ((BitVec.ofInt 8 i).toNat % 2 == 1))
+      else Result.ok (boolVal w ((BitVec.ofInt 8 (frozen (some i))).toNat % 2 == 1))).bind
+      (fun v => pure (BuiltinAction.value v heap)) =
+      .ok (.value (boolVal w (decide (BitVec.ofInt 8 (truncated signed 8 m a frozen) &&& 1#8 = 1#8))) heap) := by
+  simp only [low_bit]
   unfold truncated
   split
   · rfl

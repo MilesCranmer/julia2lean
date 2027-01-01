@@ -610,6 +610,10 @@ structure World where
   cGlobals : List (Nat × Nat) := []
   /-- The method `Compiler.return_type(f, t::DataType)`, if exported. -/
   returnTypeMethod : Option Nat := none
+  /-- The methods of Base that return a `String` for all plain arguments (`isPlain`): those of `string` and `print_to_string`,
+  and `repr(x)` (base/strings/io.jl, base/intfuncs.jl). `repr(mime, x)` is not one of them, because it can throw.
+  `Config.text` can answer for these methods. -/
+  textMethods : List Nat := []
   /-- Julia's inference result for each signature `Tuple{Core.Typeof(f), T...}` that a
   `Compiler.return_type(f, Tuple{T...})` call of a translated body asks about, as compiled
   code folds those calls at compile time. -/

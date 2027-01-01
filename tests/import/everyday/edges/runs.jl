@@ -42,3 +42,4 @@ end
 end
 uses_old(x::Int) = old(x)
 prints_number(x::Int) = x < 0 ? error("negative: $x") : x
+prints_pair(x::Int) = x < 0 ? error("negative: $(x => x)") : x

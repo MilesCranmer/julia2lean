@@ -36,9 +36,9 @@ theorem avg_exact (a b : Int64) : (avg a b).toInt = (a.toInt + b.toInt) / 2 := b
 
 `import_julia` adds a readable Lean function for each supported method. A theorem such as `clampadd.agrees` says that for every input, the interpreter in this repository runs Julia's lowered code with the result the function gives. For an exception, the theorem guarantees only its type. It says nothing about the message or fields. The command also compares sample calls with real Julia and stops on a difference.
 
-Before you apply a law to a Julia program, check [what the theorem assumes](docs/laws.md#what-a-theorem-assumes) about resources, loaded methods, project paths and views.
+Before you apply a law to a Julia program, check [what the theorem assumes](docs/laws.md#what-a-theorem-assumes) about resources, loaded methods, project paths, and lists and trees.
 
-If `refute` finds a counterexample, it shows what Julia returned. You can paste numeric calls into Julia. For trees, it shows the Lean constructors from your view, for example `t = constant NaN`.
+If `refute` finds a counterexample, it shows what Julia returned. Numbers and structs look as in Julia, for example `p = Point{2, Float64}(Val{2}(), 1.5)`. For lists and trees, it shows the constructors of the Lean type, for example `a = Num 1`.
 
 ```lean
 example (a b : Int8) : (clampadd a b).toInt = min (a.toInt + b.toInt) 100 := by refute
@@ -47,6 +47,60 @@ example (a b : Int8) : (clampadd a b).toInt = min (a.toInt + b.toInt) 100 := by 
 ```
 
 [docs/laws.md](docs/laws.md) explains how to state and prove laws, for people and for agents. [tests/import/Laws.lean](tests/import/Laws.lean) has twenty worked examples.
+
+### Laws about structs and vectors
+
+You write no Lean type for a struct. `import_julia` makes it from the Julia definition:
+
+```julia
+# points.jl
+struct Point{A,B}
+    t::Val{A}
+    x::B
+end
+shift(p::Point{2,Float64}, d::Float64) = Point(p.t, p.x + d)
+record!(v::Vector{Float64}, p::Point{2,Float64}) = push!(v, p.x)
+```
+
+After `import_julia "points.jl"`, a law can speak about every `Point` and about vectors of every length:
+
+```lean
+#print shift         -- fun p d => { t := { }, x := p.x + d }
+#print «record!»     -- fun v p => v.push p.x
+
+theorem shift_x (p : «Point{2, Float64}») (d : Float) : (shift p d).x = p.x + d := rfl
+```
+
+A method that changes its argument, such as `record!`, gives the new contents in Lean. A name with braces or `!` stands between `«` and `»`, typed `\f<<` and `\f>>`. [The guide](docs/laws.md#structs-and-other-types) shows the Lean type of each kind of Julia type.
+
+### Laws about lists and trees
+
+A type that contains itself needs nothing more:
+
+```julia
+# list.jl
+mutable struct ListNode
+    value::Int
+    next::Union{Nothing,ListNode}
+end
+const LinkedList = Union{Nothing,ListNode}
+
+len(l::LinkedList) = l === nothing ? 0 : 1 + len(l.next)
+prepend(l::LinkedList, x::Int) = ListNode(x, l)
+```
+
+After `import_julia "list.jl"`, `LinkedList` is a Lean type with the constructors `nothing` and `ListNode`. A law can speak about every list, of any length:
+
+```lean
+theorem len_prepend (l : LinkedList) (x : Int64) :
+    len (prepend l x) = 1 + len l := rfl
+
+example (l : LinkedList) : 0 < len l := by refute
+-- error: this law is false: l = nothing
+-- len(l) = 0
+```
+
+[tests/import/linked](tests/import/linked) has laws about a list, a search tree and an expression type. [The guide](docs/laws.md#trees-and-other-linked-objects) explains the Lean types and how to do induction on them.
 
 ### Laws about a real package
 
@@ -61,31 +115,15 @@ depth(t::Tree) = count_depth(t)
 same(s::Tree, t::Tree) = s == t
 ```
 
-Say once how Julia stores a tree:
-
-```lean
--- TreeView.lean
-import Julia2Lean
-
-julia_view Tree for "Node{Float64,2}" where
-  | constant (val : Float)           => degree = 0, constant = true, val = val
-  | variable (feature : UInt16)      => degree = 0, constant = false, feature = feature
-  | unary (op : UInt8) (l : Tree)    => degree = 1, op = op, children = (Nullable(false, l), _)
-  | binary (op : UInt8) (l r : Tree) => degree = 2, op = op, children = (Nullable(false, l), Nullable(false, r))
-```
-
 After `import_julia "trees.jl"`, a law can speak about every tree, of any shape and with any contents:
 
 ```lean
-theorem depth_le_nodes (t : Tree) (h : t.count < 2 ^ 63) : depth t ≤ nodes t := by
+theorem depth_le_nodes (t : «Node{Float64, 2}») (h : t.count < 2 ^ 63) :
+    depth t ≤ nodes t := by
   ...
-
-example (t : Tree) : same t t = true := by refute
--- error: this law is false: t = constant NaN
--- same(t, t) = false
 ```
 
-[tests/import/trees](tests/import/trees) is the complete project, with all proofs.
+Here `t.count` is a Lean function that counts the nodes. [Laws.lean](tests/import/linked/nodes/Laws.lean) defines it and has the proof. To choose the names of the constructors yourself, such as `constant` and `binary`, describe the type with a [`julia_view`](docs/laws.md#choosing-the-constructors-julia_view). [tests/import/trees](tests/import/trees) does that for the same package.
 
 ### Setting up a project
 
@@ -110,7 +148,7 @@ Build the project:
 cd lean && lake build
 ```
 
-Lean imports `functions.jl` and checks `Laws.lean`. Remove the dashes on the false law in `Laws.lean` and run `lake build` again to see `refute` print a counterexample from Julia. The first import takes from half a minute to about ten minutes for functions that run through much of a large package, and about 1 GB of memory per method imported at the same time. Editing only `Laws.lean` reuses the compiled `Functions` module; editing `functions.jl` or the package's source re-runs the import and re-checks the laws.
+Lean imports `functions.jl` and checks `Laws.lean`. Remove the dashes on the false law in `Laws.lean` and run `lake build` again to see `refute` print a counterexample from Julia. The import of 13 small methods took between two and a half and three minutes on eight cores. Methods that run through much of a large package take longer. The very first import also compiles the translator, once. Each method imported at the same time needs about 1 GB of memory. Editing only `Laws.lean` reuses the compiled `Functions` module; editing `functions.jl` or the package's source re-runs the import and re-checks the laws.
 
 To verify a function of your own, add a wrapper with concrete argument types in `lean/functions.jl`, state the law in `lean/Laws.lean`, and run `lake build`:
 
@@ -131,23 +169,27 @@ If you write the files by hand, follow the layout in [init.sh](init.sh): put `im
 
 ### What can be imported
 
-Methods defined in the named file whose arguments are `Int8` to `Int64`, `UInt8` to `UInt64`, `Bool`, `Float32` or `Float64`. They return such a number, `nothing`, a fixed string or symbol, or a [tuple](docs/laws.md#result-types) of these. They can use branches, `while` and `for` loops, recursion, exceptions, small arrays with `push!`, `sort`, `map` or broadcasting, tuples, structs and calls to Base or packages. Not yet: arrays of unknown length, methods with keyword arguments, error messages that print a value, `BigInt`, large numeric functions of Base such as `exp`, `sin`, `log` and `x^y`, mutable global state or files that `include` others.
+Methods defined in the named file whose arguments and results are:
 
-Methods can also read linked lists, trees and expression types, by recursion or in a loop. Say how Julia stores them with [`julia_view`](docs/laws.md#trees-and-other-linked-objects):
+- `Int8` to `Int64`, `UInt8` to `UInt64`, `Bool`, `Float32`, `Float64`, `Char` and `nothing`
+- `String`, which a method can compare with another one or ask for `isempty(s)` or `ncodeunits(s)`, and `Symbol`, which it can compare with a fixed one such as `:a`
+- structs, also mutable ones, nested ones and ones with type parameters, such as `struct Point{A,B}; t::Val{A}; x::B; end`
+- tuples, named tuples, `Pair`, `Complex`, `Rational` and ranges
+- `@enum` types, unions such as `Union{Nothing,Int}`, and abstract types with up to 12 concrete subtypes
+- [vectors of any length](docs/laws.md#vectors) of numbers, `Bool`s, strings, symbols and immutable structs, for example `Vector{Int}` and `Vector{Bool}`: loops over them, `v[i] = x`, comprehensions and broadcasting, and for numbers also `push!`, `pop!` and `reverse!`
+- linked lists, trees and expression types: a struct, a union or an abstract type that contains itself
 
-```lean
-julia_view LinkedList for "Union{Nothing,ListNode}" where
-  | nil                                      => nothing
-  | cons (value : Int64) (next : LinkedList) => ListNode(value, next)
-```
+You write no Lean type for them: `import_julia` defines [Lean types with Julia's names](docs/laws.md#structs-and-other-types). A method can also return a fixed string or symbol. If it changes a mutable argument, the Lean function [returns the new contents](docs/laws.md#arguments-that-a-method-changes). A method with type parameters or untyped arguments, such as `twice(x) = x + x`, is imported for `Int64` and `Float64`. A method `f` with keywords is imported with their default values, and as `f_with`, which takes the keywords as arguments (`f_with!` for `f!`). A method with `xs...` is imported for one to three arguments, and a callable struct `(l::Line)(x)` as `Line_call`.
 
-The type after `for` can be a struct, a union, or an abstract type with a line for each subtype. [tests/import/views](tests/import/views) has laws about a list, a search tree and an expression type.
+Methods can use branches, `while` and `for` loops, recursion, exceptions, small arrays with `push!`, `sort`, `map` or broadcasting, and calls to Base or packages. Not yet: a loop that makes a vector grow with `push!`, `filter`, `sum` or `sort` on a vector of unknown length, matrices, `kwargs...`, text made at run time other than in an error message, `BigInt`, large numeric functions of Base such as `exp`, `sin`, `log` and `x^y`, mutable global state or files that `include` others.
+
+Methods can go along a list or a tree by recursion or in a loop, build one, change the numbers in one, and add or remove elements. [The guide](docs/laws.md#what-linked-methods-can-do) lists what is not supported.
 
 Julia's `Float64` becomes Lean's `Float`, and `Float32` keeps its name. The proof covers every NaN encoding, so methods that distinguish NaN encodings are refused. See [floating-point laws](docs/laws.md#floating-point-laws).
 
-The file must load without reading outside state, such as `ENV` or another file. [The guide](docs/laws.md) describes the checks. A name already used by Lean or an earlier import stops the command. Rename the Julia function and update its callers. Other unsupported methods get a warning with the reason. If no methods can be imported, the command fails.
+The file must load without reading outside state, such as `ENV` or another file. [The guide](docs/laws.md) describes the checks. A function with the name of a Lean declaration, such as `max`, gets the namespace `Julia`: `Julia.max`. A name from an earlier import stops the command: rename the Julia function and update its callers. Other unsupported methods get a warning with the reason. If no methods can be imported, the command fails.
 
-`import_julia` gives up on a method after 300 seconds, or 900 seconds when the Lean file imports a view. Broadcasting, as in `[a, b] .* 2`, can take longer. To choose another limit, put `set_option julia.timeLimit 1200` before `import_julia`.
+`import_julia` gives up on a method after 300 seconds, or after 900 seconds if it works on lists or trees. To choose another limit, put `set_option julia.timeLimit 1200` before `import_julia`.
 
 ## Status
 

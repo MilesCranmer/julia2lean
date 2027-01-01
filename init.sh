@@ -6,17 +6,23 @@ if [ -e lean ] || [ -L lean ]; then
   exit 1
 fi
 
+julia=${JULIA:-julia +1.13.3}
 missing=0
 if ! command -v lake >/dev/null 2>&1; then
   echo "lake is not installed. Install Lean with:" >&2
   echo "  curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh" >&2
   missing=1
 fi
-if ! command -v juliaup >/dev/null 2>&1; then
+if $julia --version </dev/null 2>/dev/null | grep -Fq '1.13.3'; then
+  :
+elif [ -n "${JULIA:-}" ]; then
+  echo "JULIA=\"$JULIA\" does not run Julia 1.13.3." >&2
+  missing=1
+elif ! command -v juliaup >/dev/null 2>&1; then
   echo "juliaup is not installed. Install it with:" >&2
   echo "  curl -fsSL https://install.julialang.org | sh" >&2
   missing=1
-elif ! julia +1.13.3 --version </dev/null 2>/dev/null | grep -Fq '1.13.3'; then
+else
   echo "Julia 1.13.3 is not installed. Install it with:" >&2
   echo "  juliaup add 1.13.3" >&2
   missing=1
@@ -25,7 +31,7 @@ fi
 
 pkg=""
 if [ -f Project.toml ]; then
-  pkg=$(julia +1.13.3 --startup-file=no -e '
+  pkg=$($julia --startup-file=no -e '
     using TOML
     p = TOML.parsefile("Project.toml")
     if haskey(p, "name") && haskey(p, "uuid")
@@ -44,7 +50,7 @@ printf 'leanprover/lean4:v4.34.1\n' > lean/lean-toolchain
 printf '.lake/\n' > lean/.gitignore
 
 if [ -n "$pkg" ]; then
-  (cd lean && julia +1.13.3 --startup-file=no --project=. -e 'using Pkg; Pkg.develop(path="..")' </dev/null)
+  (cd lean && $julia --startup-file=no --project=. -e 'using Pkg; Pkg.develop(path="..")' </dev/null)
   cat > lean/functions.jl <<EOF
 using $pkg
 

@@ -61,6 +61,11 @@ def size : IdMap α → Nat
   | .empty => 0
   | .node here zero one => Nat.add (Nat.add (if here.isSome then 1 else 0) zero.size) one.size
 
+/-- For a map with the keys `0, 1, ..., n`, `2 ^ depth` is larger than `n`. Unlike `size`, it needs only one path. -/
+def depth : IdMap α → Nat
+  | .empty => 0
+  | .node _ zero _ => Nat.succ zero.depth
+
 /-- The entry with the smallest key whose value satisfies `p`. -/
 def findEntry? (p : α → Bool) (t : IdMap α) : Option (Nat × α) :=
   go 0 1 t

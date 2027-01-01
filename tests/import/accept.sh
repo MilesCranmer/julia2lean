@@ -68,12 +68,25 @@ lake build Laws Statements > "$work/restored.log" 2>&1
 check "restoring avg makes the laws pass again" "[ $? = 0 ]"
 
 # Methods that cannot be imported are refused by name, and leave nothing behind.
-{ echo "import Julia2Lean"; echo 'import_julia "refusals.jl"'; echo "#check good"; for f in printed total anything either exact; do echo "#check $f"; done; } > Refusals.lean
+{ echo "import Julia2Lean"; echo 'import_julia "refusals.jl"'; for f in good anything.Int64 anything.Float64 ornothing; do echo "#check @$f"; echo "#print axioms $f.agrees"; done
+  echo 'example : ∀ x : Int64, anything.Int64 x = x := fun _ => rfl'
+  echo 'example : ornothing 3 = .some 3 ∧ ornothing (-3) = .nothing := by decide'
+  echo 'example : contents.«Base.RefValue{Int64}» ⟨3⟩ = 3 := by decide'
+  echo '#print axioms contents.«Base.RefValue{Int64}».agrees'
+  for f in printed total entries either exact; do echo "#check $f"; done; } > Refusals.lean
 SECONDS=0; timeout 900 lake env lean Refusals.lean > "$work/refusals.log" 2>&1; status=$?
-grep -E 'printed|total|anything|either|exact|good' "$work/refusals.log" | head -20
+grep -E 'printed|total|anything|ornothing|contents|entries|either|exact|good' "$work/refusals.log" | head -30
 check "refusals finish in time (${SECONDS} s)" "[ $status != 124 ]"
-check "good is imported" "grep -q -E '^good .*Int64' '$work/refusals.log'"
-for f in printed total anything either exact; do
+for f in good:Int64 anything.Int64:Int64 anything.Float64:Float ornothing:Maybe; do
+  check "${f%:*} is imported" "grep -q -E '^@?${f%:*} .*${f#*:}' '$work/refusals.log'"
+  check "${f%:*}.agrees uses only Lean's three standard axioms" \
+    "grep -E \"^'${f%:*}.agrees' (does not depend|depends)\" '$work/refusals.log' | sed -E 's/propext|Classical.choice|Quot.sound//g' | grep -q -v -E 'Ax|sorry|native'"
+done
+check "contents is imported" "grep -q -F 'contents.«Base.RefValue{Int64}», contents.«Base.RefValue{Float64}»' '$work/refusals.log'"
+check "contents uses only Lean's three standard axioms" \
+  "grep -F \"'contents.«Base.RefValue{Int64}».agrees' depends\" '$work/refusals.log' | sed -E 's/propext|Classical.choice|Quot.sound//g' | grep -q -v -E 'Ax|sorry|native'"
+check "laws about the imported ones hold" "[ \$(grep -c 'Refusals.lean:[0-9:]* error' '$work/refusals.log') = \$(grep -c 'Unknown \(identifier\|constant\)' '$work/refusals.log') ]"
+for f in printed total entries either exact; do
   check "$f is refused with a reason" "grep -q -E \"$f.*(not imported|cannot be imported)\" '$work/refusals.log'"
   check "$f leaves nothing behind" "! grep -q -E '^$f .* : ' '$work/refusals.log'"
 done

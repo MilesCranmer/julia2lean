@@ -4,6 +4,9 @@ relu(x::Float64) = x < 0.0 ? 0.0 : x
 safe_sqrt(x::Float64) = x >= 0 ? sqrt(x) : NaN
 clip(x::Float64) = clamp(x, -1.0, 1.0)
 average(x::Float64, y::Float64) = (x + y) / 2.0
+blend(x::Float64) = 0.1x + 0.9
+small_or_large(x::Float64) = x < 2.5e-7 ? 1.0e300 : -0.75
+scaled(x::Float32) = 0.3f0 * x
 from_int(n::Int) = Float64(n)
 round_down(x::Float64) = floor(x)
 function harmonic(n::Int)

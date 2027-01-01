@@ -23,7 +23,8 @@ for f in threads_first threads_second; do refused $f 'nthreads'; done
 for f in trunc_first trunc_second; do refused $f "unsafe_trunc in $f"; done
 refused hands_over 'hands unsafe_trunc to another function'
 refused hides 'unsafe_trunc in calls'
-refused prints_number 'text, which is not supported.*leave the value'
+refused prints_pair 'text that is not a number, a character, a string or a symbol.*leave that value out'
+imported prints_number
 imported simd_int only_message never_message uses_old
 if find .lake/build/lib/lean -name 'Method[0-9]*.olean' | xargs grep -l 'simd_first\|trunc_first\|threads_first' 2>/dev/null | grep -q .; then
   fail 'a refused method leaves no compiled module'; fi
@@ -37,17 +38,18 @@ refused unchecked_field 'getfield past the last field'
 refused holds_trunc "inference does not know.*unsafe_trunc"
 for f in later_defined tests_later; do refused $f 'tests whether a global variable has a value'; done
 refused sets_global 'sets a global variable'
-imported set_field filled copied checked_index checks_argument always_defined one_byte nested_nan
+imported set_field filled copied checked_index checks_argument always_defined one_byte nested_nan asks_for
 echo 'ok    what Julia leaves open is refused'
 
 imported parity direction sum_and_difference labelled half_and_sign forget checked_pair \
   ones_in leading trailing swapped power_of_two percent from_zeros code_unit squares \
   picks_type picks_between picks_together picks_same runs_newer union_below invokes names_type same_object redefined ring
-refused right_nested 'a tuple that ends in a tuple'
-refused two_types 'different types on different paths: Int64, Nothing'
-for f in parity labelled half_and_sign swapped; do
+imported right_nested or_nothing
+for f in right_type or_type; do refused $f 'has no Lean type'; done
+standard_axioms() { for f in "$@"; do
   grep -F "'$f.agrees' " "$log" | grep -Eq '(does not depend on any axioms|depends on axioms: \[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\])$' || fail "axioms of $f.agrees"
-done
+done; }
+standard_axioms parity labelled half_and_sign swapped right_nested or_nothing
 if lake env lean Refuted.lean > "$work/refuted.log" 2>&1; then fail 'false laws are refuted'; fi
 for line in 'parity\(-?[0-9]+\) = "even"' 'direction\(-?[0-9]+\) = Symbol\("down"\)' \
     'sum_and_difference\(.*\) = \(-?[0-9]+, 7\)' 'labelled\([0-9]+\) = \("big \\x24 \\xc3\\xa9", [0-9]+, nothing\)'; do
@@ -55,10 +57,11 @@ for line in 'parity\(-?[0-9]+\) = "even"' 'direction\(-?[0-9]+\) = Symbol\("down
 done
 echo 'ok    bit functions, tuples, nothing, strings and symbols'
 
-imported closure hundred
-refused norm1 'missing view for `Point`.*norm1_of\(x::Int64, y::Int64\) = norm1\(Point\(x, y\)\)'
-refused total 'no fixed length.*total3'
-refused double 'not a concrete type.*double_int\(x::Int\)'
+imported closure hundred norm1 double.Int64 double.Float64
+standard_axioms norm1 double.Int64
+refused width 'missing view for `Span`.*width_of\(lo::Int64, hi::Int64\) = width\(Span\(lo, hi\)\)'
+refused total 'arrays with 2 dimensions are not supported yet, only vectors'
+refused bytes 'not a concrete type.*Write a method for one type'
 refused big_sum 'BigInt.*GMP'
 refused exponential 'an index.*too many values'
 refused printed 'text'
@@ -68,6 +71,12 @@ refused ambiguous 'several fit equally well.*MethodError'
 if grep -E 'not imported' "$log" | grep -Eq 'constructor|Color|#'; then fail 'methods that nobody wrote are not listed'; fi
 if grep 'not imported' "$log" | grep -q 'NaN'; then fail 'no message mentions NaN here'; fi
 echo 'ok    messages'
+
+# A method that needs many or large objects of the Julia session does not stop the others.
+grep -Eq '(imported |, )described(,|;)|described\(.*not imported: ' "$log" || fail 'described is imported or refused'
+imported mixed beside_described beside_tables
+for f in weight power; do refused $f 'reads the global.*too large to export'; done
+echo 'ok    large objects of the session'
 
 if grep -q 'cannot load the native code' "$log"; then fail 'methods run in native code'; fi
 echo 'plus(x::Int) = x + 1' > native.jl

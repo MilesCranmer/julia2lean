@@ -1,5 +1,6 @@
-import Julia2Lean.Import.Readable
+import Julia2Lean.Import.Values
 import Julia2Lean.Import.Calls
+import Julia2Lean.Import.EmptyVector
 
 /-!
 # From a run to a function and its theorem
@@ -15,50 +16,86 @@ namespace J2L.Import
 
 open Lean Meta
 
-/-- The kinds of values that a method can return (`JuliaReturn`). -/
-inductive ResultTy where
-  | prim (t : Ty)
+/-- What Julia returns from a method whose arguments have objects. -/
+inductive Returned where
+  | value
+  /-- Always `nothing`. The function leaves it out. -/
   | nothing
-  | string
-  | symbol
-  | tuple (first second : ResultTy) (rest : List ResultTy)
+  /-- Always the argument number `i` itself. -/
+  | argument (i : Nat)
   deriving Inhabited
 
-partial def ResultTy.E : ResultTy → Expr
-  | .prim t => t.E
-  | .nothing => mkConst ``Unit
-  | .string => mkConst ``String
-  | .symbol => mkConst ``JuliaSymbol
-  | .tuple a b rest => prodTy ((a :: b :: rest).map E)
+/-- What the function of such a method returns: what Julia returns, and then the new contents of the arguments `changed`. -/
+structure Effect where
+  returned : Returned
+  changed : List Nat
+  deriving Inhabited
 
-/-- The type's name in Julia. -/
-partial def ResultTy.julia : ResultTy → String
-  | .prim (.int p) => p.name
-  | .prim .float64 => "Float64"
-  | .prim .float32 => "Float32"
-  | .prim .bool => "Bool"
-  | .prim .count => "Int64"
-  | .nothing => "Nothing"
-  | .string => "String"
-  | .symbol => "Symbol"
-  | .tuple a b rest => s!"Tuple\{{", ".intercalate ((a :: b :: rest).map julia)}}"
+/-- What each part of the function's result is: the contents of an argument, or Julia's value. -/
+def Effect.parts (e : Effect) : List (Option Nat) := match e.returned with
+  | .value => none :: e.changed.map some
+  | .nothing => e.changed.map some
+  | .argument i => some i :: (e.changed.filter (· != i)).map some
+
+/-- An argument that has objects. -/
+structure OwnArgument where
+  index : Nat
+  ty : DataTy
+  /-- What it is before the call. -/
+  x : Expr
+  /-- Julia's value for it. -/
+  v : Expr
 
 /-- What the leaves of the tree hold. -/
 structure Results where
   world : Expr
-  /-- The type of the values returned. -/
-  ty : ResultTy
+  /-- The type of what the function returns. -/
+  ty : DataTy
   /-- Some path throws. -/
   throws : Bool
+  /-- If arguments have objects: how to read the function's result, the types of its parts, and these arguments. -/
+  effect : Option Effect := none
+  parts : List DataTy := []
+  arguments : List OwnArgument := []
 
 def Results.type (r : Results) : Expr :=
   if r.throws then mkApp2 (mkConst ``Except [0,0]) (mkConst ``JuliaError) r.ty.E else r.ty.E
 
-def Results.inst (r : Results) : MetaM Expr := synthInstance (mkApp (mkConst ``JuliaReturn) r.ty.E)
+def Results.inst (r : Results) : MetaM Expr := synthInstance (mkApp2 (mkConst ``JuliaType) r.world r.ty.E)
 
-/-- `Results.type → Outcome → Prop` -/
+/-- What the function's result `x` says about Julia's value `returned` and the memory `after` the call: `R → Val → Heap → Prop`. -/
+def Results.means (r : Results) (e : Effect) : MetaM Expr :=
+  withLocalDeclD `x r.ty.E fun x => withLocalDeclD `returned (mkConst ``Val) fun v => withLocalDeclD `after (mkConst ``Heap) fun heap => do
+    let parts := e.parts.zip (projections (r.parts.map (·.E)) x)
+    let claim (t : DataTy) (x v : Expr) : MetaM Expr := return mkApp (← representsE r.world heap t.E x) v
+    let result ← match e.returned with
+      | .value => claim r.parts.head! parts.head!.2 v
+      | .nothing => mkEq v (mkApp (mkConst ``nothingVal) r.world)
+      | .argument i => do
+        let some a := r.arguments.find? (·.index == i) | throwError "no such argument"
+        mkEq v a.v
+    let contents ← r.arguments.mapM fun a => claim a.ty ((parts.lookup (some a.index)).getD a.x) a.v
+    let claims := result :: contents
+    mkLambdaFVars #[x, v, heap] (claims.dropLast.foldr mkAnd claims.getLast!)
+
+/-- `Results.type → End → Prop` -/
 def Results.ends (r : Results) : MetaM Expr := do
-  return mkApp3 (mkConst (if r.throws then ``Ends else ``Returns)) r.ty.E (← r.inst) r.world
+  if let some e := r.effect then return mkApp3 (mkConst (if r.throws then ``LeavesIn else ``ReturnsIn)) r.ty.E r.world (← r.means e)
+  return mkApp3 (mkConst (if r.throws then ``Ends else ``Returns)) r.ty.E r.world (← r.inst)
+
+/-- What a run that returned `v` and left `heap` in memory means for the function, with a proof. The first of the `facts` is
+what the run says about its vectors. -/
+def Results.readEffect (r : Results) (e : Effect) (facts : Facts) (heap v : Expr) : MetaM (Expr × Expr) := do
+  let value ← if e.returned matches .value then some <$> r.parts.head!.read r.world heap facts v else pure none
+  let contents ← r.arguments.mapM fun a => return (a.index, ← a.ty.read r.world heap (if e.parts.contains (some a.index) then facts else facts.take 1) a.v)
+  let part (i? : Option Nat) : Option Expr := match i? with
+    | none => value.map (·.1)
+    | some i => (contents.lookup i).map (·.1)
+  let some xs := e.parts.mapM part | throwError "a part of the result is missing"
+  let first ← match value with | some (_, h) => pure h | none => mkEqRefl v
+  let proofs := first :: contents.map (·.2.2)
+  let proof ← proofs.dropLast.foldrM (init := proofs.getLast!) fun h rest => mkAppM ``And.intro #[h, rest]
+  return (tupleE ((r.parts.map (·.E)).zip xs), proof)
 
 def errorNames : List (Name × String) :=
   [(``JuliaError.ArgumentError, "Core.ArgumentError"), (``JuliaError.AssertionError, "Core.AssertionError"),
@@ -78,48 +115,18 @@ def errorE (name : String) : Expr := match errorNames.find? (·.2 == name) with
 def throwE (α error : Expr) : MetaM Expr :=
   mkAppOptM ``MonadExcept.throw #[some (mkConst ``JuliaError), some (mkApp (mkConst ``Except [0,0]) (mkConst ``JuliaError)), none, some α, some error]
 
-/-- The text of a Julia string, given by its bytes. -/
-def stringOf (bytes : Expr) : MetaM String := do
-  let some (_, bytes) := bytes.listLit? | throwError "it returns a string that is not fixed"
-  let bytes ← bytes.mapM fun b => do
-    let some b := (← kw (mkApp (mkConst ``UInt8.toNat) b)).rawNatLit? | throwError "it returns a string that is not fixed"
-    return b.toUInt8
-  let some s := String.fromUTF8? ⟨bytes.toArray⟩ | throwError "it returns a string that is not valid UTF-8"
-  return s
-
-/-- The Julia value `v` as a readable `x`, with a proof of `JuliaReturn.represents world x v`. -/
-partial def ResultTy.read (world : Expr) (facts : Facts) (ty : ResultTy) (v : Expr) : MetaM (Expr × Expr) := do
-  match ty with
-  | .prim t =>
-    let (x, h) ← lift t facts v.appArg!
-    let h ← match t with
-      | .float64 | .float32 => mkAppM ``And.intro #[← mkEqRefl v.getAppArgs[0]!, h]
-      | _ => mkCongrArg v.appFn! h
-    return (x, h)
-  | .nothing => return (mkConst ``Unit.unit, ← mkEqRefl v)
-  | .string => return (mkStrLit (← stringOf v.appArg!), ← mkEqRefl v)
-  | .symbol =>
-    let found ← mkAppM ``GetElem?.getElem? #[mkApp (mkConst ``World.symbols) world, v.appArg!]
-    let some name ← evalString? found | throwError "it returns an unknown symbol"
-    let motive ← withLocalDeclD `id (mkConst ``Nat) fun id => do
-      mkLambdaFVars #[id] (mkAnd (← mkEq v (mkApp v.appFn! id)) (← mkEq (found.replace fun e => if e == v.appArg! then some id else none) (← mkAppM ``Option.some #[mkStrLit name])))
-    let h ← mkAppM ``And.intro #[← mkEqRefl v, ← mkEqRefl (← mkAppM ``Option.some #[mkStrLit name])]
-    return (mkApp (mkConst ``JuliaSymbol.mk) (mkStrLit name), mkApp4 (mkConst ``Exists.intro [1]) (mkConst ``Nat) motive v.appArg! h)
-  | .tuple a b rest =>
-    let some (_, vs) := v.appArg!.listLit? | throwError "it returns a tuple of unknown length"
-    let tys := a :: b :: rest
-    let elements ← (tys.zip vs).mapM fun (ty, v) => return (ty.E, ← ty.read world facts v)
-    let hs := elements.map (·.2.2)
-    let h ← hs.dropLast.foldrM (fun h all => mkAppM ``And.intro #[h, all]) hs.getLast!
-    return (tupleE (elements.map fun (t, x, _) => (t, x)), ← mkAppM ``And.intro #[← mkEqRefl v.getAppArgs[0]!, h])
-
-/-- An outcome as a readable result `z`, with a proof of `ends z o`. -/
-def Results.leaf (r : Results) (facts : Facts) (o : Expr) : MetaM (Expr × Expr) := do
+/-- The end `e` of a run as a readable result `z`, with a proof of `ends z e`. -/
+def Results.leaf (r : Results) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
+  let (``End.mk, #[o, heap, claim]) := e.getAppFnArgs | throwError "a path has no end:{indentExpr e}"
+  withLocalDeclD `known claim fun known => do
+  let facts := known :: facts
   let done (z h : Expr) : MetaM (Expr × Expr) :=
-    return (z, mkApp2 (mkConst ``id [0]) (mkApp2 (← r.ends) z o) h)
+    return (z, ← mkLambdaFVars #[known] (mkApp2 (mkConst ``id [0]) (mkApp2 (← r.ends) z e) h))
   match o.getAppFnArgs with
   | (``Outcome.returned, #[v]) =>
-    let (x, represents) ← r.ty.read r.world facts v
+    let (x, represents) ← match r.effect with
+      | none => r.ty.read r.world heap facts v
+      | some effect => r.readEffect effect facts heap v
     done (if r.throws then mkApp3 (mkConst ``Except.ok [0,0]) (mkConst ``JuliaError) r.ty.E x else x) represents
   | (``Outcome.threw, #[e]) =>
     let some name ← evalString? (mkApp2 (mkConst ``typeNameOf) r.world e) | throwError "it throws a mutable object"
@@ -152,19 +159,6 @@ structure Tree where
   h : Expr
   deriving Inhabited
 
-/-- The machine gets arbitrary bits, including noncanonical NaNs. Only their
-decoded value may occur in the readable function. -/
-structure Input where
-  param : Expr
-  raw : Expr
-  value : Expr
-  decoded : Expr
-  cover : Option Name
-
-def readableInputs (inputs : Array Input) (e : Expr) : Expr :=
-  inputs.foldl (init := e) fun e i =>
-    if i.cover.isNone then e else e.replace fun a => if a == i.decoded then some i.param else none
-
 def nanReason := "its result may depend on the sign or payload of a NaN, which Julia does not fix; test `isnan` first"
 
 /-- How the ends of a call read. -/
@@ -193,21 +187,54 @@ structure Recursive where
   h : Expr
   level : Level
 
-/-- Why `value`, a result in the interpreter's terms, is not a function of the arguments. -/
-def openReason (value : Expr) : String :=
+/-- A struct with a float in one of its fields, as Julia writes its type, and its fields. -/
+partial def DataTy.withFloat? (env : Environment) : DataTy → Option (String × List String)
+  | t@(.struct name _ parts) =>
+    if parts.any (· matches .prim .float64 | .prim .float32) then some (t.julia env, (getStructureFields env name).toList.map (·.toString (escape := false)))
+    else parts.findSome? (withFloat? env)
+  | .tuple parts => parts.findSome? (withFloat? env)
+  | .cases _ alternatives => alternatives.findSome? (·.2.withFloat? env)
+  | _ => none
+
+/-- Does `value` compare the bits of two floats that are not known? -/
+def comparesBits (value : Expr) : Bool :=
+  let isPayload (e : Expr) : Bool := e.isApp && e.appArg!.isFVar && e.appFn!.constName?.any (·.getString! == "ofBitVec")
+  (value.find? fun e => e.isAppOfArity ``Eq 3 && isPayload (e.getArg! 1) && isPayload (e.getArg! 2)).isSome
+
+/-- Why `value`, a result in the interpreter's terms, is not a function of the arguments, which have the types `types`. -/
+def openReason (env : Environment) (types : Array DataTy) (value : Expr) : String :=
   if (value.find? (·.isConstOf ``readLE)).isSome then
     "it reads memory as another type than the one that was written there, which has no readable form yet"
+  else if (value.find? fun e => e matches .proj ``SomeSymbol .. || e.isAppOf ``SomeSymbol.id).isSome then
+    "it compares two symbols that it does not know, or uses a symbol in another way. Only a comparison with a fixed symbol, such as `s === :a`, is supported"
+  else if (value.find? fun e => e matches .proj ``SomeString .. || e.isAppOf ``SomeString.bytes).isSome then
+    "it looks into a string. Only comparisons of whole strings, `isempty` and `ncodeunits` are supported"
+  else if comparesBits value then
+    "it compares two floats bit by bit, and Julia does not fix the bits of a NaN. " ++ match types.findSome? (·.withFloat? env) with
+      | some (t, fields) => s!"`==` of `{t}` does that, like `===`, as long as it has no method of its own. Define " ++
+          s!"`Base.:(==)(a::{t}, b::{t}) = {" && ".intercalate (fields.map fun f => s!"a.{f} == b.{f}")}`"
+      | none => "Use `==` or `isequal` in the place of `===`"
   else nanReason
+
+def checkTextResult (text value : Expr) : MetaM Unit := do
+  if value.containsFVar text.fvarId! then
+    textUse.set .read
+    throwError "its result depends on text made at run time. Turning values into text is only supported for the message of an error"
 
 structure Ctx where
   results : Results
   base : Name
   found : Array LoopInfo
   calls : Array CallInfo
+  /-- `St.separate` -/
+  separate : Bool
   inputs : Array Input
   choices : Array Expr
+  text : Expr
   /-- Whether two different allocations have the same address, if the run asks that. -/
   same : Option Expr := none
+  /-- Variables for how a vector lies in memory, which the function must not depend on. -/
+  hidden : Array Expr := #[]
   /-- For the description of a call. -/
   over : Option CallResults := none
   selves : List Self := []
@@ -235,7 +262,7 @@ def resultType (levels : List Level) : BuildM Expr := do
 def headType (levels : List Level) : BuildM Expr := do
   return levels.foldr (fun l t => mkApp2 (mkConst ``Sum [0,0]) l.X t) ((← read).over.elim (mkConst ``Empty) (·.T))
 
-/-- The relation between `Z` and `T ⊕ Outcome`. -/
+/-- The relation between `Z` and `T ⊕ End`. -/
 def relation : List Level → BuildM Expr
   | [] => do
     if let some o := (← read).over then return mkApp3 (mkConst ``AtReturn) o.T o.Z o.read
@@ -268,58 +295,63 @@ partial def nexts (next : Expr) : List Expr := match next.consumeMData.getAppFnA
   | (``Sum.elim, #[_, _, _, k, next]) => k.getLambdaBody :: nexts next
   | _ => []
 
-/-- Which of a loop's variables `xs` decide something: a comparison, a result, an outer
-loop's variables, or another variable that does. -/
-partial def liveVariables (xs : Array Expr) (body : Expr) : Array Nat := Id.run do
-  let (uses, arrivals) := split body
-  let mut live := (Array.range xs.size).filter fun i => uses.any (·.containsFVar xs[i]!.fvarId!)
+partial def componentTypes (n : Nat) (X : Expr) : List Expr :=
+  if n == 0 then [] else if n == 1 then [X] else match X.getAppFnArgs with
+    | (``Prod, #[a, b]) => a :: componentTypes (n - 1) b
+    | _ => [X]
+
+/-- What a loop's body looks at, and where the values of loop variables come from: the variables, and an expression for
+each on one way to the next pass of their loop. -/
+structure Uses where
+  looked : Array Expr := #[]
+  flows : Array (Array Expr × Array Expr) := #[]
+
+/-- Which of a loop's variables `xs` decide something: a comparison, a result, an outer loop's variables, or another
+variable that does, of this loop or of one inside it. `sizes` has the number of variables of each loop. An inner loop that is
+not there counts as looking at all that it reads. -/
+partial def liveVariables (sizes : Array Nat) (xs : Array Expr) (body : Expr) : MetaM (Array Nat) := do
+  let ((), { looked, flows }) ← (go [xs] body).run {}
+  let mut live : FVarIdSet := {}
+  for e in looked do live := (collectFVars {} e).fvarSet.foldl (·.insert ·) live
   repeat
-    let new := (Array.range xs.size).filter fun i => !live.contains i &&
-      arrivals.any fun vals => live.any fun j => (vals[j]!).containsFVar xs[i]!.fvarId!
-    if new.isEmpty then break
-    live := live ++ new
-  return live.qsort (· < ·)
+    let before := live.size
+    for (vars, values) in flows do
+      for x in vars, v in values do
+        if live.contains x.fvarId! then live := (collectFVars {} v).fvarSet.foldl (·.insert ·) live
+    if live.size == before then break
+  return (Array.range xs.size).filter fun i => live.contains xs[i]!.fvarId!
 where
-  /-- What the body looks at, and the new values of the variables on each way to the next pass. -/
-  split (e : Expr) : List Expr × List (List Expr) :=
+  look (e : Expr) : StateT Uses MetaM Unit := modify fun u => { u with looked := u.looked.push (e.replace readable?) }
+  /-- The result of a run says nothing about where a vector lies in its memory, how long that is and what is around the elements. -/
+  readable? (e : Expr) : Option Expr := match e.getAppFnArgs with
+    | (``End.mk, #[o, heap, _]) => some (mkApp2 (mkConst ``End.mk) o (heap.replace inHeap?))
+    | _ => none
+  inHeap? (e : Expr) : Option Expr := match e.getAppFnArgs with
+    | (``Coding.fill, #[_, _, _, _, xs]) => some xs
+    | (``elementAt, _) | (``count, _) => some (mkConst ``Nat)
+    | _ => none
+  /-- `loops` has the variables of the loops around `e`, innermost first. -/
+  go (loops : List (Array Expr)) (e : Expr) : StateT Uses MetaM Unit := do
     match e.getAppFnArgs with
-    | (``ite, #[_, q, _, a, b]) =>
-      let (ua, aa) := split a
-      let (ub, ab) := split b
-      (q :: ua ++ ub, aa ++ ab)
+    | (``ite, #[_, q, _, a, b]) => look q; go loops a; go loops b
     | (``Option.some, #[_, r]) => match r.getAppFnArgs with
-      | (``Sum.inl, #[_, _, v]) => match v.getAppFnArgs with
-        | (``Sum.inl, #[_, _, x]) => ([], [untuple xs.size x])
-        | _ => ([v], [])
-      | _ => ([r], [])
-    | (``after, #[_, _, r, next]) =>
-      (nexts next).foldl (init := ([r], [])) fun (us, as) k => let (u, a) := split k; (us ++ u, as ++ a)
-    -- An inner loop: all it reads counts as looked at.
-    | _ => ([e], [])
-
-/-- `decide q` as a Boolean on typed numbers. -/
-theorem decide_congr' {q q' : Prop} [Decidable q] [Decidable q'] (h : q ↔ q') : decide q = decide q' := decide_eq_decide.mpr h
-
-/-- What the loop variable `x` of the machine holds: a payload, or already a `Bool`. -/
-def Ty.load (t : Ty) (x : Expr) : Expr :=
-  match t with
-  | .int p => p.ofBV x
-  | .float64 => mkApp (mkConst ``read64) x
-  | .float32 => mkApp (mkConst ``read32) x
-  | .bool | .count => x
-
-/-- The machine's loop variable `e` as a readable value `y`, with a proof of `t.load e = y`. -/
-def readVariable (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
-  match t with
-  | .float64 | .float32 | .count => lift t facts e
-  | .int p =>
-    let (y, h) ← lift t facts e
-    return (y, ← castEq (p.ofBV e) y (← mkCongrArg (mkConst (p.type ++ `ofBitVec)) h))
-  | .bool =>
-    let (``Decidable.decide, #[q, inst]) := e.getAppFnArgs | return (e, ← mkEqRefl e)
-    let (q', h) ← liftCond facts q
-    let inst' ← synthInstance (mkApp (mkConst ``Decidable) q')
-    return (mkApp2 (mkConst ``Decidable.decide) q' inst', ← mkAppOptM ``decide_congr' #[some q, some q', some inst, some inst', some h])
+      | (``Sum.inl, #[_, _, v]) => arrive loops v
+      | _ => look r
+    | (``after, #[_, _, r, next]) => look r; for k in nexts next do go loops k
+    | (``loop, #[X, _, inner, x₀]) =>
+      let some n := (loopTag? inner).bind (sizes[·]?) | look e
+      let types := componentTypes n X
+      withLocalDeclsDND ((Array.range n).zip types.toArray |>.map fun (i, ty) => (Name.mkSimple s!"y{i+1}", ty)) fun ys => do
+        flow ys x₀
+        go (ys :: loops) (← reduceProjections (inner.consumeMData.beta #[tupleE (types.zip ys.toList)]))
+    | _ => look e
+  flow (vars : Array Expr) (x : Expr) : StateT Uses MetaM Unit :=
+    modify fun u => { u with flows := u.flows.push (vars, (untuple vars.size x).toArray) }
+  /-- A way to the next pass of one of the loops, or out of all of them. -/
+  arrive (loops : List (Array Expr)) (v : Expr) : StateT Uses MetaM Unit := match loops, v.getAppFnArgs with
+    | vars :: _, (``Sum.inl, #[_, _, x]) => flow vars x
+    | _ :: loops, (``Sum.inr, #[_, _, v]) => arrive loops v
+    | _, _ => look v
 
 /-- The variables the readable loop needs, from the machine's `x`. -/
 def readTuple (facts : Facts) (l : Level) (x : Expr) : MetaM (Expr × Expr) := do
@@ -373,7 +405,7 @@ where
   /-- The end `t` of a call: `z`, with a proof of `AtReturn read z t`. -/
   returned (o : CallResults) (t : Expr) : BuildM (Expr × Expr) := do
     let (``Sum.inl, #[_, _, t]) := t.getAppFnArgs | throwError "a call ends the run"
-    let some (i, x) := onlyEnd? (mkApp2 (mkConst ``Option.some [0]) o.T (mkApp3 (mkConst ``Sum.inl [0,0]) o.T outcomeTy t))
+    let some (i, x) := onlyEnd? (mkApp2 (mkConst ``Option.some [0]) o.T (mkApp3 (mkConst ``Sum.inl [0,0]) o.T endTy t))
       | throwError "unexpected end of a call"
     let (tys, error?) := o.ways[i]!
     if let some error := error? then
@@ -398,28 +430,28 @@ theorem ite_flip {α : Type} {q : Prop} [Decidable ¬q] [Decidable q] (a b : α)
   by_cases h : q <;> simp [h]
 
 /-- What follows one pass of `loop body`. -/
-def afterPass {X T : Type} (body : X → Option ((X ⊕ T) ⊕ Outcome)) : Option ((X ⊕ T) ⊕ Outcome) → Option (T ⊕ Outcome)
+def afterPass {X T : Type} (body : X → Option ((X ⊕ T) ⊕ End)) : Option ((X ⊕ T) ⊕ End) → Option (T ⊕ End)
   | none => none
   | some (.inl (.inl x)) => loop body x
   | some (.inl (.inr t)) => some (.inl t)
   | some (.inr o) => some (.inr o)
 
-theorem loop_eq_afterPass {X T : Type} (body : X → Option ((X ⊕ T) ⊕ Outcome)) (x : X) :
+theorem loop_eq_afterPass {X T : Type} (body : X → Option ((X ⊕ T) ⊕ End)) (x : X) :
     loop body x = afterPass body (body x) := by
   rw [loop]; cases body x with
   | none => rfl
   | some r => rcases r with (_ | _) | _ <;> rfl
 
-theorem afterPass_ite {X T : Type} (body : X → Option ((X ⊕ T) ⊕ Outcome)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ Outcome)}
-    {a' b' : Option (T ⊕ Outcome)} (ha : afterPass body a = a') (hb : afterPass body b = b') :
+theorem afterPass_ite {X T : Type} (body : X → Option ((X ⊕ T) ⊕ End)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ End)}
+    {a' b' : Option (T ⊕ End)} (ha : afterPass body a = a') (hb : afterPass body b = b') :
     afterPass body (if q then a else b) = if q then a' else b' := by subst ha hb; split <;> rfl
 
-theorem afterPass_true {X T : Type} (body : X → Option ((X ⊕ T) ⊕ Outcome)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ Outcome)}
-    {a' : Option (T ⊕ Outcome)} (hq : decide q = true) (ha : afterPass body a = a') : afterPass body (if q then a else b) = a' := by
+theorem afterPass_true {X T : Type} (body : X → Option ((X ⊕ T) ⊕ End)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ End)}
+    {a' : Option (T ⊕ End)} (hq : decide q = true) (ha : afterPass body a = a') : afterPass body (if q then a else b) = a' := by
   rw [ite_eq_left (of_decide_eq_true hq)]; exact ha
 
-theorem afterPass_false {X T : Type} (body : X → Option ((X ⊕ T) ⊕ Outcome)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ Outcome)}
-    {b' : Option (T ⊕ Outcome)} (hq : decide q = false) (hb : afterPass body b = b') : afterPass body (if q then a else b) = b' := by
+theorem afterPass_false {X T : Type} (body : X → Option ((X ⊕ T) ⊕ End)) (q : Prop) [Decidable q] {a b : Option ((X ⊕ T) ⊕ End)}
+    {b' : Option (T ⊕ End)} (hq : decide q = false) (hb : afterPass body b = b') : afterPass body (if q then a else b) = b' := by
   rw [ite_eq_right (of_decide_eq_false hq)]; exact hb
 
 /-- The most passes of a loop that the reader sees one by one. -/
@@ -450,16 +482,16 @@ partial def unrollRest (X T body : Expr) (left : IO.Ref Nat) (e : Expr) : MetaM 
         return (← go b).map fun (b', h) => (b', mkAppN (mkConst ``afterPass_false) #[X, T, body, q, inst, a, b, b', value ``false, h])
     let some (a', ha) ← go a | return none
     let some (b', hb) ← go b | return none
-    let ty := mkApp (mkConst ``Option [0]) (sumE T outcomeTy)
+    let ty := mkApp (mkConst ``Option [0]) (sumE T endTy)
     return some (mkAppN (mkConst ``ite [1]) #[ty, q, inst, a', b'], mkAppN (mkConst ``afterPass_ite) #[X, T, body, q, inst, a, b, a', b', ha, hb])
   | (``Option.some, #[_, r]) =>
     let done (r : Expr) : MetaM (Option (Expr × Expr)) := do
-      let e' := mkApp2 (mkConst ``Option.some [0]) (sumE T outcomeTy) r
+      let e' := mkApp2 (mkConst ``Option.some [0]) (sumE T endTy) r
       return some (e', ← castEq after e' (← mkEqRefl e'))
     match r.getAppFnArgs with
-    | (``Sum.inr, #[_, _, o]) => done (mkApp3 (mkConst ``Sum.inr [0,0]) T outcomeTy o)
+    | (``Sum.inr, #[_, _, o]) => done (mkApp3 (mkConst ``Sum.inr [0,0]) T endTy o)
     | (``Sum.inl, #[_, _, v]) => match v.getAppFnArgs with
-      | (``Sum.inr, #[_, _, t]) => done (mkApp3 (mkConst ``Sum.inl [0,0]) T outcomeTy t)
+      | (``Sum.inr, #[_, _, t]) => done (mkApp3 (mkConst ``Sum.inl [0,0]) T endTy t)
       | (``Sum.inl, #[_, _, x]) =>
         let some (e', h) ← unrollPass X T body left x | return none
         return some (e', ← castEq after e' h)
@@ -542,17 +574,6 @@ def guardedBits? (h e : Expr) : MetaM (Option (Expr × Expr)) := do
   let motive ← withLocalDeclD `b (← inferType b) fun x => mkLambdaFVars #[x] (replace x)
   return some (e', ← mkCongrArg motive hb)
 
-partial def componentTypes (n : Nat) (X : Expr) : List Expr :=
-  if n == 0 then [] else if n == 1 then [X] else match X.getAppFnArgs with
-    | (``Prod, #[a, b]) => a :: componentTypes (n - 1) b
-    | _ => [X]
-
-/-- The Julia name of the type `tag`. -/
-def typeName (world tag : Expr) : MetaM String := do
-  let (``JType.dt, #[_, _]) := tag.getAppFnArgs | return "another type"
-  let v := mkApp2 (mkConst ``Val.struct_) tag (mkApp (mkConst ``List.nil [0]) (mkConst ``Val))
-  return ((← evalString? (mkApp2 (mkConst ``typeNameOf) world v)).getD "another type").replace "Core." ""
-
 /-- How the ends of the call `info` read, where the machine has the type `T` for them. -/
 partial def returnsOf (info : CallInfo) (T : Expr) : BuildM CallResults := do
   let world := (← read).results.world
@@ -561,7 +582,7 @@ partial def returnsOf (info : CallInfo) (T : Expr) : BuildM CallResults := do
       let some name ← evalString? (mkApp2 (mkConst ``typeNameOf) world e) | throwError "it throws a mutable object"
       pure (errorE name)
     let tys ← if error?.isSome then pure #[] else types.mapM fun type => do
-      let some ty ← tyFor? world type | throwError "`{info.name}`, which it calls, returns a value of type {← typeName world type}"
+      let some ty ← payloadTy? world type | throwError "`{info.name}`, which it calls, returns a value of type {← typeName world type}"
       return ty
     return (tys, error?)
   let returning := (ways.filter (·.2.isNone)).toList.map fun (tys, _) => prodTy (tys.map Ty.E).toList
@@ -587,15 +608,19 @@ def unfolded (names : Array Name) (e : Expr) : MetaM Expr := Core.transform e (p
   unless names.contains n do return .continue
   return .visit ((← getConstInfo n).value!.beta e.getAppArgs))
 
-/-- The readable variables `ys` for the machine's `xs`: bytes for integers, and the machine's own bits for floats. -/
+/-- The readable variable `y` for the machine's `x`: its bytes, or the machine's own bits for floats. -/
+def machineVariable (ty : Ty) (y x : Expr) : Expr := match ty with
+  | .bool => y
+  | _ => if ty.encoded then x else ty.stored y
+
+/-- The readable variables `ys` for the machine's `xs`. -/
 def machineVariables (tys : Array Ty) (ys xs : Array Expr) : Array Expr :=
-  tys.mapIdx fun i ty => match ty with | .int p => p.toBV ys[i]! | .bool | .count => ys[i]! | .float64 | .float32 => xs[i]!
+  tys.mapIdx fun i ty => machineVariable ty ys[i]! xs[i]!
 
 /-- `v` with `ys` in the place of the decoded floats among `xs`. -/
 def readFloats (tys : Array Ty) (ys xs : Array Expr) (v : Expr) : Expr :=
-  (tys.zip (ys.zip xs)).foldl (init := v) fun v (ty, y, x) => match ty with
-    | .float64 | .float32 => v.replace fun a => if a == ty.load x then some y else none
-    | _ => v
+  (tys.zip (ys.zip xs)).foldl (init := v) fun v (ty, y, x) =>
+    if ty.encoded then v.replace fun a => if a == ty.load x then some y else none else v
 
 /-- A name for the result of a call that is not taken. -/
 def resultName : MetaM Name := do
@@ -619,6 +644,35 @@ def rethrows (f : Expr) : Bool :=
   let b := if b.isAppOfArity ``Option.some 2 then b.appArg! else b
   b.isAppOfArity ``MonadExcept.throw 5 && b.appArg! == .bvar 0
 
+/-- A proof that the readable values `x` and `y` are equal: every case of `x` is `y`. In a case where a vector is empty, it can be
+`#[]` in one and have its name in the other. -/
+partial def sameValue? (x y : Expr) : MetaM (Option Expr) := go [] x
+where
+  go (empty : List (Expr × Expr)) (x : Expr) : MetaM (Option Expr) := do
+    if x == y then return some (← mkEqRefl x)
+    if let (``ite, #[α, q, inst, a, b]) := x.getAppFnArgs then
+      let side (q a : Expr) : MetaM (Option Expr) := withLocalDeclD `h q fun h => do
+        let some pf ← go ((q, h) :: empty) a | return none
+        return some (← mkLambdaFVars #[h] pf)
+      let some h ← side q a | return none
+      let some h' ← side (mkApp (mkConst ``Not) q) b | return none
+      return some (mkAppN (mkConst ``ite_eq_either) #[α, q, inst, a, b, y, h, h'])
+    for (q, h) in empty do
+      let some (_, size, zero) := q.eq? | continue
+      let (``Nat.toInt64, #[size]) := size.getAppFnArgs | continue
+      let (``Array.size, #[α, v]) := size.getAppFnArgs | continue
+      unless (← getBitVecValue? zero).isNone && zero.nat? == some 0 do continue
+      let some small ← arithmetic? (← standing) (mkNatLT size (mkNatLit (2 ^ 63))) | continue
+      let none_ := noElements α
+      let isEmpty ← castEq v none_ (← mkAppM ``empty_of_size #[h, small])
+      let put (e : Expr) := e.replace fun t => if t == v then some none_ else none
+      unless put x == put y do continue
+      let F (e : Expr) : MetaM Expr := do
+        let f ← withLocalDeclD `v (← inferType v) fun z => mkLambdaFVars #[z] (e.replace fun t => if t == v then some z else none)
+        castEq e (put e) (← mkCongrArg f isEmpty)
+      return some (← mkEqTrans (← F x) (← mkEqSymm (← F y)))
+    return none
+
 mutual
 
 /-- A readable value for the machine's result `e` inside the loops `levels`. -/
@@ -633,11 +687,22 @@ partial def tree (facts : Facts) (levels : List Level) (e : Expr) : BuildM Tree 
   | (``ite, #[_, q, inst, a, b]) =>
     let Z ← resultType levels
     let rel ← relation levels
-    if (← read).same.any (q.containsFVar ·.fvarId!) then
+    let aboutPlace := (← read).same.any (q.containsFVar ·.fvarId!)
+    if aboutPlace || (← read).hidden.any (q.containsFVar ·.fvarId!) then
       let x ← tree facts levels a
       let y ← tree facts levels b
-      unless x.ends == y.ends && x.v == y.v do throwError addressChoiceGap
-      let v := if x.ends then mkApp2 (mkConst ``Option.some [0]) Z x.v else x.v
+      let wrapped (t : Tree) (v : Expr) := if t.ends then mkApp2 (mkConst ``Option.some [0]) Z v else v
+      -- `t`, a tree for `e`, with the value `v`, by `h : t.v = v`.
+      let withValue (e : Expr) (t : Tree) (v h : Expr) : BuildM Tree := do
+        let claim ← withLocalDeclD `v (← inferType v) fun z => do
+          mkLambdaFVars #[z] (mkAppN (mkConst ``Same) #[Z, ← machineType levels, rel, e, wrapped t z])
+        return { t with v, h := ← mkEqMP (← mkCongrArg claim h) t.h }
+      let different : BuildM (Tree × Tree) := throwError if aboutPlace then addressChoiceGap else
+        "its result depends on how much memory Julia keeps for a vector, which differs from vector to vector"
+      let (x, y) ← if x.ends != y.ends then different else if x.v == y.v then pure (x, y) else
+        if let some h ← sameValue? x.v y.v then pure (← withValue a x y.v h, y) else
+        if let some h ← sameValue? y.v x.v then pure (x, ← withValue b y x.v h) else different
+      let v := wrapped x x.v
       return { x with h := ← mkAppOptM ``Same.either #[none, none, some rel, some q, some inst, some a, some b, some v, some x.h, some y.h] }
     let (q', hq) ← liftCond facts q
     let side (q e : Expr) : BuildM Tree := withLocalDeclD `h q fun h => do
@@ -670,7 +735,7 @@ partial def tree (facts : Facts) (levels : List Level) (e : Expr) : BuildM Tree 
     transport e' h
   | _ => throwError "unexpected result{indentExpr e}"
 where
-  machineType (levels : List Level) : BuildM Expr := return sumE (← headType levels) outcomeTy
+  machineType (levels : List Level) : BuildM Expr := return sumE (← headType levels) endTy
   transport (e' h : Expr) : BuildM Tree := do
     let t ← tree facts levels e'
     let Z ← resultType levels
@@ -689,9 +754,10 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   let raw := (Array.range n).zip types.toArray |>.map fun (i, ty) => (Name.mkSimple s!"x{i+1}", ty)
   -- Which variables matter?
   let live ← withLocalDeclsDND raw fun xs => do
-    return liveVariables xs (← reduceProjections (body.beta #[tupleE (types.zip xs.toList)]))
+    let ctx ← read
+    liveVariables (if ctx.separate then ctx.found.map (·.types.size) else #[]) xs (← reduceProjections (body.beta #[tupleE (types.zip xs.toList)]))
   let tys ← live.mapM fun i => do
-    let some ty ← tyFor? (← read).results.world info.types[i]! | throwError "a loop variable is not a number:{indentExpr info.types[i]!}"
+    let some ty ← payloadTy? (← read).results.world info.types[i]! | throwError "a loop variable is not a number:{indentExpr info.types[i]!}"
     return ty
   let leanTys := (tys.map Ty.E).toList
   let Y := prodTy leanTys
@@ -706,23 +772,24 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   let (ends, value, pass) ← withLocalDeclsDND ((variableNames info live []).zip leanTys.toArray) fun ys =>
     withLocalDeclsDND raw fun xs => do
       let vars := (live.zip (tys.zip ys)).foldl (init := xs) fun vars (i, ty, y) =>
-        vars.set! i (match ty with | .int p => p.toBV y | .bool | .count => y | .float64 | .float32 => xs[i]!)
+        vars.set! i (machineVariable ty y xs[i]!)
       let t ← tree facts (level :: levels) (← reduceProjections (body.beta #[tupleE (types.zip vars.toList)]))
+      let t ← decodedSizes tys (live.map (xs[·]!)) t
       -- A raw NaN payload need not round-trip through Lean's Float. Abstract only
       -- its decoded value, keeping the proof quantified over every raw payload.
       let value := (live.zip (tys.zip ys)).foldl (init := t.v) fun v (i, ty, y) =>
-        match ty with
-        | .float64 | .float32 =>
+        if ty.encoded then
           let decoded := ty.load xs[i]!
           v.replace fun a => if a == decoded then some y else none
-        | _ => v
+        else v
       return (t.ends, ← mkLambdaFVars ys value, ← mkLambdaFVars (ys ++ xs) t.h)
   -- The step takes the values it uses from outside the loop as parameters.
   let ctx ← read
   let value := readableInputs ctx.inputs value
+  checkTextResult ctx.text value
   if ctx.choices.any (fun x => value.containsFVar x.fvarId!) ||
       ctx.inputs.any (fun i => i.cover.isSome && value.containsFVar i.raw.fvarId!) then
-    throwError openReason value
+    throwError openReason (← getEnv) #[] value
   let lctx ← getLCtx
   let params := ((collectFVars {} value).fvarIds.qsort fun a b => (lctx.get! a).index < (lctx.get! b).index).map mkFVar
   let value := renameBinders value (variableNames info live (params.toList.map fun p => (lctx.get! p.fvarId!).userName)).toList
@@ -740,7 +807,7 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
     let comps := (projections types x).toArray
     let h := pass.beta (((live.zip tys).map fun (i, ty) => ty.load comps[i]!) ++ comps)
     let v := step.beta #[π.beta #[x]]
-    let goal := mkAppN (mkConst ``Same) #[stepTy, sumE (mkApp2 (mkConst ``Sum [0,0]) X T) outcomeTy, ← relation (level :: levels), body.beta #[x],
+    let goal := mkAppN (mkConst ``Same) #[stepTy, sumE (mkApp2 (mkConst ``Sum [0,0]) X T) endTy, ← relation (level :: levels), body.beta #[x],
       if ends then mkApp2 (mkConst ``Option.some [0]) stepTy v else v]
     mkLambdaFVars #[x] (mkApp2 (mkConst ``id [0]) goal h)
   let (y₀, hy) ← readTuple facts level x₀
@@ -749,12 +816,35 @@ partial def loopTree (facts : Facts) (levels : List Level) (X T body x₀ : Expr
   let before ← do
     let some init := live.mapM fun i => info.init[i]! | pure none
     if init.any fun e => e.hasAnyFVar fun f => !lctx.contains f then pure none else
-    let some init := (init.zip tys).mapM fun (e, ty) => (match ty with | .bool => loadedBool? e | _ => some e) | pure none
+    let values ← (init.zip tys).mapM fun (e, ty) => match ty with
+      | .bool => pure (loadedBool? e)
+      | .string => textOf? e
+      | .symbol world => symbolOf? world e
+      | _ => pure (some e)
+    let some init := values.mapM id | pure none
     let ys ← (init.zip tys).mapM fun (e, ty) => return (← readVariable ty facts e).1
     pure (some (tupleE (leanTys.zip ys.toList)))
   modify (·.set! number { name, step, combinator, Y, before := if ends then before else none })
   return { ends := false, v := mkApp4 (mkConst combinator) Y Z step y₀
            h := mkAppN (mkConst (if ends then ``Same.loop else ``Same.loop?)) #[X, Y, Z, T, rel, π, body, step, hstep, x₀, y₀, hy] }
+/-- `t` with the size of the readable vector in the place of the size of the machine's, for the variables `xs` of the types `tys`. -/
+partial def decodedSizes (tys : Array Ty) (xs : Array Expr) (t : Tree) : MetaM Tree := do
+  let mut t := t
+  for (ty, x) in tys.zip xs do
+    let .array e := ty | continue
+    let some f := e.loader? | continue
+    let size (α x : Expr) := mkApp2 (mkConst ``Array.size [0]) α x
+    let raw := size e.machine x
+    unless (t.v.find? (· == raw)).isSome do continue
+    let type ← inferType t.h
+    let (F, F') ← withLocalDeclD `n (mkConst ``Nat) fun n => do
+      let v := t.v.replace fun a => if a == raw then some n else none
+      let claimed := type.appArg!.replace fun a => if a == raw then some n else none
+      return (← mkLambdaFVars #[n] v, ← mkLambdaFVars #[n] (mkApp type.appFn! claimed))
+    let same ← mkEqSymm (← mkAppOptM ``Array.size_map #[none, none, some f, some x])
+    t := { t with v := F.beta #[size e.E (ty.load x)], h := ← mkEqMP (← mkCongrArg F' same) t.h }
+  return t
+
 /-- A readable version of what a call does, `r`. -/
 partial def callTree (facts : Facts) (info : CallInfo) (o : CallResults) (r : Expr) : BuildM Tree := do
   let ctx ← read
@@ -762,7 +852,7 @@ partial def callTree (facts : Facts) (info : CallInfo) (o : CallResults) (r : Ex
     let (y, hy) ← readTuple facts level x
     let f' ← withLocalDeclD `y level.Y fun y => do mkLambdaFVars #[y] (mkAppN readable (projections (level.tys.map Ty.E).toList y).toArray)
     let relC := mkApp3 (mkConst ``AtReturn) o.T o.Z o.read
-    let h := mkAppN (mkConst ``Same.at_) #[level.X, level.Y, o.Z, sumE o.T outcomeTy, relC, level.π, r.appFn!, f', h, x, y, ← castEq (level.π.beta #[x]) y hy]
+    let h := mkAppN (mkConst ``Same.at_) #[level.X, level.Y, o.Z, sumE o.T endTy, relC, level.π, r.appFn!, f', h, x, y, ← castEq (level.π.beta #[x]) y hy]
     return { ends := false, v := mkAppN readable (untuple level.count y).toArray, h }
   if let some s := ctx.selves.find? (·.f == r.getAppFn) then return ← call s.readable s.h s.level r.appArg!
   if let (``recursion, #[X, _, body, mono, x]) := r.getAppFnArgs then
@@ -791,7 +881,7 @@ partial def recursionTree (info : CallInfo) (o : CallResults) (X body mono : Exp
   let raw := named "x" types
   let result := mkApp (mkConst ``Option [0]) o.Z
   let relC := mkApp3 (mkConst ``AtReturn) o.T o.Z o.read
-  let machine := sumE o.T outcomeTy
+  let machine := sumE o.T endTy
   let same (e v : Expr) := mkAppN (mkConst ``Same) #[o.Z, machine, relC, e, v]
   let name ← id do
     if let some name := ctx.itself then if !(← getEnv).contains name then return name
@@ -808,11 +898,11 @@ partial def recursionTree (info : CallInfo) (o : CallResults) (X body mono : Exp
       withLocalDeclD `agrees agrees fun h => withLocalDeclsDND (argumentNames.zip leanTys.toArray) fun ys => withLocalDeclsDND raw fun xs => do
         let start := tupleE (types.zip (machineVariables tys ys xs).toList)
         let t ← withReader (fun ctx => { ctx with over := some o, itself := none, selves := { f := self, readable := self', h, level } :: ctx.selves }) do
-          tree [] [] (← reduceProjections (body.beta #[self, start]))
+          decodedSizes tys xs (← tree [] [] (← reduceProjections (body.beta #[self, start])))
         let value := if t.ends then mkApp2 (mkConst ``Option.some [0]) o.Z t.v else t.v
         return (← mkLambdaFVars (#[self'] ++ ys) (readFloats tys ys xs value), ← mkLambdaFVars (#[self, self', h] ++ ys ++ xs) t.h)
   if ctx.choices.any (fun x => value.containsFVar x.fvarId!) || ctx.inputs.any (fun i => i.cover.isSome && value.containsFVar i.raw.fvarId!) then
-    throwError nanReason
+    throwError openReason (← getEnv) #[] value
   let lctx ← getLCtx
   let params := ((collectFVars {} value).fvarIds.qsort fun a b => (lctx.get! a).index < (lctx.get! b).index).map mkFVar
   let curry (f : Expr) : MetaM Expr := withLocalDeclsDND (argumentNames.zip leanTys.toArray) fun ys => do
@@ -851,7 +941,7 @@ partial def afterTree (facts : Facts) (levels : List Level) (T U r next : Expr) 
   let call ← callTree facts info o r
   let W ← resultType levels
   let rel ← relation levels
-  let machine := sumE (← headType levels) outcomeTy
+  let machine := sumE (← headType levels) endTy
   let same (e v : Expr) := mkAppN (mkConst ``Same) #[W, machine, rel, e, v]
   let resultName ← resultName
   -- What follows each way to be over, as a function of its readable payloads, and a proof for all payloads.
@@ -866,7 +956,9 @@ partial def afterTree (facts : Facts) (levels : List Level) (T U r next : Expr) 
       let start := tupleE (types.zip (if error?.isSome then xs else machineVariables tys ys xs).toList)
       let t ← tree facts levels (← reduceProjections ((next.getArg! 3).beta #[start]))
       let v := readFloats tys ys xs t.v
-      if xs.any fun x => v.containsFVar x.fvarId! then throwError if error?.isSome then "it looks into an exception" else nanReason
+      if xs.any fun x => v.containsFVar x.fvarId! then
+        let env ← getEnv
+        throwError if error?.isSome then "it looks into an exception" else openReason env #[] v
       return ({ t with v := ← mkLambdaFVars ys v }, ← mkLambdaFVars (ys ++ xs) t.h)
     return here :: (← follow (i + 1) (T.getArg! 1) (next.getArg! 4))
   let ways ← follow 0 T next.consumeMData
@@ -959,7 +1051,12 @@ end
 
 /-! ## The function -/
 
-/-- The outcomes at the leaves of a run's result. -/
+/-- The value that a run returns, if its end `e` is a return. -/
+def returned? (e : Expr) : Option Expr := match (e.getArg! 0).getAppFnArgs with
+  | (``Outcome.returned, #[v]) => some v
+  | _ => none
+
+/-- The ends at the leaves of a run's result. -/
 partial def outcomes (e : Expr) (found : Array Expr := #[]) : Array Expr :=
   match e.getAppFnArgs with
   | (``ite, #[_, _, _, a, b]) => outcomes b (outcomes a found)
@@ -970,161 +1067,415 @@ partial def outcomes (e : Expr) (found : Array Expr := #[]) : Array Expr :=
   | (``after, #[_, _, _, next]) => (nexts next).foldl (init := found) fun found k => outcomes k found
   | _ => found
 
-/-- What kind of value `v` is, if a method can return it. -/
-partial def resultTy (world v : Expr) : MetaM ResultTy := do
-  let supported := "Only integers of up to 64 bits, `Bool`, `Float64`, `Float32`, `nothing`, fixed strings, symbols and tuples of these are supported"
-  let is (tag : Expr) (field : Name) : MetaM Bool := do
-    let (``JType.dt, #[k, _]) := tag.getAppFnArgs | return false
-    return (Kernel.isDefEq (← getEnv) (← getLCtx) k (mkApp (mkConst field) (mkApp (mkConst ``World.wk) world))) matches .ok true
-  match v.getAppFnArgs with
-  | (``Val.bits, #[tag, _, _]) =>
-    let some ty ← tyFor? world tag | throwError "it returns a value of type `{← typeName world tag}`. {supported}"
-    return .prim ty
-  | (``Val.struct_, #[tag, vs]) =>
-    if ← is tag ``WellKnown.nothing then return .nothing
-    unless ← is tag ``WellKnown.tuple do throwError "it returns a value of type `{← typeName world tag}`. {supported}"
-    let some (_, vs) := vs.listLit? | throwError "it returns a tuple of unknown length"
-    match ← vs.mapM (resultTy world) with
-    | a :: b :: rest =>
-      if (b :: rest).getLast! matches .tuple .. then
-        throwError "it returns a tuple that ends in a tuple, which is not supported. Put the inner tuple first or return one flat tuple"
-      return .tuple a b rest
-    | _ => throwError "it returns a tuple with fewer than two elements, which is not supported. Return the element itself"
-  | (``Val.str, _) => return .string
-  | (``Val.sym, _) => return .symbol
-  | (``Val.obj, _) => throwError "it returns an object from memory, such as an array or a string made at run time. {supported}"
-  | _ => throwError "it returns a type, a function or another value that is not supported. {supported}"
-
-def resultsOf (world out : Expr) : MetaM Results := do
-  let outs := outcomes out
-  let mut tys : Array ResultTy := #[]
-  for o in outs do
-    if let (``Outcome.returned, #[v]) := o.getAppFnArgs then
-      let ty ← resultTy world v
-      unless tys.any (·.E == ty.E) do tys := tys.push ty
-  let some ty := tys[0]? | throwError "it never returns a value"
-  if tys.size > 1 then
-    throwError "it returns different types on different paths: {", ".intercalate (tys.map fun t => t.julia).toList}. Return the same type on every path"
-  return { world, ty, throws := outs.any (·.isAppOf ``Outcome.threw) }
+/-- `x` for a structure that is made of all the fields of `x`. -/
+def wholeStructs (e : Expr) : MetaM Expr := do
+  let env ← getEnv
+  let whole? (e : Expr) : Option Expr := do
+    let .const c _ := e.getAppFn | none
+    guard ((dataTypes.getState env).contains c.getPrefix && c == c.getPrefix ++ `mk)
+    let fields := getStructureFields env c.getPrefix
+    guard (fields.size == e.getAppNumArgs)
+    let .app _ x ← e.getAppArgs[0]? | none
+    guard ((fields.zip e.getAppArgs).all fun (n, a) => a == mkApp (mkConst (c.getPrefix ++ n)) x)
+    return x
+  Core.transform e (post := fun e => return .done ((whole? e).getD e))
 
 /-- Constants that only make sense inside the interpreter. -/
 def isEncoding (n : Name) : Bool :=
   n.getPrefix == ``BitVec || n.getPrefix == ``Val || n.getPrefix == ``JType || n.getString! ∈ ["toBitVec", "ofBitVec", "toNat"]
 
-/-- Turn the theorem about raw bits into one about every Julia representative
-of each readable argument. Integer and Boolean arguments have a unique encoding. -/
-def coverInputs (w : Expr) (inputs : Array Input) (type h : Expr) : MetaM (Expr × Expr) := do
-  let mut type := type
-  let mut h := h
-  for i in inputs.reverse do
-    h ← mkLambdaFVars #[i.raw] h
-    if let some cover := i.cover then
-      let motive ← withLocalDeclD `v (mkConst ``Val) fun v => do
-        let p := type.replace fun a =>
-          if a == i.value then some v else if a == i.decoded then some i.param else none
-        mkLambdaFVars #[i.param, v] p
-      h := mkApp3 (mkConst cover) w motive h
-      type ← Core.betaReduce (← inferType h)
-    else type ← mkForallFVars #[i.param] type
-  return (type, h)
+/-- One way to choose the constructors in the arguments, and what the method does then. -/
+structure Case where
+  known : List Given
+  inputs : Array Input
+  /-- The theorem about the run is `base._run`. -/
+  base : Name
+  /-- The machine's values for the arguments, and the same as a list in Lean. -/
+  starts : List Expr
+  args : Expr
+  /-- The memory before each argument has its objects there, and with all of them. -/
+  heaps : List Expr
+  out : Expr
+  config : Expr
+  state : St
+  /-- The same constructors, with some of the vectors empty and on the memory that empty vectors share. -/
+  shared : Array Case := #[]
+
+instance : Inhabited Case := ⟨{ known := [], inputs := #[], base := .anonymous, starts := [], args := default, heaps := [], out := default, config := default, state := {} }⟩
+
+/-- `e` with the bits of the inputs in the place of their decoded values. -/
+def Case.decoded (c : Case) (e : Expr) : Expr := whileBits c.inputs c.inputs.size e
+
+/-- The arguments that have objects, with the values that the run starts with. -/
+def Case.arguments (c : Case) (types : Array DataTy) : List OwnArgument :=
+  let values := match (c.state.start.getArg! 6).getAppFnArgs with
+    | (``Control.call, #[_, args]) => (args.listLit?.map (·.2)).getD []
+    | _ => []
+  (types.toList.zip (c.known.zip values)).zipIdx.filterMap fun ((ty, k, v), index) =>
+    if ty.hasObjects then some { index, ty, x := c.decoded (ty.term k), v } else none
+
+/-- Is the object at the address `a` the same in both heaps? A vector is the same if it has the same elements, wherever they
+are. The memory of a vector is a part of it. -/
+def sameObject (old new : Expr) (a : Nat) : Bool :=
+  -- Not every state has worked out the addresses in it.
+  let known (e : Expr) := e.replace fun e => if e.isAppOfArity ``memoryAddress 1 then e.appArg!.nat?.map fun n => mkNatLit (memoryAddress n) else none
+  let elements (m : MemoryAt) := match m.cells.getAppFnArgs with
+    | (``Coding.fill, #[_, _, _, _, xs]) => some xs
+    | _ => none
+  let at_ := mkNatLit a
+  match vectorAt? old at_, vectorAt? new at_ with
+  | some (n, _, m), some (n', _, m') => match elements m, elements m' with
+    | some xs, some xs' => xs == xs'
+    | _, _ => n == n' && known m.md == known m'.md
+  | _, _ => (memoryAt? old at_).isSome || (objectAt? old a).map known == (objectAt? new a).map known
+
+/-- Which of the arguments the method changes, on some path that returns. The objects of an argument are at the addresses
+between the sizes of the memory before and after it. -/
+def Case.changed (c : Case) (types : Array DataTy) : MetaM (List Nat) := do
+  let ends := (outcomes c.out).filter (returned? · |>.isSome)
+  let sizes ← c.heaps.toArray.mapM fun h => do
+    let some n := (← kw (mkApp2 (mkConst ``Array.size [0]) (mkConst ``HeapObject) h)).rawNatLit? | throwError "the size of the memory is not known"
+    return n
+  let old := c.state.start.getArg! 2
+  return (List.range types.size).filter fun i =>
+    (List.range' sizes[i]! (sizes[i+1]! - sizes[i]!)).any fun a => ends.any fun e => !sameObject old (e.getArg! 1) a
+
+/-- What the paths of all `cases` return. -/
+def resultsOf (world : Expr) (types : Array DataTy) (cases : Array Case) : MetaM Results := do
+  let ends := cases.map fun c => outcomes c.out
+  let value ← joinTypes world (← ends.flatten.filterMapM fun e => (returned? e).mapM (valueTy world (e.getArg! 1)))
+  let throws := ends.flatten.any (·.getArg! 0 |>.isAppOf ``Outcome.threw)
+  unless types.any (·.hasObjects) do return { world, ty := value, throws }
+  let someCase ← cases.mapM (·.changed types)
+  let changed := (List.range types.size).filter fun i => someCase.any (·.contains i)
+  let itself (i : Nat) : Bool := (cases.zip ends).all fun (c, ends) =>
+    let v? := ((c.arguments types).find? (·.index == i)).map (·.v)
+    v?.isSome && ends.all fun e => (returned? e).all fun v => v? == some v
+  let returned := match (List.range types.size).find? itself with
+    | some i => .argument i
+    | none => if !changed.isEmpty && value matches .nothing then .nothing else .value
+  let effect : Effect := { returned, changed }
+  let parts := effect.parts.map (·.elim value (types[·]!))
+  return { world, throws, effect, parts, ty := match parts with | [t] => t | _ => .tuple parts }
+
+/-- Does the run `c` leave the arguments and return as `effect` says? -/
+def Case.fits (c : Case) (world : Expr) (types : Array DataTy) (effect : Effect) : MetaM Bool := do
+  unless (← c.changed types).all effect.changed.contains do return false
+  let returned (e : Expr) : MetaM Bool := do
+    let some v := returned? e | return true
+    match effect.returned with
+    | .value => return true
+    | .nothing => return ((← valueTy world (e.getArg! 1) v) matches DataTy.nothing)
+    | .argument i => return ((c.arguments types).find? (·.index == i)).any (·.v == v)
+  (outcomes c.out).allM returned
+
+/-- The elements of the vector `param`, the first of which is number `first` of a memory with `length` elements. `c` has the other
+bytes there. The machine gets these as variables, with hypotheses that every vector satisfies. -/
+def withVectorInput {α : Type} [Inhabited α] (world : Expr) (name : Name) (t : Ty) (param : Expr) (next : Input → MetaM α) : MetaM α := do
+  let store ← elementStore world t
+  let e := store.elements
+  let nat := mkConst ``Nat
+  let withRaw (k : Expr → Expr → Expr → MetaM α) : MetaM α :=
+    if !t.encoded then k param param ((Ty.array t).stored param) else
+      withLocalDeclD name (Ty.array t).machine fun raw => k raw ((Ty.array t).load raw) raw
+  withRaw fun raw decoded xs => withLocalDeclsDND #[(`others, mkConst ``Cells), (`first, nat), (`length, nat)] fun vars => do
+    let #[c, first, length] := vars | throwError "unexpected variables"
+    let elements := mkApp2 (mkConst ``Array.size [0]) t.E decoded
+    let bytes := mkNatMul (mkApp2 (mkConst ``Coding.size) e.type e.coding) length
+    let claims := #[mkNatLE (mkNatAdd first elements) length, mkNatLT (mkNatLit 0) length, mkNatLE bytes (← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 40]), mkApp3 (mkConst ``Cells.Fit) store.size store.layout c]
+    withLocalDeclsDND (claims.map (holdsFor, ·)) fun hs => do
+      let value := mkAppN (mkConst ``withVector) #[e.type, world, t.E, store.inst, e.coding, store.storage, store.zeroinit, default,
+        mkApp2 (mkConst ``sizeBits) t.E decoded, xs, c, first, length]
+      next { param, raw, value, decoded, cover := if t.encoded then some ``allPlacedVector else none, hidden := vars ++ hs }
+
+/-- Name the numbers in the arguments `todo`: a Lean type, a choice of constructors, a variable for the whole
+argument and its name. -/
+partial def withInputs {α : Type} [Inhabited α] (world : Expr) (next : Array Input → List Given → MetaM α) :
+    List (DataTy × Given × Expr × Name) → Array Input → List Given → MetaM α
+  | [], inputs, known => next inputs known.reverse
+  | (t, k, x, name) :: rest, inputs, known => do
+    let rec go (numbers : List (Name × DataTy)) (inputs : Array Input) (xs : List Expr) : MetaM α := do
+      let (n, leaf) :: more := numbers | withInputs world next rest inputs (k.fill xs.reverse :: known)
+      let go (i : Input) : MetaM α := go more (inputs.push i) (i.param :: xs)
+      let named (go : Expr → MetaM α) : MetaM α := if t matches .prim _ | .vector _ then go x else
+        withLocalDeclD n (match leaf with | .bits _ p => p.E | _ => leaf.E) go
+      named fun param => do
+        match leaf with
+        | .vector element => withVectorInput world n element param go
+        | .bits wrapper p =>
+          let value := mkApp3 (mkConst ``Val.bits) (← tagE world (mkConst wrapper)) (mkNatLit p.width) (p.toBV param)
+          go { param, raw := param, value, decoded := param, cover := none }
+        | .string =>
+          withLocalDeclD n (mkConst ``SomeString) fun raw => go {
+            param, raw, value := mkApp (mkConst ``Val.str) (.proj ``SomeString 0 raw)
+            decoded := mkApp (mkConst ``SomeString.text) raw, cover := some ``allStrings }
+        | .symbol =>
+          withLocalDeclD n (mkApp (mkConst ``SomeSymbol) world) fun raw => go {
+            param, raw, value := mkApp (mkConst ``Val.sym) (.proj ``SomeSymbol 0 raw)
+            decoded := mkApp (mkConst ``JuliaSymbol.mk) (mkApp2 (mkConst ``SomeSymbol.name) world raw), cover := some ``allSymbols }
+        | .prim ty =>
+          let value := mkApp4 (mkConst ``JuliaPrim.val) ty.E (← synthInstance (mkApp (mkConst ``JuliaPrim) ty.E)) world param
+          unless ty matches .float64 | .float32 do
+            return ← go { param, raw := param, value, decoded := param, cover := none }
+          let wide := ty matches .float64
+          withLocalDeclD n (mkApp (mkConst ``BitVec) (mkNatLit (if wide then 64 else 32))) fun raw => do
+            go { param, raw, value := mkApp (← kw value).appFn! raw
+                 decoded := mkApp (mkConst (if wide then ``read64 else ``read32)) raw
+                 cover := some (if wide then ``allFloat64 else ``allFloat32) }
+        | _ => throwError "an argument of the type {leaf.E}"
+    go (← t.numberTypes name k) inputs []
+
+/-- The most ways to choose the constructors in the arguments of a method. -/
+def mostCases : Nat := 100
 
 /-- Define `name` and prove its agreement for all choices of NaNs and all choices for each `muladd`. Then specialize
-that proof to the interpreter's own choices. A function that calls `muladd` keeps the choice as its argument `fused`. -/
-def defineFunction (name : Name) (params : Array Expr) (world f : Expr) (maxSteps : Nat) : MetaM (Array Name) := do
-  let decls : Array (Name × Expr) ← params.mapM fun x => do
-    let ty ← inferType x
-    let raw := if ty.isConstOf ``Float then mkApp (mkConst ``BitVec) (mkNatLit 64)
-      else if ty.isConstOf ``Float32 then mkApp (mkConst ``BitVec) (mkNatLit 32) else ty
-    return (((← getLCtx).get! x.fvarId!).userName, raw)
-  let free (n other : Name) := if decls.any (·.1 == n) then other else n
+that proof to the interpreter's own choices. A function that calls `muladd` keeps the choice as its argument `fused`.
+If arguments have objects, the result says how to read what the function returns. -/
+def defineWith (name : Name) (params : Array Expr) (world f : Expr) (maxSteps : Nat) : MetaM (Option Effect) := do
+  let names ← params.mapM fun x => return ((← getLCtx).get! x.fvarId!).userName
+  let types ← params.mapM fun x => do
+    let type ← inferType x
+    let some t ← DataTy.of? type world | throwError "`{type}` does not stand for a Julia type"
+    return t
+  let free (n other : Name) := if names.contains n then other else n
   let sameTy ← mkArrow (mkConst ``Location) (← mkArrow (mkConst ``Location) (mkConst ``Bool))
   let choices := #[(`choice, mkConst ``NaNChoice), (`negative, mkConst ``Bool),
     (free `fused `muladdFused, ← mkArrow (mkConst ``Nat) (mkConst ``Bool)),
     -- Whether pointers into two allocations are equal: open until the run asks.
     (`same?, mkApp (mkConst ``Option [0]) sameTy), (free `same `sameAddress, sameTy)]
-  withLocalDeclsDND (choices ++ decls) fun xs => do
-    let choices := xs.extract 0 5
-    let inputs ← params.mapIdxM fun j x => do
-      let ty ← inferType x
-      let v := mkApp4 (mkConst ``JuliaPrim.val) ty (← synthInstance (mkApp (mkConst ``JuliaPrim) ty)) world x
-      unless ty.isConstOf ``Float || ty.isConstOf ``Float32 do
-        return ({ param := x, raw := x, value := v, decoded := x, cover := none } : Input)
-      let wide := ty.isConstOf ``Float
-      let raw := xs[j+5]!
-      return { param := x, raw, value := mkApp (← kw v).appFn! raw,
-               decoded := mkApp (mkConst (if wide then ``read64 else ``read32)) raw,
-               cover := some (if wide then ``allFloat64 else ``allFloat32) }
-    defineRaw inputs choices (mkAppN (mkConst ``withChoices) (#[world] ++ choices.extract 0 4))
+  let textTy ← mkArrow (mkConst ``Nat) (← mkArrow (mkApp (mkConst ``List [0]) (mkConst ``Val)) (mkApp (mkConst ``List [0]) (mkConst ``UInt8)))
+  let choices := choices.push (free `text `messageText, textTy)
+  let shapes := DataTy.shapes.all types.toList
+  if shapes.length > mostCases then
+    throwError "its arguments can be of too many kinds: there are {shapes.length} ways to choose a type or a name for each"
+  let attempt (withText : Bool) : MetaM (Option Effect) := withLocalDeclsDND choices fun choices => do
+    let text ← if withText then mkSome textTy choices[5]! else mkNone textTy
+    let config := mkAppN (mkConst ``withChoices) (#[world] ++ choices.extract 0 4 |>.push text)
+    let later := (choices[3]!, ← mkSome sameTy choices[4]!)
+    let start (base : Name) (inputs : Array Input) (known : List Given) (before : Option Case) : MetaM Case := do
+      let (starts, heaps) ← (types.toList.zip known).foldlM (init := ([], [mkApp (mkConst ``sessionHeap) world])) fun (starts, heaps) (t, k) => do
+        let (v, heap) ← t.start world inputs k heaps.head!
+        return (v :: starts, heap :: heaps)
+      let args ← mkListLit (mkConst ``Val) starts.reverse
+      let heap := if types.any (·.hasObjects) then some heaps.head! else none
+      let (r, state, config) ← execute (base ++ `_run) (choices ++ inputs.flatMap fun i => #[i.raw] ++ i.hidden) world config f args maxSteps (some later) heap (leanType? world)
+        (before.elim {} (·.state))
+      return { known, inputs, base, starts := starts.reverse, args, heaps := heaps.reverse, out := r.out, config, state }
+    let rec run (shapes : List (List Given)) (cases : Array Case) : MetaM (Option Effect) := do
+      let shape :: rest := shapes | assemble types names choices sameTy withText cases
+      let todo := (types.toList.zip shape).zip (params.toList.zip names.toList) |>.map fun ((t, k), x, n) => (t, k, x, n)
+      withInputs world (next := fun inputs known => do
+        let base := if cases.isEmpty && rest.isEmpty then name else name ++ Name.mkSimple s!"case{cases.size + 1}"
+        let usual ← start base inputs known (cases.back?.map fun c => c.shared.back?.getD c)
+        let shared ← (DataTy.sharings.all (types.toList.zip known)).tail.foldlM (init := #[]) fun shared known =>
+          return shared.push (← start (base ++ Name.mkSimple s!"_shared{shared.size + 1}")
+            (inputs.filter fun i => known.any (·.numbers.contains i.param)) known (shared.back?.getD usual))
+        run rest (cases.push { usual with shared })) todo #[] []
+    run shapes #[]
+  let env ← getEnv
+  textUse.set .none
+  try attempt false catch e =>
+    -- Code that turns unknown values into text is long. Mostly the text is the message of an exception, and does not matter.
+    unless (← textUse.get) matches .asked do throw e
+    setEnv env
+    try attempt true catch e =>
+      unless (← textUse.get) matches .read do throw e
+      setEnv env
+      textUse.set .run
+      try attempt false catch retry =>
+        trace[julia.run] "running Julia's printing code also failed: {retry.toMessageData}"
+        throw e
 where
- defineRaw (inputs : Array Input) (choices : Array Expr) (config : Expr) : MetaM (Array Name) := do
-  let args ← mkListLit (mkConst ``Val) (inputs.toList.map (·.value))
-  let proof := name ++ `_run
-  let raw := choices ++ inputs.map (·.raw)
-  let #[choice, negative, fused, same?, same] := choices | throwError "unexpected choices"
-  let sameTy ← inferType same
-  let (r, st, config) ← execute proof raw world config f args maxSteps (some (same?, ← mkSome sameTy same))
-  let results ← resultsOf world r.out
+ assemble (types : Array DataTy) (names : Array Name) (choices : Array Expr) (sameTy : Expr) (withText : Bool) (cases : Array Case) :
+    MetaM (Option Effect) := do
+  let #[choice, negative, fused, same?, same, text] := choices | throwError "unexpected choices"
+  let results ← resultsOf world types cases
   let recursive ← IO.mkRef #[]
   let nans := #[choice, negative]
-  let shares := if st.needsLater then #[same] else #[]
+  let shares := if cases.any fun c => c.state.needsLater || c.shared.any (·.state.needsLater) then #[same] else #[]
+  let texts := if withText then #[text] else #[]
   -- What the run did not ask gets the interpreter's answer.
-  let never := mkConst ``neverSame
-  let settle (e : Expr) : MetaM Expr := return (e.replaceFVar same? (← mkNone sameTy)).replaceFVar same (shares[0]?.getD never)
-  let ctx : Ctx := { results, base := name, found := st.found, calls := st.called, inputs, choices := nans, same := shares[0]?, recursive }
-  let readable (itself : Option Name) : MetaM (Tree × Array Loop) := ((tree [] [] r.out).run { ctx with itself }).run #[]
+  let given ← if shares.isEmpty then mkNone sameTy else mkSome sameTy same
+  let settle (e : Expr) : Expr := (e.replaceFVar same? given).replaceFVar same (shares[0]?.getD (mkConst ``neverSame))
+    |>.replaceFVar text (texts[0]?.getD (mkConst ``emptyText))
+  let treeOf (c : Case) (itself : Option Name) : MetaM (Tree × Array Loop) := do
+    let ctx : Ctx := { results := { results with arguments := c.arguments types }, base := c.base, found := c.state.found, calls := c.state.called, separate := c.state.separate, inputs := c.inputs, choices := nans,
+                       text, same := shares[0]?, hidden := c.inputs.flatMap (·.hidden), recursive, itself }
+    ((tree [] [] c.out).run ctx).run #[]
+  let readable (itself : Option Name) : MetaM (Array Tree × Array Loop) := do
+    let mut trees := #[]
+    let mut loops := #[]
+    for c in cases do
+      let (t, ls) ← treeOf c itself
+      trees := trees.push t
+      loops := loops ++ ls
+    return (trees, loops)
   -- A method that calls itself is the recursive function, if it hands its arguments on as they are.
   let env ← getEnv
-  let isItself (t : Tree) : Bool := t.v == mkAppN (mkConst name) (inputs.map (·.decoded))
-  let (t, loops) ← readable (some name)
-  let (t, loops) ← if !(← getEnv).contains name || isItself t then pure (t, loops) else
+  let plain := types.all (· matches .prim _)
+  let isItself (trees : Array Tree) : Bool := plain && trees.all fun t => t.v == mkAppN (mkConst name) ((cases[0]!).inputs.map (·.decoded))
+  let (trees, loops) ← readable (if plain then some name else none)
+  let (trees, loops) ← if !(← getEnv).contains name || isItself trees then pure (trees, loops) else
     setEnv env
     recursive.set #[]
     readable none
   let R := results.type
-  let type := if t.ends then R else mkApp (mkConst ``Option [0]) R
-  let body := readableInputs inputs t.v
-  if nans.any (fun x => body.containsFVar x.fvarId!) ||
-      inputs.any (fun i => i.cover.isSome && body.containsFVar i.raw.fvarId!) then
-    throwError openReason body
-  if body.containsFVar same.fvarId! then throwError addressChoiceGap
-  let fuses := if body.containsFVar fused.fvarId! then #[fused] else #[]
-  unless isItself t do addDef name (← mkForallFVars (fuses ++ params) type) (← mkLambdaFVars (fuses ++ params) body)
+  let some_ (ty x : Expr) := mkApp2 (mkConst ``Option.some [0]) ty x
+  let ends := trees.all (·.ends)
+  let type := if ends then R else mkApp (mkConst ``Option [0]) R
+  let bodies ← (trees.zip cases).mapM fun (t, c) => do
+    let body := readableInputs c.inputs t.v
+    checkTextResult text body
+    if nans.any (fun x => body.containsFVar x.fvarId!) ||
+        c.inputs.any (fun i => i.cover.isSome && body.containsFVar i.raw.fvarId!) then
+      throwError openReason (← getEnv) types body
+    if body.containsFVar same.fvarId! then throwError addressChoiceGap
+    if c.inputs.any fun i => i.hidden.any fun x => body.containsFVar x.fvarId! then
+      throwError "its result depends on where Julia keeps a vector in memory, or on how much memory it keeps, which differs from vector to vector"
+    return if t.ends && !ends then some_ R body else body
+  let fuses := if bodies.any (·.containsFVar fused.fvarId!) then #[fused] else #[]
+  -- The case for given constructors, with other numbers in the place of its own.
+  let inCase (ks : List Given) (part : Nat → Expr) : MetaM Expr := do
+    let path := ks.flatMap (·.path)
+    let some i := cases.findIdx? fun c => c.known.flatMap (·.path) == path | throwError "a choice of constructors without a run"
+    return (part i).replaceFVars ((cases[i]!).inputs.map (·.param)) (ks.flatMap (·.numbers)).toArray
+  unless isItself trees do
+    let rec split : List (DataTy × Expr) → List Given → MetaM Expr
+      | [], ks => inCase ks.reverse (bodies[·]!)
+      | (t, x) :: rest, ks => t.takeApart type x fun k => split rest (k :: ks)
+    let body ← wholeStructs (← split (types.zip params).toList [])
+    addDef name (← mkForallFVars (fuses ++ params) type) (← mkLambdaFVars (fuses ++ params) body)
   let helpers := loops.map (·.name) ++ (← recursive.get).filterMap (·.readable.getAppFn.constName?)
   let defined := helpers.foldl (init := #[name]) fun ns n => if ns.contains n then ns else ns.push n
   for n in defined do
     let value := (← getConstInfo n).value!
     if (value.find? fun e => e.isConst && isEncoding e.constName!).isSome then
-      throwError "its result has no readable form yet. In the interpreter's terms, it is{indentExpr value}"
-  let run := mkAppN (mkConst proof) raw
-  let value := mkAppN (mkConst name) (fuses ++ inputs.map (·.decoded))
-  let inst ← results.inst
-  let some_ (ty x : Expr) := mkApp2 (mkConst ``Option.some [0]) ty x
-  let result := if t.ends then some_ R value else value
-  let h := mkAppN (mkConst (if results.throws then ``agrees else ``agrees_ok))
-    #[results.ty.E, inst, world, f, args, r.out, config, result, run, t.h]
+      trace[julia.run] "a result without a readable form:{indentExpr value}"
+      throwError "it works on the single bits of a number in a way that has no readable form yet, such as a shift by an amount that depends on an argument. \
+        Write that part with arithmetic or comparisons"
   let E := mkApp2 (mkConst ``Except [0,0]) (mkConst ``JuliaError) results.ty.E
   let ok := mkApp2 (mkConst ``Except.ok [0,0]) (mkConst ``JuliaError) results.ty.E
-  let claim := if results.throws then result else if t.ends then some_ E (mkApp ok value) else
-    mkAppN (mkConst ``Option.map [0,0]) #[R, E, ok, value]
-  let statement := mkAppN (mkConst ``AgreesWith) #[results.ty.E, inst, world, config, f, args, claim]
-  let (statement, h) ← coverInputs world inputs statement (mkApp2 (mkConst ``id [0]) statement h)
+  let value (xs : List Expr) : Expr := mkAppN (mkConst name) (fuses ++ xs)
+  let claim (xs : List Expr) : Expr := if results.throws then if ends then some_ R (value xs) else value xs
+    else if ends then some_ E (mkApp ok (value xs)) else mkAppN (mkConst ``Option.map [0,0]) #[R, E, ok, value xs]
+  let config := settle (cases[0]!).config
+  let session := mkApp (mkConst ``sessionHeap) world
+  -- Integers and Booleans have one encoding. The theorem speaks about every Julia value that stands for another argument.
+  let quantified (t : DataTy) : Bool := !(t matches .prim (.int _) | .prim .bool)
+  let represents (t : DataTy) (x v : Expr) : MetaM Expr := do
+    let .prim p := t | return mkApp (← representsE world emptyHeap t.E x) v
+    return mkApp5 (mkConst ``JuliaPrim.represents) p.E (← synthInstance (mkApp (mkConst ``JuliaPrim) p.E)) world x v
+  let single (t : DataTy) (x : Expr) : MetaM Expr :=
+    return mkApp4 (mkConst ``JuliaPrim.val) t.E (← synthInstance (mkApp (mkConst ``JuliaPrim) t.E)) world x
+  -- The claim about the arguments `xs` with the values `vs`, where `heap` is in memory if they have objects.
+  let conclusion (config : Expr) (xs vs : List Expr) (heap : Expr) : MetaM Expr := do
+    let args ← mkListLit (mkConst ``Val) vs
+    let some effect := results.effect | return mkAppN (mkConst ``AgreesWith) #[results.ty.E, world, ← results.inst, config, f, args, claim xs]
+    let arguments := (types.toList.zip (xs.zip vs)).zipIdx.filterMap fun ((ty, x, v), index) =>
+      if ty.hasObjects then some { index, ty, x, v } else none
+    return mkAppN (mkConst ``AgreesIn) #[results.ty.E, world, config, heap, f, args, claim xs, ← { results with arguments }.means effect]
+  -- What the theorem supposes about the value `v` of the argument `x`, with `heap` in memory: more variables and a
+  -- hypothesis. `next` gets them and the memory with the objects of `x`.
+  let supposing {α : Type} (t : DataTy) (x v heap : Expr) (next : Array Expr → Expr → MetaM α) : MetaM α := do
+    unless t.hasObjects do return ← withLocalDeclD `h (← represents t x v) fun h => next #[h] heap
+    withLocalDeclD `after (mkConst ``Heap) fun after => do
+      withLocalDeclD `h (mkApp3 (← placedE world t.E x) heap v after) fun h => next #[after, h] after
+  -- What remains to be shown about the arguments `xs` when the first ones have the values `given`.
+  let rec statement (xs : List Expr) : List (DataTy × Expr) → List Expr → Expr → MetaM Expr
+    | [], given, heap => conclusion config xs given.reverse heap
+    | (t, x) :: rest, given, heap => do
+      unless quantified t do return ← statement xs rest ((← single t x) :: given) heap
+      withLocalDeclD `v (mkConst ``Val) fun v => supposing t x v heap fun more heap => do
+        mkForallFVars (#[v] ++ more) (← statement xs rest (v :: given) heap)
+  let resultAt (c : Case) : Expr := let xs := (types.toList.zip c.known).map fun (t, k) => t.term k; if ends then some_ R (value xs) else value xs
+  -- The claim about the values that the run `c` starts with. `same` relates the run to the readable result.
+  let conclude (c : Case) (same : Expr) : MetaM Expr := do
+    let xs := (types.toList.zip c.known).map fun (t, k) => t.term k
+    let result := c.decoded (resultAt c)
+    let run := mkAppN (mkConst (c.base ++ `_run)) (choices ++ c.inputs.flatMap fun i => #[i.raw] ++ i.hidden)
+    let heap := c.heaps.getLast!
+    let h ← if let some effect := results.effect then do
+        let means ← { results with arguments := c.arguments types }.means effect
+        let args := #[results.ty.E, world, f, c.args, c.out, c.config, means, heap, result, run, same]
+        pure (mkAppN (mkConst (if results.throws then ``agreesIn else ``agreesIn_ok)) args)
+      else do
+        let args := #[results.ty.E, world, ← results.inst, f, c.args, c.out, c.config, result, run, same]
+        pure (mkAppN (mkConst (if results.throws then ``agrees else ``agrees_ok)) args)
+    return mkApp2 (mkConst ``id [0]) (c.decoded (← conclusion config xs c.starts heap)) (settle h)
+  -- With empty vectors on the shared memory, the run has to give the same function.
+  let concludeShared (c : Case) : MetaM Expr := do
+    let refuse {α : Type} (what : MessageData) : MetaM α := do
+      trace[julia.run] "{c.base} differs: {what}"
+      throwError sharedMemoryGap
+    if let some effect := results.effect then
+      unless ← c.fits world types effect do refuse "it changes or returns something else"
+    if !results.throws && (outcomes c.out).any (·.getArg! 0 |>.isAppOf ``Outcome.threw) then refuse "it throws"
+    let (t, loops) ← treeOf c none
+    let found := readableInputs c.inputs (if t.ends then some_ R t.v else t.v)
+    let names := defined ++ loops.map (·.name) ++ (← recursive.get).filterMap (·.readable.getAppFn.constName?)
+    match ← sameAtEmpty? (← unfolded names (resultAt c)) (← unfolded names found) with
+    | .error (x, y) => refuse m!"{x}\n{y}"
+    | .ok h => conclude c (← mkAppM ``Same.at_empty #[c.decoded (asProof (← mkEq (resultAt c) found) h), t.h])
+  let proofs ← (trees.zip cases).mapM fun (t, c) => do
+    let proved := (c.known.flatMap (·.shares), ← conclude c t.h) ::
+      (← c.shared.mapM fun c => return (c.known.flatMap (·.shares), ← concludeShared c)).toList
+    let xs := (types.toList.zip c.known).map fun (t, k) => t.term k
+    -- From the values that the arguments before number `i` start with to all values of the others.
+    let rec go (earlier : Array Input) (chosen : List Given) (given : List Expr) (heap : Expr) : List (DataTy × Given) → MetaM Expr
+      | [] => match proved.lookup (chosen.flatMap (·.shares)) with
+        | some h => return h
+        | none => throwError "a choice of vectors without a run"
+      | (t, k) :: todo => do
+        let next (earlier : Array Input) (k : Given) (v heap : Expr) := go earlier (chosen ++ [k]) (v :: given) heap todo
+        let rest (v heap : Expr) := statement xs ((types.toList.zip xs).drop (chosen.length + 1)) (v :: given) heap
+        if t.hasObjects then return ← t.coverPlaced world c.inputs earlier k heap rest next
+        let known := earlier ++ c.inputs.filter (k.numbers.contains ·.param)
+        let h ← next known k (← t.start world c.inputs k heap).1 heap
+        if quantified t then t.cover world known earlier.size k (rest · heap) h else return h
+    go #[] [] [] session (types.toList.zip c.known)
+  -- For all arguments, then for all their values.
+  let rec forAll (done : List Given) (xs : List Expr) : List (DataTy × Name) → MetaM Expr
+    | [] => inCase done.reverse (proofs[·]!)
+    | (t, n) :: rest => do
+      let rec goal : List (DataTy × Name) → List Expr → MetaM Expr
+        | [], xs => let xs := xs.reverse; statement xs (types.toList.zip xs) [] session
+        | (t, n) :: rest, xs => withLocalDeclD n t.E fun x => do mkForallFVars #[x] (← goal rest (x :: xs))
+      t.forAll n (fun x => goal rest (x :: xs)) fun k => forAll (k :: done) (t.term k :: xs) rest
+  let all ← forAll [] [] (types.toList.zip names.toList)
   let general := name ++ `agreesWithNaNs
-  let choices := #[choice, negative, fused] ++ shares
-  let statement ← settle statement
+  -- Each argument is followed by its value.
+  let rec order (todo : List (DataTy × Name)) (binders xs values : Array Expr) (given : List Expr) (heap : Expr) : MetaM (Expr × Expr) := do
+    let (t, n) :: rest := todo
+      | return (← mkForallFVars binders (← conclusion config xs.toList given.reverse heap), ← mkLambdaFVars binders (mkAppN (mkAppN all xs) values))
+    withLocalDeclD n t.E fun x => do
+      unless quantified t do return ← order rest (binders.push x) (xs.push x) values ((← single t x) :: given) heap
+      withLocalDeclD `v (mkConst ``Val) fun v => supposing t x v heap fun more heap => do
+        order rest (binders ++ #[x, v] ++ more) (xs.push x) (values.push v ++ more) (v :: given) heap
+  let (statement, h) ← order (types.toList.zip names.toList) #[] #[] #[] [] session
+  let choices := #[choice, negative, fused] ++ shares ++ texts
   addDecl (.thmDecl { name := general, levelParams := [], type := ← mkForallFVars choices statement,
-                      value := ← mkLambdaFVars choices (← settle h) })
+                      value := ← mkLambdaFVars choices h })
   let cfg := mkApp (mkConst ``Config.forWorld) world
+  let chosen := shares.foldl (mkApp2 (mkConst ``Config.sharing)) (if fuses.isEmpty then cfg else mkApp2 (mkConst ``Config.fusing) world fused)
+  let chosen := texts.foldl (mkApp2 (mkConst ``Config.printing)) chosen
   let ordinary := statement.replace fun e => match e.getAppFnArgs with
-    | (``AgreesWith, #[ty, inst, w, _, f, args, result]) => some <| if fuses.isEmpty && shares.isEmpty
-      then mkAppN (mkConst ``Agrees) #[ty, inst, w, f, args, result]
-      else
-        let cfg := if fuses.isEmpty then cfg else mkApp2 (mkConst ``Config.fusing) w fused
-        mkAppN (mkConst ``AgreesWith) #[ty, inst, w, shares.foldl (mkApp2 (mkConst ``Config.sharing)) cfg, f, args, result]
+    | (``AgreesWith, #[ty, w, inst, _, f, args, result]) => some <| if fuses.isEmpty && shares.isEmpty && texts.isEmpty
+      then mkAppN (mkConst ``Agrees) #[ty, w, inst, f, args, result]
+      else mkAppN (mkConst ``AgreesWith) #[ty, w, inst, chosen, f, args, result]
+    | (``AgreesIn, args) => some (mkAppN (mkConst ``AgreesIn) (args.set! 2 chosen))
     | _ => none
   let specialized := mkAppN (mkConst general) (#[mkApp (mkConst ``Config.nanChoice) cfg,
-    mkApp (mkConst ``Config.negativeDefaultNaN) cfg, fuses[0]?.getD (mkApp (mkConst ``defaultFused) world)] ++ shares)
-  addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type := ← mkForallFVars (fuses ++ shares) ordinary,
-                      value := ← mkLambdaFVars (fuses ++ shares) specialized })
-  return defined
+    mkApp (mkConst ``Config.negativeDefaultNaN) cfg, fuses[0]?.getD (mkApp (mkConst ``defaultFused) world)] ++ shares ++ texts)
+  addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type := ← mkForallFVars (fuses ++ shares ++ texts) ordinary,
+                      value := ← mkLambdaFVars (fuses ++ shares ++ texts) specialized })
+  return results.effect
+
+/-- `defineWith` for arguments of the given types. The declared ones can have universe levels that are not known yet. -/
+def defineFunction (name : Name) (params : Array Expr) (world f : Expr) (maxSteps : Nat) : MetaM (Option Effect) := do
+  let declared ← params.mapM fun x => do
+    let type ← inferType x
+    let some t ← DataTy.of? type world | throwError "`{type}` does not stand for a Julia type"
+    return (((← getLCtx).get! x.fvarId!).userName, t.E)
+  withLocalDeclsDND declared fun params => defineWith name params world f maxSteps
 
 end J2L.Import

@@ -139,6 +139,8 @@ function (r::TypeReader)(x)
         return Symbol(r.symbols[args[1]+1])
     elseif f === :bits
         t, width, bits = r(args[1]), args[2], args[3]
+        # Julia parses a number of 2^63 or more as a macro call on its digits.
+        bits isa Expr && (bits = parse(BigInt, last(bits.args)))
         return Base.bitcast(t, bits % Dict(8 => UInt8, 16 => UInt16, 32 => UInt32, 64 => UInt64, 128 => UInt128)[width])
     elseif f === :value
         t, fields... = map(r, args)

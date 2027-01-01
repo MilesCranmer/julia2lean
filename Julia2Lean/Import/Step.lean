@@ -16,9 +16,17 @@ def notBuiltin : Val → Bool | .builtin _ => false | _ => true
 /-- A call of a Julia function, given its dispatch result. -/
 theorem step_call {w cfg heap frames exceptions scope f args muladds nextTVar bindings id params fr}
     (hb : notBuiltin f = true) (hd : dispatch w heap f args = .ok (id, params))
-    (hr : (w.returnTypeMethod == some id) = false) (hf : makeFrame w heap id f args params = .ok fr) :
+    (hr : (w.returnTypeMethod == some id) = false) (ht : chosenText w cfg id args = none) (hf : makeFrame w heap id f args params = .ok fr) :
     run 1 ⟨w, cfg, heap, frames, exceptions, scope, .call f args, muladds, nextTVar, bindings⟩ =
       ⟨w, cfg, heap, fr :: frames, exceptions, scope, .running, muladds, nextTVar, bindings⟩ := by
+  cases f <;> simp_all [run, step, notBuiltin]
+
+/-- A call that turns values into a text, which `cfg` chooses. -/
+theorem step_text {w cfg heap frames exceptions scope f args muladds nextTVar bindings id params v}
+    (hb : notBuiltin f = true) (hd : dispatch w heap f args = .ok (id, params))
+    (hr : (w.returnTypeMethod == some id) = false) (ht : chosenText w cfg id args = some v) :
+    run 1 ⟨w, cfg, heap, frames, exceptions, scope, .call f args, muladds, nextTVar, bindings⟩ =
+      ⟨w, cfg, heap, frames, exceptions, scope, .returning v, muladds, nextTVar, bindings⟩ := by
   cases f <;> simp_all [run, step, notBuiltin]
 
 /-- The builtins `step` passes straight to `builtin`. -/

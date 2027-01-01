@@ -90,7 +90,7 @@ mkdir "$work/miss_juliaup"
 make_bin "$work/bin_nojuliaup" lake
 (
   cd "$work/miss_juliaup"
-  if PATH="$work/bin_nojuliaup" sh < "$init" > "$log" 2>&1; then fail "missing juliaup should fail"; fi
+  if env -u JULIA PATH="$work/bin_nojuliaup" sh < "$init" > "$log" 2>&1; then fail "missing juliaup should fail"; fi
   grep -Fq 'install.julialang.org' "$log" || fail "missing juliaup did not print juliaup install command"
   [ ! -e lean ] || fail "missing juliaup created lean/"
 )
@@ -107,11 +107,24 @@ EOF
 chmod +x "$work/bin_no1133/julia"
 (
   cd "$work/miss_1133"
-  if PATH="$work/bin_no1133" sh < "$init" > "$log" 2>&1; then fail "missing Julia 1.13.3 should fail"; fi
+  if env -u JULIA PATH="$work/bin_no1133" sh < "$init" > "$log" 2>&1; then fail "missing Julia 1.13.3 should fail"; fi
   grep -Fq 'juliaup add 1.13.3' "$log" || fail "missing Julia 1.13.3 did not print juliaup add 1.13.3"
   [ ! -e lean ] || fail "missing Julia 1.13.3 created lean/"
 )
 ok "missing Julia 1.13.3 prints install command and stops"
+
+begin_step
+mkdir "$work/own_julia"
+binary=$($JULIA --startup-file=no -e 'print(joinpath(Sys.BINDIR, "julia"))')
+(
+  cd "$work/own_julia"
+  if JULIA=false sh < "$init" > "$log" 2>&1; then fail "a wrong JULIA should fail"; fi
+  grep -Fq 'JULIA="false" does not run Julia 1.13.3' "$log" || fail "a wrong JULIA gave another message"
+  [ ! -e lean ] || fail "a wrong JULIA created lean/"
+  JULIA=$binary PATH="$work/bin_nojuliaup" sh < "$init" > "$log" 2>&1 || fail "JULIA without juliaup"
+  [ -e lean/lakefile.toml ] || fail "JULIA without juliaup did not create lean/"
+)
+ok "JULIA selects another Julia 1.13.3"
 
 # 2. Existing lean/ and failed step cleanup
 begin_step

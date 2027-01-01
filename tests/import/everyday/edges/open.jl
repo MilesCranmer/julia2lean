@@ -61,6 +61,7 @@ macro checks_bounds() Expr(:boundscheck) end
 @inline stores_answer!(m) = Core.memoryrefset!(Core.memoryref(m), @checks_bounds(), :not_atomic, true)
 stores_answer(x::Int) = x == 987654321 && (m = Memory{Bool}(undef, 1); @inbounds stores_answer!(m); m[1])
 unchecked_field(x::Int) = x == 987654321 ? getfield((10, 20), 5, false) : x
+asks_for(n::Int) = length(Vector{Int}(undef, n))
 struct Held
     f::Any
     type::Any

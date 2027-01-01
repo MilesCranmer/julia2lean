@@ -1,6 +1,7 @@
 import Lean.Elab.ParseImportsFast
 import Julia2Lean.Import.Files
 import Julia2Lean.Import.Method
+import Julia2Lean.Import.Shared
 import Julia2Lean.Import.ViewSyntax
 
 /-!
@@ -54,6 +55,10 @@ structure Candidate where
   f : String
   signature : String
   arguments : Array Argument
+  /-- Does an argument or the result belong to a type that contains itself or that the user described? -/
+  linked : Bool
+  /-- The Lean type of the result of a linked method, or empty if Julia does not infer it. -/
+  result : String
   /-- Some code that the method could reach and whose result Julia does not fix, and what to do. -/
   unfixed : String
   deriving FromJson
@@ -106,11 +111,14 @@ def shown (env : Environment) (parts : Array String) : String :=
     if (Parser.getTokenTable env).find? s |>.isSome then s!"«{s}»" else (Name.mkSimple s).toString
 
 /-- The Lean file for method number `i`. -/
-def methodFile (module : Name) (i : Nat) (c : Candidate) (hasViews : Bool) : String :=
+def methodFile (module : Name) (i : Nat) (c : Candidate) : String :=
   let arguments := c.arguments.toList.map fun a => s!" («{a.name}» : {a.type})"
-  let data := if hasViews then "Views" else "World"
+  let data := if c.linked then "Views" else "World"
+  let result := if !c.linked then "" else if c.result.isEmpty then " returns _" else s!" returns ({c.result})"
   s!"import Julia2Lean.Import.Method
 import {module}.{data}
+import {module}.Shared
+import {module}.Structs
 import {module}.Tables
 
 set_option maxRecDepth 100000
@@ -118,9 +126,19 @@ set_option maxHeartbeats 0
 set_option linter.all false
 
 open {module} in
-julia_method {quoted c.name}{"".intercalate arguments} := world {c.f} {repr c.call} \"Method{i}\" {repr c.signature}
+julia_method {quoted c.name}{"".intercalate arguments}{result} := world {c.f} {repr c.call} \"Method{i}\" {repr c.signature}
 
 julia_compare {quoted c.name} \"Method{i}.json\"
+"
+
+/-- The Lean file with what its methods share (`Shared.lean`). -/
+def sharedFile (module : Name) : String := s!"import Julia2Lean.Import.Shared
+import {module}.World
+
+set_option maxRecDepth 100000
+set_option maxHeartbeats 0
+
+julia_shared {module}.world
 "
 
 /-! ## The command -/
@@ -201,6 +219,52 @@ def errorsOf (f : Finished) : List String :=
   errors.map fun e => if (e.splitOn "excessive memory consumption").length > 1 then
     s!"its proof takes more than {memoryLimit} GB of memory" else e
 
+/-- Is `s` one of the namespaces `Julia`, `Julia2`, ..., for what has a name that Lean uses already? -/
+def isJuliaSpace (s : String) : Bool := s.startsWith "Julia" && (s.drop 5).all Char.isDigit
+
+/-- Names that a type of a Julia file can run into, because the Lean file already uses them. -/
+structure InUse where
+  /-- All names at the top level and, with their namespace, in `Julia`, `Julia2`, ... -/
+  names : Array String
+  /-- The modules of earlier imports with the types of Julia files. -/
+  modules : Array Name
+
+def InUse.top : Name → Option String
+  | .str .anonymous s => some s
+  | .str (.str .anonymous s) t => if isJuliaSpace s then some s!"{s}.{t}" else some s
+  | .str p _ | .num p _ => top p
+  | .anonymous => none
+
+def InUse.of (env : Environment) : InUse :=
+  let names := env.constants.fold (init := ({} : Std.HashSet String)) fun names n _ => match top n with
+    | some s => names.insert s
+    | none => names
+  { names := names.toArray.qsort (· < ·)
+    modules := env.header.moduleNames.filter fun m => (m matches .str _ "Structs" | .str _ "Views") && m.getRoot.toString.startsWith "Julia_" }
+
+/-- Types of Julia itself that a program can use without their name. -/
+def unnamedTypes : List String := ["Char", "Complex", "ComplexF16", "ComplexF32", "ComplexF64", "NamedTuple", "@NamedTuple", "Pair", "Rational", "StepRange", "StepRangeLen", "Tuple", "Type", "UnitRange"]
+
+/-- The names and the modules that matter for this Julia code: those of the words in it. -/
+def InUse.restrict (use : InUse) (env : Environment) (source : ByteArray) : InUse :=
+  let text := (String.fromUTF8? source).getD ""
+  let words := (text.map fun c => if c.isAlphanum || c == '_' || c.toNat > 127 then c else ' ').splitOn " "
+  let words : Std.HashSet String := words.foldl (·.insert ·) {}
+  let matters (type : String) : Bool :=
+    let word := (type.splitOn "{").headD ""
+    words.contains word || unnamedTypes.contains word || word.startsWith "Base."
+  let linked := (juliaViews.getState env).toList.filterMap fun (type, _) => type.constName?
+  let types := (dataTypes.getState env).foldl (init := linked) fun ts n _ => n :: ts
+  let modules := types.foldl (init := #[]) fun ms n => match n, env.getModuleIdxFor? n with
+    | .str _ s, some i =>
+      let m := env.header.moduleNames[i]!
+      if matters s && !ms.contains m then ms.push m else ms
+    | _, _ => ms
+  let type (name : String) : String := match name.splitOn "." with
+    | space :: rest => if isJuliaSpace space && !rest.isEmpty then ".".intercalate rest else name
+    | [] => name
+  { names := use.names.filter (matters ∘ type), modules := use.modules.filter modules.contains }
+
 /-- One import: the Julia file, the bytes it had when the command read it, and where the result
 goes. Everything below works on a copy with these bytes, so editing the file meanwhile cannot
 mix two versions. -/
@@ -211,6 +275,7 @@ structure ImportJob where
   source : ByteArray
   translator : FilePath
   views : Array ViewSpec
+  use : InUse
   /-- The root of the modules that this import generates. -/
   module : Name
   /-- The project's folder for compiled modules, where the folder `module` appears once it is
@@ -234,10 +299,10 @@ def translatorRevision : UInt64 := by
     (← Elab.Tactic.getMainGoal).assign (toExpr rev)
 
 /-- The path matters even for identical bytes: Julia code can use `@__FILE__`. -/
-def key (script : FilePath) (source : ByteArray) (fingerprint : UInt64) (translator : FilePath) (env : Environment) (options : Options) : IO String := do
+def key (script : FilePath) (source : ByteArray) (fingerprint : UInt64) (translator : FilePath) (use : InUse) (env : Environment) (options : Options) : IO String := do
   let views := (viewSpecs.getState env).toList.map (·.2.module)
   let library ← env.header.moduleNames.filter (fun n => (`Julia2Lean).isPrefixOf n || views.contains n) |>.mapM findOLean
-  let seed := hash (script.toString, source, fingerprint, Lean.versionString, methodTimeLimit options (!views.isEmpty))
+  let seed := hash (script.toString, source, fingerprint, Lean.versionString, methodTimeLimit options (!views.isEmpty), use.names, use.modules)
   return hex (← hashFiles library (mixHash seed (← translatorHash translator)))
 
 def runJulia (i : ImportJob) (arguments : Array String) : IO Running := do
@@ -284,56 +349,77 @@ def compile (i : ImportJob) (native : Array String) (m : Name) (needs : Array Na
     (modToFilePath i.work m "lean").toString, "-o", (modToFilePath i.work m "olean").toString]
   return { name := m, needs, start := spawn (← leanCommand) args #[("LEAN_PATH", some path)] }
 
-/-- Compile the world: the code and types that the methods use. -/
-def compileWorld (i : ImportJob) (atOnce : Nat) : CommandElabM Unit := do
+/-- Compile the world: the code and types that the methods use, and what they share, for at most `limit` seconds.
+The result says why there is no proof of what they share. -/
+def compileWorld (i : ImportJob) (native : Array String) (atOnce limit : Nat) : CommandElabM (Option String) := do
+  let shared := Name.str i.module "Shared"
+  IO.FS.writeFile (modToFilePath i.work shared "lean") (sharedFile i.module)
   let files := (← i.folder.readDir).filter (·.path.extension == some "lean")
   let jobs ← files.mapM fun f => do
     let imports ← Lean.parseImports' (← IO.FS.readFile f.path) f.path.toString
-    i.compile #[] (.str i.module (f.path.fileStem.getD "")) (imports.imports.map (·.module) |>.filter i.module.isPrefixOf)
+    let name := Name.str i.module (f.path.fileStem.getD "")
+    let needs := imports.imports.map (·.module) |>.filter i.module.isPrefixOf
+    -- Only `Shared.lean` runs the interpreter's prover.
+    if name == shared then return { ← i.compile native name needs with limit := some limit } else i.compile #[] name needs
   let done ← runJobs jobs atOnce 3600 i.cancelled
   for job in jobs do
+    if job.name == shared then continue
     if let some (some f) := done.find? job.name then
       if f.exitCode != 0 then throwError "{job.name} does not compile: {(errorsOf f).headD ""}"
   unless jobs.all fun job => done.contains job.name do throwError "the generated files do not compile"
+  match done.find? shared with
+  | some (some f) => return if f.exitCode == 0 then none else some ((errorsOf f).headD "")
+  | _ => return some s!"its proof takes more than {limit} seconds"
 
 /-- The methods whose proofs run code whose result Julia does not fix, or that need too much code
-that was not exported. -/
-def unfixed (i : ImportJob) (methods : Array Candidate) : CommandElabM (Array Refused) := do
-  if methods.isEmpty then return #[]
-  i.finish (← i.runJulia #["--check", i.copy.toString, i.script.toString, i.folder.toString])
+that was not exported. `checking` has looked at the code of each method as soon as its proof was there. -/
+def unfixed (i : ImportJob) (checking : Running) : CommandElabM (Array Refused) := do
+  IO.FS.writeFile (i.folder / "proved") ""
+  i.finish checking
   ofExcept (Json.parse (← IO.FS.readFile (i.folder / "unfixed.json")) >>= fromJson?)
 
-/-- Import each method in a process of its own. -/
-def importMethods (i : ImportJob) (native : Array String) (methods : Array Candidate) (samples : Array Sampled) (atOnce : Nat) : CommandElabM Report := do
+def read [FromJson α] (file : FilePath) : CommandElabM α := do
+  ofExcept (Json.parse (← IO.FS.readFile file) >>= fromJson?)
+
+/-- Import each method in a process of its own, while `sampling` runs them in Julia. A process that has its proof waits
+for what Julia returned. -/
+def importMethods (i : ImportJob) (native : Array String) (methods : Array Candidate) (sampling checking : Running) (atOnce limit : Nat) : CommandElabM Report := do
   let modules := methods.mapIdx fun k _ => Name.str i.module s!"Method{k+1}"
-  let mut report : Report := { imported := #[], refused := #[] }
-  let mut ready := #[]
   for c in methods, m in modules, k in [1:methods.size+1] do
+    IO.FS.writeFile (modToFilePath i.work m "lean") (methodFile i.module k c)
+  let failed : IO Bool := return (← sampling.ended?).any (· != 0)
+  -- The proof is there, and Julia still runs the method.
+  let idles (m : Name) : IO Bool :=
+    return (← (modToFilePath i.work m "executed").pathExists) && !(← (modToFilePath i.work m "json").pathExists)
+  let done ← try runJobs (← modules.mapM fun m => i.compile native m #[]) atOnce limit (i.cancelled <||> failed) idles
+    catch e => if ← failed then i.finish sampling
+               throw e
+  i.finish sampling
+  let samples : Array Sampled ← read (i.folder / "samples.json")
+  let remove (m : Name) (extensions : List String) : IO Unit := do
+    for extension in extensions do
+      let file := modToFilePath i.work m extension
+      if ← file.pathExists then IO.FS.removeFile file
+  -- A method that Julia cannot run is refused, whatever code its proof needs.
+  for c in methods, m in modules do
+    if samples.any fun s => s.signature == c.signature && !s.reason.isEmpty then remove m ["executed", "missing"]
+  let unfixed ← i.unfixed checking
+  let mut report : Report := { imported := #[], refused := #[] }
+  for c in methods, m in modules do
     let some s := samples.find? (·.signature == c.signature) | throwError "no sample record for {c.signature}"
-    if !s.reason.isEmpty then
-      let reason := if c.unfixed.isEmpty then s.reason else s!"{s.reason}. The likely cause: {c.unfixed}"
-      report := { report with refused := report.refused.push { signature := c.signature, reason } }
-      continue
-    IO.FS.writeFile (modToFilePath i.work m "lean") (methodFile i.module k c (!i.views.isEmpty))
-    IO.FS.writeFile (modToFilePath i.work m "json") (toJson s.samples).compress
-    ready := ready.push (c, m, s.samples.size)
-  let limit := methodTimeLimit (← getOptions) (!i.views.isEmpty)
-  let done ← runJobs (← ready.mapM fun (_, m, _) => i.compile native m #[]) atOnce limit i.cancelled
-  let unfixed ← i.unfixed methods
-  for (c, m, compared) in ready do
-    if let some r := unfixed.find? (·.signature == c.signature) then
-      for file in ["olean", "lean"] do
-        let file := modToFilePath i.work m file
-        if ← file.pathExists then IO.FS.removeFile file
-      report := { report with refused := report.refused.push r }
-      continue
     let refused (reason : String) : Report := { report with refused := report.refused.push { signature := c.signature, reason } }
+    let fromJulia? := if s.reason.isEmpty then (unfixed.find? (·.signature == c.signature)).map (·.reason)
+      else some (if c.unfixed.isEmpty then s.reason else s!"{s.reason}. The likely cause: {c.unfixed}")
+    if let some reason := fromJulia? then
+      remove m ["olean", "lean"]
+      report := refused reason
+      continue
     match done.find? m with
     | some (some f) =>
       if f.exitCode == 0 then
         unless ← (modToFilePath i.work m "executed").pathExists do
           throwError "the import of {c.signature} does not say which code ran"
-        let new : Imported := { name := c.name, signature := c.signature, module := m.toString, compared }
+        let new : Imported := { name := c.name, signature := c.signature, module := m.toString, compared := s.samples.size }
         report := { report with imported := report.imported.push new }
       else
         let error := (errorsOf f).headD ""
@@ -359,9 +445,6 @@ def removeOld (i : ImportJob) : IO Unit := do
   for (_, old) in newestFirst.toList.drop versionsKept do
     IO.FS.removeDirAll old
 
-def read [FromJson α] (file : FilePath) : CommandElabM α := do
-  ofExcept (Json.parse (← IO.FS.readFile file) >>= fromJson?)
-
 /-- A law must never silently refer to the declaration that already had this name. -/
 def checkName (signature : String) (parts : Array String) : CommandElabM Unit := do
   let name := leanName parts
@@ -373,54 +456,68 @@ def checkName (signature : String) (parts : Array String) : CommandElabM Unit :=
     | none => pure s!"the Lean declaration `{other}`"
   throwError "cannot import {signature}: `{name}` already refers to {owner}. Rename the Julia function and update its calls"
 
+/-- `m` in the namespace `Julia` if its name is a declaration of Lean, and a sentence that says so. -/
+def besideLean (m : Candidate) : CommandElabM (Candidate × Option String) := do
+  let some (other, _) := (← liftCoreM (resolveGlobalName (leanName m.name))).find? (·.2.isEmpty) | return (m, none)
+  if (juliaMethods.getState (← getEnv)).contains other then return (m, none)
+  let name := #["Julia"] ++ m.name
+  let env ← getEnv
+  return ({ m with name }, s!"{m.signature} is imported as `{shown env name}`, because Lean has its own `{shown env m.name}`")
+
 /-- Translate the file and import its methods. -/
-def attempt (i : ImportJob) (native : Array String) : CommandElabM Report := do
+def attempt (i : ImportJob) (native : Array String) (objects : Bool) : CommandElabM (Option Report) := do
   IO.FS.createDirAll (i.folder / "source")
+  unless objects do IO.FS.writeFile (i.folder / "no_objects") ""
   IO.FS.writeBinFile i.copy i.source
   if !i.views.isEmpty then
     IO.FS.writeFile (i.folder / "views.toml") (String.join (i.views.toList.map (·.toml)))
   i.project.writeTracked (i.folder / "tracked.toml")
+  IO.FS.writeFile (i.folder / "names.txt") ("\n".intercalate i.use.names.toList)
+  let earlier ← i.use.modules.mapM fun m => return s!"{m}\t{(← findOLean m).withExtension "lean"}"
+  IO.FS.writeFile (i.folder / "earlier.txt") ("\n".intercalate earlier.toList)
   i.finish (← i.runJulia #[i.copy.toString, i.script.toString, i.folder.toString, i.module.toString])
   if let some msg ← i.project.checkUntracked (i.folder / "untracked.json") (← getMainModule) then
     throwError msg
   let t : Translation ← read (i.folder / "import.json")
+  let (methods, notices) := (← t.methods.mapM besideLean).unzip
+  let t : Translation := { t with methods, warnings := t.warnings ++ notices.filterMap id }
   for m in t.methods do checkName m.signature m.name
-  if !i.views.isEmpty && !t.methods.isEmpty then
-    let used := i.views.toList.filter fun v => t.methods.any fun m => m.arguments.any (·.type == v.type.toString)
-    let imports := (used.map (·.module)).eraseDups.map fun n => s!"import {n}\n"
-    let layouts := used.map fun v => s!"julia_layout {v.type} world \"layouts.json\"\n"
-    IO.FS.writeFile (i.folder / "Views.lean") s!"import Julia2Lean.Import.ViewSyntax\nimport {i.module}.World\n{String.join imports}
-set_option maxRecDepth 100000
-set_option maxHeartbeats 0
-open J2L {i.module}
-{String.join layouts}"
   let mut report : Report := { imported := #[], refused := #[] }
   if !t.methods.isEmpty then
     let atOnce := max 1 (min t.cores (t.memory / 2))
-    -- Julia runs the methods while Lean compiles their code.
+    -- Julia runs the methods while Lean compiles their code and proves theorems about them.
     let sampling ← i.runJulia #["--samples", i.copy.toString, i.script.toString, i.folder.toString]
     try
-      i.compileWorld atOnce
-      i.finish sampling
+      let limit := methodTimeLimit (← getOptions) (t.methods.any (·.linked))
+      if let some why ← i.compileWorld native atOnce limit then
+        if objects then return none
+        throwError "{i.module}.Shared does not compile: {why}"
+      let checking ← i.runJulia #["--check", i.copy.toString, i.script.toString, i.folder.toString, toString (← IO.Process.getPID)]
+      try report ← i.importMethods native t.methods sampling checking atOnce limit
+      finally checking.kill
     finally sampling.kill
-    report ← i.importMethods native t.methods (← read (i.folder / "samples.json")) atOnce
-  return { report with refused := t.refused ++ report.refused, warnings := t.warnings }
+  return some { report with refused := t.refused ++ report.refused, warnings := t.warnings }
 
-/-- How often an import may start again because a method needs code that was not exported. -/
+/-- How often an import may start again because a method needs code that was not exported, or because there is no proof
+of what the objects of the Julia session are. -/
 def maxAttempts : Nat := 5
 
 def generate (i : ImportJob) : CommandElabM Report := do
   let native ← nativeFlags
   let previous := i.folder / "previous"
-  let mut report ← i.attempt native
+  let mut objects := true
+  let mut report? ← i.attempt native objects
   for _ in [1:maxAttempts] do
-    unless (← i.folder.readDir).any (·.path.extension == some "missing") do break
+    if report?.isSome && !(← i.folder.readDir).any (·.path.extension == some "missing") then break
+    -- Without the objects of the session, only the methods that read one are refused.
+    objects := objects && report?.isSome
     -- The translator reads there what was missing.
     let old := i.work / "previous"
     IO.FS.rename i.folder old
     IO.FS.createDirAll i.folder
     IO.FS.rename old previous
-    report ← i.attempt native
+    report? ← i.attempt native objects
+  let some report := report? | throwError "there is no proof of what the objects of the Julia session are"
   if ← previous.pathExists then IO.FS.removeDirAll previous
   if (← i.project.fingerprint) != i.fingerprint then
     throwError "the Julia project changed during import. Run the build again"
@@ -488,7 +585,9 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
   let fingerprint ← project.fingerprint
   let translator ← translatorFolder
   let stem := String.ofList <| (script.fileStem.getD "").toList.filter fun c => c.isAlphanum || c == '_'
-  let module := Name.mkSimple s!"Julia_{stem}_{← ImportJob.key script source fingerprint translator (← getEnv) (← getOptions)}"
+  let use := InUse.of (← getEnv)
+  let relevant := use.restrict (← getEnv) source
+  let module := Name.mkSimple s!"Julia_{stem}_{← ImportJob.key script source fingerprint translator relevant (← getEnv) (← getOptions)}"
   let cancel := (← read).cancelTk?
   let cancelled : IO Bool := do
     if ← IO.checkCanceled then return true
@@ -497,6 +596,7 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
     | none => return false
   let report ← ImportJob.report {
     script, source, project, fingerprint, translator, module, lib, cancelled
+    use := { use with modules := relevant.modules }
     views := (viewSpecs.getState (← getEnv)).toList.toArray.map (·.2)
     work := lib / ".julia" / s!"{module}.{← IO.Process.getPID}.{← IO.monoNanosNow}" }
   for w in report.warnings do logWarningAt file w
@@ -512,11 +612,13 @@ unsafe def importAlso (modules : Array Name) : CommandElabM Environment := do
   -- The user's module name remains stable when the generated world's hash changes.
   if let some idx := env.getModuleIdx? (module ++ `Views) then
     for v in juliaViews.getModuleEntries env idx do
+      -- A type that the import defines has its predicate next to it.
+      unless module.isPrefixOf v.at_ do continue
       let root := v.at_.getPrefix
       let helpers := (if v.isObject then [v.object] else []) ++ [v.cases, root ++ `heapSize, root ++ `allocate]
       for n in helpers do
         modifyEnv (addAlias · (n.replacePrefix module .anonymous) n)
-      for n in [v.at_, v.mono, root ++ `exists, root ++ `exists_tidy, v.at_ ++ `layout] ++ helpers do
+      for n in ([v.at_, v.mono, root ++ `exists, root ++ `exists_tidy, v.at_ ++ `layout] ++ helpers).filter env.contains do
         modifyEnv (addAlias · (n.replacePrefix module env.mainModule) n)
   let names := ", ".intercalate (new.toList.map fun m => shown env m.name)
   logInfoAt file m!"imported {names}; compared with Julia on {new.foldl (· + ·.compared) 0} calls"

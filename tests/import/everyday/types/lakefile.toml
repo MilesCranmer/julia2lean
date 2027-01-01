@@ -1,0 +1,30 @@
+name = "everydaytypes"
+defaultTargets = ["TypeLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../../.."
+
+[[input_file]]
+name = "types.jl"
+
+[[input_file]]
+name = "more.jl"
+
+[[lean_lib]]
+name = "Types"
+needs = ["types.jl"]
+
+[[lean_lib]]
+name = "More"
+needs = ["more.jl"]
+
+[[input_file]]
+name = "other.jl"
+
+[[lean_lib]]
+name = "Other"
+needs = ["other.jl"]
+
+[[lean_lib]]
+name = "TypeLaws"

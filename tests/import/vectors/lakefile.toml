@@ -1,0 +1,16 @@
+name = "vector_laws"
+defaultTargets = ["VectorLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "functions.jl"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["functions.jl"]
+
+[[lean_lib]]
+name = "VectorLaws"

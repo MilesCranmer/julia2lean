@@ -17,6 +17,13 @@ struct Binder <: Pattern
 end
 """The object that the line describes."""
 struct Self <: Pattern end
+"""A field of an object that is not set."""
+struct Unset <: Pattern end
+"""A value of the primitive type `type`, whose bits are the argument with this index."""
+struct Raw <: Pattern
+    index::Int
+    type::Type
+end
 """A struct or a tuple with all its fields in order."""
 struct Composite <: Pattern
     type::DataType
@@ -25,6 +32,8 @@ end
 
 struct ViewCase
     name::String
+    """The Lean constructor."""
+    constructor::String
     args::Vector{String}
     types::Vector{Type}
     pattern::Pattern
@@ -34,11 +43,19 @@ struct View
     name::String
     type::Type
     cases::Vector{ViewCase}
+    """Made from the Julia type, and not by the user."""
+    automatic::Bool
+    """The Lean module with the user's view, or with the type if an earlier import defined it."""
+    origin::String
 end
 
 const VIEWS = Dict{Type, View}()
 
-leanarg(t) = haskey(VIEWS, t) ? VIEWS[t].name : t === Float64 ? "Float" : string(t)
+"""The Lean type of a view. The generated files open namespaces that can have the name of a user's type too."""
+leanname(view) = view.automatic ? view.name : "_root_." * view.name
+"""What Lean calls the view when it asks for a value (`treeinput`)."""
+viewkey(view) = view.automatic ? typetext(view.type) : view.name
+leanarg(t) = haskey(VIEWS, t) ? leanname(VIEWS[t]) : leantype(t)
 
 """Can a `julia_view` describe values of type `t`?"""
 function canview(t)
@@ -48,7 +65,7 @@ function canview(t)
 end
 
 valuetype(p::Literal) = typeof(p.value)
-valuetype(p::Union{Binder, Composite}) = p.type
+valuetype(p::Union{Binder, Composite, Raw}) = p.type
 
 """The types of the values that the views describe for a parameter of type `t`, if any do. `nothing`
 has many other uses."""
@@ -137,7 +154,7 @@ function firstunset(t, open)
     set = max(Base.datatype_min_ninitialized(t), something(findlast(i -> !open[i] && !alwaysset(fieldtype(t, i)), eachindex(open)), 0))
     findfirst(i -> i > set && !alwaysset(fieldtype(t, i)), eachindex(open))
 end
-firstunset(p::Composite) = ismutabletype(p.type) ? nothing : firstunset(p.type, [q isa Free for q in p.fields])
+firstunset(p::Composite) = ismutabletype(p.type) || p.type <: Tuple ? nothing : firstunset(p.type, [q isa Free for q in p.fields])
 
 function readcase(c, view, V, types)
     name = c["name"]
@@ -222,7 +239,7 @@ function readcase(c, view, V, types)
         read(value, V, "a value of the view $view", [Main], nothing)
     end
     all(used) || bad("the argument `$(args[findfirst(!, used)])` does not occur in its value")
-    ViewCase(name, args, ts, pattern)
+    ViewCase(name, "_root_.$view.$name", args, ts, pattern)
 end
 
 """Can one Julia value match both patterns? They stand at the same place in two lines of `cases`,
@@ -236,6 +253,7 @@ function overlap(p, q, V, cases, asked=())
     p isa Binder && p.type === V ? (q isa Union{Self, Binder} && valuetypeis(q, V) || any(c -> both(c.pattern, q), cases)) :
     q isa Binder && q.type === V ? both(q, p) :
     p isa Self || q isa Self ? p isa Self && q isa Self :
+    p isa Unset || q isa Unset ? p isa Unset && q isa Unset :
     p isa Literal && q isa Literal ? p.value === q.value :
     p isa Composite && q isa Composite ?
         p.type === q.type && all(((a, b),) -> both(a, b), zip(p.fields, q.fields)) :
@@ -256,7 +274,7 @@ function readview(spec)
                  "Check the field names and values, or merge the lines")
     end
     any(c -> !(V in c.types), cases) || fail("julia_view $name needs a line without an argument of type `$name`")
-    View(name, V, cases)
+    View(name, V, cases, false, get(spec, "module", ""))
 end
 
 # What Lean needs to state the predicate: `julia_layout` in ViewSyntax.lean reads it.
@@ -273,12 +291,19 @@ end
 
 describe(e, c, p::Free) = describefree(e, p.type)
 describe(e, c, ::Self) = (; kind="self")
+describe(e, c, ::Unset) = (; kind="unset")
 describe(e, c, p::Binder) = (; kind="argument", name=c.args[p.index])
+describe(e, c, p::Raw) = (; kind="bits", type=J2LTranslator.jtype(e, p.type), width=8sizeof(p.type), name=c.args[p.index])
 function describe(e, c, p::Literal)
     x = p.value
+    x isa Enum && return (; kind="constant", type=J2LTranslator.jtype(e, typeof(x)), width=8sizeof(x), value=string(BigInt(Integer(x))))
     x === nothing ? (; kind="nothing") : (; kind="number", type=leanarg(typeof(x)), value=argument(x))
 end
 function describe(e, c, p::Composite)
+    if isopentuple(p.type)
+        types = [isconcretetype(t) ? J2LTranslator.jtype(e, t) : "" for t in fieldtypes(p.type)]
+        return (; kind="tuple", types, fields=[describe(e, c, q) for q in p.fields])
+    end
     if !ismutabletype(p.type)
         n = something(firstunset(p), length(p.fields) + 1)
         return (; kind="struct", type=J2LTranslator.jtype(e, p.type), fields=[describe(e, c, q) for q in p.fields[1:n-1]], unset=n <= length(p.fields))
@@ -287,7 +312,12 @@ function describe(e, c, p::Composite)
     (; kind="object", type=J2LTranslator.jtype(e, p.type),
        fields=[q isa Free ? (; kind="field") : describe(e, c, q) for q in p.fields])
 end
-describe(e, v::View) = (; name=v.name, cases=[(; name=c.name, value=describe(e, c, c.pattern)) for c in v.cases])
+"""What `julia_layout` reads about `v`. `used` has the other views of the import. `root` is where the predicate is
+defined in the module of the import, or empty for a type that has the predicate next to it."""
+describe(e, v::View, used, owns) = (; name=leanname(v), key=viewkey(v), objects=hasobjects(v), owns,
+    root=!v.automatic ? split(v.name, '.') : isdefinedhere(v) ? String[] : [typetext(v.type)],
+    into=[(; name=leanname(u), map=embedding(v, u)) for u in used if embeds(v, u)],
+    cases=[(; constructor=c.constructor, args=[[n, leanarg(t)] for (n, t) in zip(c.args, c.types)], value=describe(e, c, c.pattern)) for c in v.cases])
 
 # Sample values
 
@@ -304,7 +334,7 @@ function spare(view, F, object, variant, depth=0)
     F === Symbol && return variant ? :unused : :_
     F isa DataType && F <: Tuple && !Base.isvatuple(F) && return Tuple(known(view, spare(view, u, object, variant, depth), u) for u in fieldtypes(F))
     isconcretetype(F) && isstructtype(F) && !ismutabletype(F) && return spareobject(view, F, object, variant, depth)
-    leaves = variant ? [construct(view, c, zero.(c.types), false) for c in view.cases if !(view.type in c.types)] : []
+    leaves = variant ? [construct(view, c, zero.(c.types), false) for c in view.cases if all(in(SUPPORTED), c.types)] : []
     for x in (leaves..., object)
         x !== nothing && x isa F && return x
     end
@@ -340,12 +370,14 @@ known(view, x, F) = x === missing ? fail("julia_view $(view.name): cannot make a
 build(p::Literal, view, args, object, variant, depth) = p.value
 build(p::Binder, view, args, object, variant, depth) = args[p.index]
 build(::Self, view, args, object, variant, depth) = object
+build(p::Raw, view, args, object, variant, depth) = reinterpret(p.type, args[p.index])
 build(p::Free, view, args, object, variant, depth) = spare(view, p.type, object, variant, depth)
 function build(p::Composite, view, args, object, variant, depth)
     t = p.type
     if !ismutabletype(t)
         n = something(variant ? nothing : firstunset(p), length(p.fields) + 1)
-        return rawstruct(t, (known(view, build(q, view, args, object, variant, depth), fieldtype(t, i)) for (i, q) in enumerate(p.fields[1:n-1]))...)
+        make = isopentuple(t) ? tuple : (xs...) -> rawstruct(t, xs...)
+        return make((known(view, build(q, view, args, object, variant, depth), fieldtype(t, i)) for (i, q) in enumerate(p.fields[1:n-1]))...)
     end
     # As in Julia's base/deepcopy.jl, allocate before filling the fields: they can refer to the object.
     a = ccall(:jl_new_struct_uninit, Any, (Any,), t)
@@ -354,6 +386,7 @@ function build(p::Composite, view, args, object, variant, depth)
         # initialize. Never leave such a reference unassigned.
         optional = q isa Free && i > Base.datatype_min_ninitialized(t) && !(q.type in SUPPORTED)
         optional && !variant && continue
+        q isa Unset && continue
         x = build(q, view, args, a, variant, depth)
         x === missing && optional && continue
         # Unlike setfield!, this also sets `const` fields.
@@ -384,30 +417,32 @@ end
 
 argument(x::ViewSample) = x.tokens
 
-"""The Julia arguments for a sample. The nodes that they share are in one table."""
+"""Do the parts of a sample share no object? A theorem about a method that changes its argument speaks only of such objects."""
+const SEPARATE = Ref(false)
+
+"""The Julia arguments for a sample, new for each call. The nodes that they share are in one table."""
 function materialize(sample)
     nodes = IdDict{Any, Any}()
-    map(x -> x isa ViewSample ? input(x, nodes) : x, sample)
+    map(x -> x isa ViewSample ? input(x, nodes) : deepcopy(x), sample)
 end
 
 function input(sample::ViewSample, nodes=IdDict{Any, Any}())
-    view = sample.view
     tokens = Iterators.Stateful(split(sample.tokens, ','))
-    next() = isempty(tokens) ? fail("incomplete $(view.name) input") : popfirst!(tokens)
-    function node()
+    next() = isempty(tokens) ? fail("incomplete $(sample.view.name) input") : popfirst!(tokens)
+    function node(view)
         index = parse(Int, next()) + 1
         checkbounds(Bool, view.cases, index) || fail("unknown $(view.name) constructor $(index-1)")
         c = view.cases[index]
         args = map(c.types) do t
-            t === view.type && return node()
+            t in SUPPORTED || return node(t === view.type ? view : valueview(t))
             t <: AbstractFloat ? reinterpret(t, parse(uinttype(t), next())) : parse(t, next())
         end
-        sample.variant || return construct(view, c, args, false)
+        sample.variant && !SEPARATE[] || return construct(view, c, args, sample.variant)
         # Two tuples are the same key when their parts are `===`.
         get!(() -> construct(view, c, args, true), nodes, (view, index, args...))
     end
-    root = node()
-    isempty(tokens) || fail("extra tokens in $(view.name) input")
+    root = node(sample.view)
+    isempty(tokens) || fail("extra tokens in $(sample.view.name) input")
     root
 end
 
@@ -416,10 +451,8 @@ end
 const CALL_TREES = Dict{Tuple{String, String}, Any}()
 function treeinput(name, tokens)
     get!(CALL_TREES, (name, tokens)) do
-        for view in values(VIEWS)
-            view.name == name && return input(ViewSample(view, tokens, false))
-        end
-        fail("unknown julia_view `$name`")
+        view = findview(name)
+        view === nothing ? fail("unknown julia_view `$name`") : input(ViewSample(view, tokens, false))
     end
 end
 
@@ -429,6 +462,8 @@ function viewcodes(view)
     t = view.type
     function pool(u)
         u === t && return String[]
+        # A few values of another view, small and large.
+        u in SUPPORTED || (codes = viewcodes(valueview(u)); return unique!([first(codes, 6); last(codes, 2)]))
         xs = edges(u)
         if u <: AbstractFloat
             push!(xs, reinterpret(u, reinterpret(uinttype(u), u(Inf)) + one(uinttype(u))))
@@ -475,12 +510,12 @@ function viewcodes(view)
 end
 
 function viewsamples(types)
-    pools = [haskey(VIEWS, t) ? viewcodes(VIEWS[t]) : edges(t) for t in types]
+    views = map(valueview, types)
+    pools = [view === nothing ? edges(t) : viewcodes(view) for (t, view) in zip(types, views)]
     # Compare identical trees, then adjacent pairs in both orders, including +0 and -0.
     function sample(i, j, offset, variant)
-        t, pool = types[j], pools[j]
-        x = pool[mod1(i + (j-1)*offset, length(pool))]
-        haskey(VIEWS, t) ? ViewSample(VIEWS[t], x, variant) : x
+        x = pools[j][mod1(i + (j-1)*offset, length(pools[j]))]
+        views[j] === nothing ? x : ViewSample(views[j], x, variant)
     end
     [[ntuple(j -> sample(i, j, offset, variant), length(types))
       for i in 1:maximum(length, pools) for variant in (false, true)]

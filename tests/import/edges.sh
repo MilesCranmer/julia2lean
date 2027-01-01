@@ -27,6 +27,7 @@ sourcefile(x::Int64) = HERE ? x : x+1
 save(path) = open(path, "w") do io; write(io, "saved"); end
 plusInt8(x::Int8, y::Int8) = x+y
 somekey(x::Float64; y=3) = x+y
+anykey(x::Float64; options...) = x+length(options)
 EOF
 size=$($JULIA --startup-file=no -e 'include("Place.jl"); print(whereami(0))')
 cat > Place.lean <<EOF
@@ -37,6 +38,7 @@ import_julia "Place.jl"
 #guard whereami 0 == $size
 run_cmd IO.FS.writeFile "Place.jl" "error(\\"the original changed after import\\")"
 example : ¬∀ x : Int64, whereami x = x := by refute
+example : ∀ x : Float, somekey x = somekey_with x 3 := fun _ => rfl
 example : ¬∀ x : Int8, (let y := plusInt8 x 1; y = x) := by refute
 EOF
 lake build Julia2Lean > build.log 2>&1 || { tail -20 build.log; exit 1; }
@@ -46,7 +48,10 @@ if [ "$status" = 0 ] && grep -Fxq "whereami(0) = $size" Place.log && grep -Eq 'c
 else bad 'original source path and unused save' Place.log; fi
 if grep -Fxq 'plusInt8(Int8(0), Int8(1)) = 1' Place.log; then ok 'refute reports a call inside let'
 else bad 'Julia result inside let' Place.log; fi
-if grep -Eq 'somekey.*Float64.*not imported' Place.log && ! grep -q 'is imported with' Place.log; then
+if grep -Eq '(imported |, )somekey(,|;)' Place.log && grep -Eq '(imported |, )somekey_with(,|;)' Place.log; then
+  ok 'a method with a keyword is imported with its default and as a function of the keyword'
+else bad 'method with a keyword' Place.log; fi
+if grep -Eq 'anykey.*Float64.*not imported' Place.log && ! grep -q 'is imported with' Place.log; then
   ok 'unsupported keyword method makes no promise'
 else bad 'unsupported keyword method' Place.log; fi
 
@@ -72,7 +77,10 @@ for call in 'evalfile("values.jl")' 'open("values.jl")' 'readdir()' 'run(`true`)
 done
 
 echo 'max(a::Int64, b::Int64) = a > b ? a : b' > Clash.jl
-reject Clash 'max.*(Max.max|Lean.*max)'
+printf 'import Julia2Lean\nimport_julia "Clash.jl"\nexample (a : Int64) : Julia.max a a = a := by simp [Julia.max]\n' > Clash.lean
+if lake env lean Clash.lean > Clash.log 2>&1 && grep -q 'max(::Int64, ::Int64) is imported as `Julia.max`' Clash.log; then
+  ok 'a name that Lean uses gets the namespace Julia'
+else bad 'a name that Lean uses' Clash.log; fi
 echo 'fine(x::Int64) = x+1' > One.jl
 echo 'fine(x::Int64) = x+8' > Two.jl
 printf 'import Julia2Lean\nimport_julia "One.jl"\nimport_julia "Two.jl"\n' > Both.lean

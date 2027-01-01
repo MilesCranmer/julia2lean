@@ -354,6 +354,16 @@ function call_site_targets(src, world, observed, valuetypes)
     targets, sites
 end
 
+"""The methods of Base that turn their arguments into a `String`, for `World.textMethods`. There are none if another
+module says how a number, a character, a string or a symbol prints."""
+function textmethods()
+    own(m) = Base.moduleroot(m.module) === Base
+    plain = (Base.BitInteger_types..., Bool, Float16, Float32, Float64, Char, String, Symbol, Nothing)
+    all(own(which(f, Tuple{IOBuffer, T})) for f in (print, show), T in plain) || return Method[]
+    # `repr(mime, x)` throws if `x` has no such form.
+    filter(own, [methods(string)..., methods(Base.print_to_string)..., which(repr, Tuple{Any})])
+end
+
 """The signatures `Tuple{Core.Typeof(f), T...}` whose inferred return type the calls
 `Compiler.return_type(f, Tuple{T...})` in the unoptimized typed body `src` ask for, where
 inference knows `f`'s type and the tuple type exactly: the calls compiled code folds at

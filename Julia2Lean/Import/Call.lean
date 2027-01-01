@@ -201,6 +201,59 @@ theorem call {s' : List Nat} (h : a.Changed w b s) (sub : ∀ y, y ∈ s' → y 
 
 end Heap.Changed
 
+/-- `h'` is `h` with more objects, and with changes only to the objects at the addresses `s`. -/
+structure Heap.Touched (w : World) (h h' : Heap) (s : List Nat) : Prop where
+  /-- Every other object is the same. -/
+  kept : ∀ a, a < h.size → a ∉ s → h'[a]? = h[a]?
+  size : h.size ≤ h'.size
+  tidy : h.Tidy w → h'.Tidy w
+
+namespace Heap.Touched
+variable {w : World} {a b c : Heap} {s t : List Nat}
+
+theorem refl (w : World) (h : Heap) (s : List Nat) : h.Touched w h s := ⟨fun _ _ _ => rfl, Nat.le_refl _, id⟩
+
+theorem of_changed (h : a.Changed w b s) : a.Touched w b s := ⟨fun x _ hx => h.kept x hx, Nat.le_of_eq h.size.symm, h.tidy⟩
+
+theorem grow (h : a.Touched w b s) (e : b.Grown w c) : a.Touched w c s := by
+  refine ⟨fun x hx hs => ?_, Nat.le_trans h.size e.kept.size, e.tidy ∘ h.tidy⟩
+  have hb : b[x]? = some (b[x]'(Nat.lt_of_lt_of_le hx h.size)) := Array.getElem?_eq_getElem _
+  rw [← h.kept x hx hs, hb]
+  exact e.kept x _ hb
+
+/-- A write to one of the objects or to a new one. -/
+theorem write {x : Nat} (h : a.Touched w b s) (hx : x ∈ s ∨ a.size ≤ x) (others : ∀ y, y ≠ x → c[y]? = b[y]?)
+    (tidy : b.Tidy w → c.Tidy w) (size : c.size = b.size) : a.Touched w c s := by
+  refine ⟨fun y hy hs => ?_, size ▸ h.size, tidy ∘ h.tidy⟩
+  have : y ≠ x := by
+    rintro rfl
+    rcases hx with hx | hx
+    · exact hs hx
+    · omega
+  rw [others y this, h.kept y hy hs]
+
+/-- A call that changes some of the objects or new ones. -/
+theorem call (h : a.Touched w b s) (hs : ∀ x, x ∈ t → x ∈ s ∨ a.size ≤ x) (e : b.Touched w c t) : a.Touched w c s := by
+  refine ⟨fun x hx hx' => ?_, Nat.le_trans h.size e.size, e.tidy ∘ h.tidy⟩
+  rw [e.kept x (Nat.lt_of_lt_of_le hx h.size) (fun ht => (hs x ht).elim hx' (by omega)), h.kept x hx hx']
+
+/-- After changes to objects that are newer than `h₀`, it is as if they had been made so. -/
+theorem grown {h₀ : Heap} (e : h₀.Grown w b) (hs : ∀ x, x ∈ t → h₀.size ≤ x) (h : b.Touched w c t) : h₀.Grown w c := by
+  refine ⟨fun x o hx => ?_, h.tidy ∘ e.tidy⟩
+  have hlt := (Array.getElem?_eq_some_iff.mp hx).1
+  have hb := e.kept x o hx
+  rw [h.kept x (Array.getElem?_eq_some_iff.mp hb).1 (fun ht => by have := hs x ht; omega)]
+  exact hb
+
+theorem read {x : Nat} {o : HeapObject} (h : a.Touched w b s) (hx : x ∉ s) (hr : a[x]? = some o) : b[x]? = some o :=
+  (h.kept x (Array.getElem?_eq_some_iff.mp hr).1 hx).trans hr
+
+/-- The objects at `t` are not among the changed ones. -/
+theorem apart (h : a.Touched w b s) (hd : ∀ x, x ∈ t → x ∉ s) (ht : ∀ x, x ∈ t → x < a.size) : ∀ x, x ∈ t → b[x]? = a[x]? :=
+  fun x hx => h.kept x (ht x hx) (hd x hx)
+
+end Heap.Touched
+
 namespace Import
 
 /-! Types without type variables are equal when Julia says so. -/
@@ -506,6 +559,20 @@ def IsNothing (w : World) (_ : Heap) (v : Val) (_ : Unit) : Prop := v = nothingV
 def IsUpdate (w : World) {α : Type} (Owns : Heap → Val → α → List Nat → Prop) (a : Val) (s : List Nat) (heap : Heap) (v : Val) (x : α) : Prop :=
   v = nothingVal w ∧ Owns heap a x s
 
+/-- The argument `a`, whose objects were at the addresses `s`, now stands for `x`. Its objects are some of these and of
+those that are newer than the first `n` ones. -/
+def Stands {α : Type} (Owns : Heap → Val → α → List Nat → Prop) (a : Val) (s : List Nat) (n : Nat) (heap : Heap) (x : α) : Prop :=
+  ∃ s', (∀ y, y ∈ s' → y ∈ s ∨ n ≤ y) ∧ Owns heap a x s'
+
+/-- The call returns `r`, and its argument `a` now stands for `x`. -/
+def IsChanged {α : Type} (Owns : Heap → Val → α → List Nat → Prop) (r a : Val) (s : List Nat) (n : Nat) (heap : Heap) (v : Val) (x : α) : Prop :=
+  v = r ∧ Stands Owns a s n heap x
+
+/-- The call returns something that stands for `x.1`, and its argument `a` now stands for `x.2`. -/
+def IsChange {α β : Type} (E : Heap → Val → α → Prop) (Owns : Heap → Val → β → List Nat → Prop) (a : Val) (s : List Nat) (n : Nat)
+    (heap : Heap) (v : Val) (x : α × β) : Prop :=
+  E heap v x.1 ∧ Stands Owns a s n heap x.2
+
 /-- The call returns something that stands for `x`; `H heap'` holds for the heap it leaves. -/
 def Gives {α : Type} (H : Heap → Prop) (E : Heap → Val → α → Prop) (x : α) (r : Except Val Val) (heap' : Heap) : Prop :=
   H heap' ∧ ∃ v, r = .ok v ∧ E heap' v x
@@ -558,6 +625,19 @@ theorem call_ok' (z : Except JuliaError α) (x : α) (hz : z = .ok x)
     Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, F a b c d e g, X a b c d e g, c, .call f args, d, e, g⟩) Q :=
   callee.call (Gives.next_ok hz next)
 
+/-- Go on after a loop that returned from its method: `callee` says what its state `S` gives. -/
+theorem loop_ok {w : World} {cfg : Config} {S : Open} {Q : Except Val Val → Heap → Prop} {α : Type} {H : Heap → Prop}
+    {E : Heap → Val → α → Prop} (x : α) (callee : Ends w cfg S (Gives H E x))
+    (next : ∀ heap', H heap' → ∀ v, E heap' v x →
+      Ends w cfg (fun a b c d e g => ⟨w, cfg, heap', a, b, c, .returning v, d, e, g⟩) Q) :
+    Ends w cfg S Q := by
+  obtain ⟨r, heap', ⟨hh, v, rfl, hv⟩, hr⟩ := callee
+  obtain ⟨r', heap'', hq, hr'⟩ := next heap' hh v hv
+  refine ⟨r', heap'', hq, fun a b c d e g => ?_⟩
+  obtain ⟨n, hn⟩ := hr a b c d e g
+  obtain ⟨m, hm⟩ := hr' a b c d e g
+  exact ⟨n + m, by rw [run_add, hn]; exact hm⟩
+
 /-- Go on after a call that threw. -/
 theorem call_error (z : Except JuliaError α) (e : JuliaError) (hz : z = .error e)
     (callee : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (GivesOrThrows w H E z))
@@ -586,10 +666,25 @@ theorem same_update {w : World} {α : Type} {Owns : Heap → Val → α → List
     {C : Val → Prop} (h : Owns heap a x s → C (nothingVal w)) : ∀ v, IsUpdate w Owns a s heap v x → C v := by
   rintro _ ⟨rfl, ho⟩; exact h ho
 
+theorem same_changed {α : Type} {Owns : Heap → Val → α → List Nat → Prop} {r a : Val} {s : List Nat} {n : Nat} {heap : Heap} {x : α}
+    {C : Val → Prop} (h : ∀ s', (∀ y, y ∈ s' → y ∈ s ∨ n ≤ y) → Owns heap a x s' → C r) : ∀ v, IsChanged Owns r a s n heap v x → C v := by
+  rintro _ ⟨rfl, s', hs, ho⟩; exact h s' hs ho
+
+theorem same_change {α β : Type} {E : Heap → Val → α → Prop} {Owns : Heap → Val → β → List Nat → Prop} {a : Val} {s : List Nat} {n : Nat}
+    {heap : Heap} {x : α × β} {C : Val → Prop}
+    (h : ∀ s', (∀ y, y ∈ s' → y ∈ s ∨ n ≤ y) → Owns heap a x.2 s' → ∀ v, E heap v x.1 → C v) : ∀ v, IsChange E Owns a s n heap v x → C v := by
+  rintro v ⟨hv, s', hs, ho⟩; exact h s' hs ho v hv
+
 /-! ## Changes to the heap -/
 
 theorem lt_size {heap : Heap} {a : Nat} {o : HeapObject} (h : heap[a]? = some o) : a < heap.size :=
   (Array.getElem?_eq_some_iff.mp h).1
+
+/-- More objects leave those at `s` as they are. -/
+theorem grown_apart {h h' : Heap} {s : List Nat} (e : h ⊑ h') (hs : ∀ x, x ∈ s → x < h.size) : ∀ x, x ∈ s → h'[x]? = h[x]? := by
+  intro x hx
+  have hb : h[x]? = some (h[x]'(hs x hx)) := Array.getElem?_eq_getElem _
+  rw [hb]; exact e x _ hb
 
 /-- After an allocation, forget how the heap was built. -/
 theorem allocated {w : World} {heap : Heap} {o : HeapObject} {C : Heap → Nat → Prop} (ho : o.ordinary = true)

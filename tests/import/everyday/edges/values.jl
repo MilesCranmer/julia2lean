@@ -6,7 +6,9 @@ half_and_sign(x::Float64) = (x / 2.0, x < 0.0)
 forget(x::Int) = nothing
 checked_pair(x::Int) = x > 0 ? (x, "ok") : throw(ArgumentError("not positive"))
 right_nested(x::Int) = (x, (x, x))
-two_types(x::Int) = x > 0 ? x : nothing
+right_type(x::Int) = (x, (x, Int))
+or_nothing(x::Int) = x > 0 ? x : nothing
+or_type(x::Int) = x > 0 ? x : Int
 
 ones_in(x::Int) = count_ones(x)
 leading(x::UInt32) = leading_zeros(x)

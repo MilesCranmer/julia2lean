@@ -15,6 +15,9 @@ lake env lean Inputs.lean
 grep -E 'imported |not imported|counterexample:|^([a-z_]+\(|fun )' "$work/build.log"
 grep -Eq 'imported square, .*; compared with Julia on [1-9][0-9]* calls' "$work/build.log"
 grep -Fxq 'fun x => x * x + 1.0' "$work/build.log"
+grep -Fxq 'fun x => 0.1 * x + 0.9' "$work/build.log"
+grep -Fxq 'fun x => if x < 25e-8 then 1e300 else -0.75' "$work/build.log"
+if grep -q 'ofBits [0-9]' "$work/build.log"; then exit 1; fi
 [ "$(grep -c 'counterexample:' "$work/build.log")" = 5 ]
 for f in plus minus_self square cancel square32; do
   grep -q "^$f(.*) = " "$work/build.log"
@@ -23,7 +26,7 @@ if grep -Eq 'computed in Lean|could not run|uses .sorry.|\(kernel\)|application 
 for f in large_log large_exp large_sin large_power; do
   grep -Eq "$f\(.*not imported: .*(more than 20 seconds|too many values|does not model|cannot be translated|loop)|(imported |, )$f(,|;)" "$work/build.log"
 done
-for f in norm2 mixed_simd array_sum; do
+for f in norm2 mixed_simd struct_simd array_sum; do
   grep -Eq "$f\\(.*not imported: .*@simd.*order.*loop" "$work/build.log"
 done
 for f in unchecked unchecked_unsigned unchecked_constant unchecked_alias unchecked_helper \
@@ -33,6 +36,45 @@ done
 for f in bit_sign copy_sign raw_bits computed_sign; do
   grep -Eq "$f\\(.*not imported: .*sign or payload of a NaN.*isnan" "$work/build.log"
 done
+lake build StructLaws > "$work/structs.log" 2>&1 || { tail -120 "$work/structs.log"; exit 1; }
+grep -E 'imported |not imported|counterexample:' "$work/structs.log"
+grep -Eq "same_spot\\(.*not imported: .*two floats bit by bit.*Define .Base.:\\(==\\)\\(a::Spot, b::Spot\\) = a.x == b.x && a.y == b.y" "$work/structs.log"
+grep -Eq "same_bits\\(.*not imported: .*two floats bit by bit.*in the place of .===" "$work/structs.log"
+grep -Eq "at_nan\\(.*not imported: .*NaN" "$work/structs.log"
+[ "$(grep -c 'not imported: ' "$work/structs.log")" = 3 ]
+[ "$(grep -c 'counterexample:' "$work/structs.log")" = 1 ]
+{
+  echo 'import StructLaws'
+  for f in at_origin not_origin at_minus_zero equal_spot sum_zero moved_home is_one is_standard same_place at_centre sorted ends clamped signed equal before; do
+    echo "#print $f"
+    echo "#print axioms $f.agrees"
+  done
+  for law in at_origin_iff not_origin_eq never_home no_nan_at_origin; do echo "#print axioms $law"; done
+} > "$work/CheckStructs.lean"
+lake env lean "$work/CheckStructs.lean" > "$work/checkedstructs.log" 2>&1 || { cat "$work/checkedstructs.log"; exit 1; }
+cat "$work/checkedstructs.log"
+if grep -E 'BitVec|toNat|sorryAx|native_decide' "$work/checkedstructs.log"; then exit 1; fi
+if grep 'depends on axioms' "$work/checkedstructs.log" | grep -Ev "\\[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\\]$"; then exit 1; fi
+[ "$(grep -Ec "depends on axioms|does not depend on any axioms" "$work/checkedstructs.log")" = 20 ]
+lake build ConversionLaws > "$work/conversions.log" 2>&1 || { tail -120 "$work/conversions.log"; exit 1; }
+grep -E 'imported |not imported' "$work/conversions.log"
+for f in open_i32 limit_i32 under_i32 limit_u32 under_u32 limit_i64 number_i32 open_bool limit_bool signed_bool byte_bool; do
+  grep -Eq "$f\\(.*not imported: .*unsafe_trunc.*outside the integer range" "$work/conversions.log"
+done
+[ "$(grep -c 'not imported: ' "$work/conversions.log")" = 11 ]
+{
+  echo 'import ConversionLaws'
+  for f in truncated rounded floored raised channel between exact_i32 exact_u32 exact_i64 wide_limit converted_limit quarter at_half never_a_number bit_u bit_s bit_f; do
+    echo "#print $f"
+    echo "#print axioms $f.agrees"
+  done
+  for law in truncated_nan exact_nan exact_outside bit_outside quarter_eq at_half_eq wide_limit_eq; do echo "#print axioms $law"; done
+} > "$work/CheckConversions.lean"
+lake env lean "$work/CheckConversions.lean" > "$work/checkedconversions.log" 2>&1 || { cat "$work/checkedconversions.log"; exit 1; }
+cat "$work/checkedconversions.log"
+if grep -E 'BitVec|sorryAx|native_decide' "$work/checkedconversions.log"; then exit 1; fi
+if grep 'depends on axioms' "$work/checkedconversions.log" | grep -Ev "\\[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\\]$"; then exit 1; fi
+[ "$(grep -Ec "depends on axioms|does not depend on any axioms" "$work/checkedconversions.log")" = 24 ]
 methods='square square32 relu safe_sqrt clip average from_int round_down harmonic plus minus_self cancel magnitude smallest largest not_number finite_number unit_sign to_int negated to_single single_root guarded_sign guarded_copy guarded_bits guarded_difference'
 laws='relu_nonnegative relu_nan plus_commutes plus_not_associative self_subtraction square_bound cancellation square32_bound'
 {

@@ -8,6 +8,18 @@ end
 
 integer_simd(n::Int) = accumulate_simd(n)
 mixed_simd(n::Int, x::Float64) = accumulate_simd(n) + accumulate_simd(x)
+
+struct Weight
+    value::Float64
+end
+@noinline add_weights(a::Weight, b::Weight) = Weight(a.value + b.value)
+function struct_simd(x::Float64)
+    s = Weight(0.0)
+    @simd for i in 1:8
+        s = add_weights(s, Weight(x))
+    end
+    s.value
+end
 array_sum(x::Float64) = sum(fill(x, 16))
 
 unchecked(x::Float64) = unsafe_trunc(Int, x)

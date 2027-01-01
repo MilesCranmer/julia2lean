@@ -4,9 +4,17 @@ work=$1
 cat > "$work/RefuteViews.lean" <<'EOF'
 import Laws
 
+-- Julia's `==` takes both zeros for the same number, and two nodes that hold them are different values.
+example : ¬ ∀ s t : Tree, same s t = true → s = t := by refute
+
+inductive Kind where
+  | leaf | inner
+def kind : Tree → Kind
+  | .constant _ | .variable _ => .leaf
+  | .unary .. | .binary .. => .inner
 /-- error: refute: Lean cannot decide this law on samples. Use a Boolean comparison for types without DecidableEq. -/
 #guard_msgs in
-example (s t : Tree) : same s t = true → s = t := by refute
+example (t : Tree) : kind t = .leaf := by refute
 
 example : ¬ ∀ (t : Tree) (x : Float), (x == x) = true ∨
     same (.binary 1 (.constant (-0.0)) (.constant 0.5))

@@ -1,0 +1,36 @@
+name = "types"
+defaultTargets = ["PointLaws", "KindLaws", "OddLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "points.jl"
+
+[[input_file]]
+name = "kinds.jl"
+
+[[input_file]]
+name = "odd.jl"
+
+[[lean_lib]]
+name = "Points"
+needs = ["points.jl"]
+
+[[lean_lib]]
+name = "Kinds"
+needs = ["kinds.jl"]
+
+[[lean_lib]]
+name = "Odd"
+needs = ["odd.jl"]
+
+[[lean_lib]]
+name = "PointLaws"
+
+[[lean_lib]]
+name = "KindLaws"
+
+[[lean_lib]]
+name = "OddLaws"

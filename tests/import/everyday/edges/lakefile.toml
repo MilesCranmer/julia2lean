@@ -1,5 +1,5 @@
 name = "everyday_edges"
-defaultTargets = ["Runs", "Open", "ValueLaws", "Messages"]
+defaultTargets = ["Runs", "Open", "ValueLaws", "Messages", "Described", "Tables"]
 
 [[require]]
 name = "julia2lean"
@@ -17,6 +17,12 @@ name = "values.jl"
 [[input_file]]
 name = "messages.jl"
 
+[[input_file]]
+name = "described.jl"
+
+[[input_file]]
+name = "tables.jl"
+
 [[lean_lib]]
 name = "Runs"
 needs = ["runs.jl"]
@@ -32,6 +38,14 @@ needs = ["values.jl"]
 [[lean_lib]]
 name = "Messages"
 needs = ["messages.jl"]
+
+[[lean_lib]]
+name = "Described"
+needs = ["described.jl"]
+
+[[lean_lib]]
+name = "Tables"
+needs = ["tables.jl"]
 
 [[lean_lib]]
 name = "ValueLaws"

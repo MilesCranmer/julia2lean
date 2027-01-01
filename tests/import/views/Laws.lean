@@ -77,3 +77,16 @@ theorem mul_comm_value (a b : Ex) (x : Int64) : value (.mul a b) x = value (.mul
   exact Int64.mul_comm _ _
 
 theorem add_is_not_mul : ¬∀ (a b : Ex) (x : Int64), value (.add a b) x = value (.mul a b) x := by refute
+
+/-! ## A method for one kind of expression
+
+`Add` and `Mul` have no view. Their Lean types are structures, and their fields have the view `Ex`. -/
+
+theorem evaluate_part (e : Ex) (x : Int64) : evaluate.Add_Int64.evaluate e x = value e x := by
+  induction e with
+  | num | var => rfl
+  | add a b iha ihb => rw [evaluate.Add_Int64.evaluate.eq, value.eq]; simp only [iha, ihb]
+  | mul a b iha ihb => rw [evaluate.Add_Int64.evaluate.eq, value.eq]; simp only [iha, ihb]
+
+theorem evaluate_add (a b : Ex) (x : Int64) : evaluate.Add_Int64 { l := a, r := b } x = value (.add a b) x := by
+  rw [evaluate.Add_Int64.eq, value.eq, evaluate_part, evaluate_part]

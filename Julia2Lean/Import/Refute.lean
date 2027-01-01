@@ -9,6 +9,7 @@ import Julia2Lean.Import.View
 
 On a goal `¬∀ a b ..., P`, `refute` finds values that make `P` false, and proves the goal. On
 a goal `P` about the variables `a b ...` it only reports the values: the law is false.
+A variable can be a number, a Boolean, a value of a type that `import_julia` wrote, or a tree with a view.
 
 It tries extreme and small values and the constants of the law, then asks the SAT solver
 behind `bv_decide`. The proof only uses the kernel's evaluation of `P` at the values found.
@@ -96,34 +97,110 @@ def roundingText : Nat × Nat → String
   | (_, twice) => s!"of the `muladd`s that run, number {" and ".intercalate (((List.range 10).filter twice.testBit).map fun i =>
       toString (i + 1))} rounds twice, the others once"
 
-/-- Grow two layers over the leaves. Cycle through the field samples rather than
+/-- Does a value of the type `t` have a part of a type that satisfies `p`? -/
+partial def hasPart (p : Import.DataTy → Bool) (t : Import.DataTy) : Bool := p t || match t with
+  | .tuple parts | .struct _ _ parts => parts.any (hasPart p)
+  | .cases _ alternatives => alternatives.any (hasPart p ·.2)
+  | _ => false
+
+/-- How the values of `ty` are made, if `refute` can make them. -/
+partial def made? (ty : Expr) : MetaM (Option Import.DataTy) := do
+  let some t ← Import.DataTy.of? ty | return none
+  if hasPart (· matches .string | .symbol) t then return none
+  for e in elements t do unless (← made? e.E).isSome do return none
+  return some t
+where
+  /-- The types of the elements of the vectors in a value. -/
+  elements : Import.DataTy → List Import.Ty
+    | .vector e => [e]
+    | .tuple parts | .struct _ _ parts => parts.attach.flatMap fun ⟨t, _⟩ => elements t
+    | .cases _ alternatives => alternatives.attach.flatMap fun ⟨(_, t), _⟩ => elements t
+    | _ => []
+
+/-- The number that a part of `DataTy.numberTypes` is, and the type around it, such as `Char`. `made?` leaves out the others. -/
+def numberIn (t : Import.DataTy) : MetaM (Import.Ty × Option Name) := match t with
+  | .prim ty => return (ty, none)
+  | .bits name p => return (.int p, some name)
+  | _ => throwError "refute: unsupported type {t.E}"
+
+/-- The bits of some usual characters. Julia keeps the UTF-8 bytes of a `Char` at the high end. -/
+def usualCharacters : List Nat := "a zA0Zb9 ~".toList.map (·.toNat * 2 ^ 24)
+
+/-- Vectors with these elements: of each length up to 4, the first elements, later ones, and equal ones. -/
+def vectors (E : Expr) (elements : Array Expr) : MetaM (List Expr) := do
+  let make (xs : List Nat) : MetaM Expr := mkArrayLit E (xs.map fun i => elements[i % elements.size]!)
+  let starts := (List.range (max 1 (elements.size / 3))).map (3 * ·)
+  let longer ← starts.flatMapM fun i => do [[i], [i + 1, i], [i, i + 1, i + 2], [i + 2, i + 1, i], [i, i], [i, i + 2, i + 1, i + 3]].mapM make
+  return (← make []) :: longer
+
+/-- Values of `t`: every choice of its constructors, with samples of the numbers in it. -/
+private partial def madeSamples (t : Import.DataTy) (primitive : Expr → Nat → MetaM (List Expr)) (count seed : Nat) : MetaM (List Expr) := do
+  let shapes := t.shapes
+  let each := max 2 (count / shapes.length)
+  let mut rng := mkStdGen seed
+  let mut groups := #[]
+  for k in shapes.take count do
+    let columns ← (← t.numberTypes `x k).toArray.mapM fun (_, part) => do
+      if let .vector e := part then
+        let elements ← if (width? e.E).isSome then primitive e.E (each / 2) else do
+          let some t ← made? e.E | throwError "refute: unsupported type {e.E}"
+          madeSamples t primitive (each / 2) seed
+        return (← vectors e.E elements.toArray).toArray
+      let (ty, around) ← numberIn part
+      let isChar := (around.bind (Import.dataTypes.getState (← getEnv)).find?).any (·.julia == "Char")
+      let usual ← if isChar then usualCharacters.mapM (ofBits ty.E) else pure []
+      return (usual ++ (← primitive ty.E each)).toArray
+    -- Which sample to take for each number. The simplest ones come first.
+    let mut choices : Array (List Nat) := #[columns.toList.map fun _ => 0]
+    for i in [1:each] do
+      if columns.size == 1 then choices := choices.push [i] else
+      let mut choice := []
+      for column in columns do
+        -- Every other time, take only the first three.
+        let (most, next) := randNat rng 0 (if i % 2 == 0 then min 2 (column.size - 1) else column.size - 1)
+        let (j, next) := randNat next 0 most
+        rng := next
+        choice := j :: choice
+      choices := choices.push choice
+    let simplest := choices.qsort fun a b => a.sum < b.sum
+    groups := groups.push <| simplest.filterMap fun choice => do
+      let xs ← (columns.toList.zip choice).mapM fun (column, j) => column[j]?
+      return t.term (k.fill xs)
+  let longest := groups.foldl (max · ·.size) 0
+  return (List.range longest).flatMap (fun i => groups.toList.filterMap (·[i]?)) |>.eraseDups
+
+/-- For a view, grow two layers over the leaves. Cycle through the field samples rather than
 taking a Cartesian product at every node, and offset siblings to vary the shape. -/
-private def inputSamples (ty : Expr) (nums : List Nat) (literals : List (Name × Nat))
+private partial def inputSamples (ty : Expr) (nums : List Nat) (literals : List (Name × Nat))
     (count seed : Nat) : MetaM (List Expr) := do
   let primitive := fun t k => samples t nums
     (literals.filterMap fun (n, b) => if t.isConstOf n then some b else none) k seed
   if Import.isFused ty then return roundingSamples.map Import.roundingE
-  let some view ← Import.viewOf? ty | return ← primitive ty count
-  let ctors := (← getConstInfoInduct view.type).ctors
+  let some view ← Import.viewOf? ty |
+    if (width? ty).isSome then return ← primitive ty count
+    let some t ← made? ty | throwError "refute: unsupported type {ty}"
+    return ← madeSamples t primitive count seed
+  let ctors ← view.ctors
   let n := max 3 (min 12 (count / (2 * ctors.length)))
   let mut trees := #[]
   let mut children := #[]
   for depth in [:3] do
     let mut batches := #[]
     for ctor in ctors do
-      let fields ← forallTelescope (← getConstInfoCtor ctor).type fun xs _ => xs.mapM inferType
+      let fields ← forallTelescope (← inferType (view.ctor ctor)) fun xs _ => xs.mapM inferType
       if fields.contains ty != (depth > 0) then continue
       let mut columns := #[]
       let mut child := 0
       for t in fields do
         if t == ty then
-          columns := columns.push (children, child)
+          -- Otherwise a list of two has the same element twice.
+          columns := columns.push (children, child + depth - 1)
           child := child + 1
         else
-          columns := columns.push ((← primitive t n).toArray, 0)
+          columns := columns.push ((← inputSamples t nums literals n seed).toArray, 0)
       let batch := (Array.range (if fields.isEmpty then 1 else n)).map fun i =>
         let stride := if i % 4 < 2 then 1 else 0
-        mkAppN (mkConst ctor) (columns.map fun (xs, offset) => xs[(i + stride * offset) % xs.size]!)
+        mkAppN (view.ctor ctor) (columns.map fun (xs, offset) => xs[(i + stride * offset) % xs.size]!)
       batches := batches.push batch
     if batches.isEmpty then break
     children := #[]
@@ -285,7 +362,7 @@ def unfoldImported (e : Expr) : MetaM Expr := do
   let methods := juliaMethods.getState env
   let views := juliaViews.getState env
   let rec hasView : Expr → Bool
-    | .forallE _ ty b _ => views.contains ty.getAppFn.constName || hasView b
+    | .forallE _ ty b _ => views.contains ty || hasView b
     | _ => false
   return e.replace fun e => do
     let .const c _ := e | none
@@ -296,7 +373,7 @@ def unfoldImported (e : Expr) : MetaM Expr := do
 
 /-- Compiled evaluation filters the Cartesian product. Only `disprove?` can certify a
 counterexample: in particular, compiled arithmetic may keep a different NaN payload. -/
-unsafe def byFloatSamples (values : List (List Expr)) (body : Expr) : MetaM (Option (Array Expr × Expr)) := do
+unsafe def byCompiledSamples (values : List (List Expr)) (body : Expr) : MetaM (Option (Array Expr × Expr)) := do
   let columns := values.map List.toArray
   -- Every choice for `muladd` meets every sample of the numbers.
   let isChoice (col : Array Expr) : Bool := (rounding? col[0]!).isSome
@@ -338,22 +415,49 @@ unsafe def byFloatSamples (values : List (List Expr)) (body : Expr) : MetaM (Opt
     throwError "refute: this law is false when Lean runs it at {vs}, but Lean could not prove that"
   return none
 
-def bySolver (tys : Array Expr) (body : Expr) : TermElabM (Option (Array Expr × Expr)) := do
-  let decls := tys.mapIdx fun i ty => (Name.mkSimple s!"x{i}", ty)
-  let unfolded ← Core.betaReduce (← unfoldImported body)
-  let found ← withLocalDeclsDND decls fun xs => do
-    let g ← mkFreshExprMVar (unfolded.instantiateRev xs)
-    IO.FS.withTempFile fun _ lrat => do
-      let ctx ← TacticContext.new lrat {}
-      let params ← Grind.mkDefaultParams {}
-      match ← Grind.GrindM.run (params := params) <| bvDecide' (.mvarIdTarget g.mvarId!) ctx with
-      | .ok _ => return none
-      | .error ce =>
-        return some (← xs.mapM fun x => do
-          let bits := ce.equations.findSome? fun (e, v) => if e.containsFVar x.fvarId! then some v.bv.toNat else none
-          ofBits (← inferType x) (bits.getD 0))
-  let some vs := found | return none
-  return (← disprove? body vs).map (vs, ·)
+/-- `e` with every `match` on a known constructor decided, and equations between structures as equations between
+their fields: what is left for the solver is about numbers. This need not be proved, because the solver only suggests
+the values. -/
+def onNumbers (e : Expr) : MetaM Expr := do
+  let env ← getEnv
+  let written := Import.dataTypes.getState env
+  let mut thms : SimpTheorems := {}
+  for c in e.getUsedConstants do
+    let some (.ctorInfo info) := env.find? c | continue
+    unless info.numFields > 0 && (written.contains info.induct || info.induct ∈ [``Prod, ``Maybe, ``Sum]) do continue
+    thms ← thms.addConst (c ++ `injEq)
+  let simprocs ← ({} : Simprocs).add ``reduceCtorEq false
+  let ctx ← Simp.mkContext {} (simpTheorems := #[thms]) (congrTheorems := ← getSimpCongrTheorems)
+  return (← simp e ctx (simprocs := #[simprocs])).1.expr
+
+/-- The most choices of constructors for which the solver is asked. -/
+def mostShapes : Nat := 64
+
+def bySolver (tys : List Import.DataTy) (body : Expr) : TermElabM (Option (Array Expr × Expr)) := do
+  let unfolded ← unfoldImported body
+  for ks in (Import.DataTy.shapes.all tys).take mostShapes do
+    let numbers ← (← (tys.zip ks).mapM fun (t, k) => t.numberTypes `x k).flatten.mapM fun (_, part) => numberIn part
+    if numbers.isEmpty then continue
+    let terms (xs : Array Expr) : Array Expr := match (Import.Given.parts ks).fill xs.toList with
+      | .parts ks => ((tys.zip ks).map fun (t, k) => t.term k).toArray
+      | _ => #[]
+    let decls := numbers.toArray.mapIdx fun i (ty, _) => (Name.mkSimple s!"x{i}", ty.E)
+    let found ← withLocalDeclsDND decls fun xs => do
+      let law ← Core.betaReduce (unfolded.instantiateRev (terms xs))
+      let law ← if tys.all (· matches .prim _) then pure law else onNumbers law
+      let g ← mkFreshExprMVar law
+      IO.FS.withTempFile fun _ lrat => do
+        let ctx ← TacticContext.new lrat {}
+        let params ← Grind.mkDefaultParams {}
+        match ← Grind.GrindM.run (params := params) <| bvDecide' (.mvarIdTarget g.mvarId!) ctx with
+        | .ok _ => return none
+        | .error ce =>
+          return some (← xs.mapM fun x => do
+            let bits := ce.equations.findSome? fun (e, v) => if e.containsFVar x.fvarId! then some v.bv.toNat else none
+            ofBits (← inferType x) (bits.getD 0))
+    let some vs := found.map terms | continue
+    if let some h ← disprove? body vs then return some (vs, h)
+  return none
 
 /-! ## Asking Julia -/
 
@@ -388,6 +492,21 @@ def juliaNumber (ty v : Expr) : MetaM (Option (String × Expr)) := do
   if n == ``Int64 then return some ((if k == -2 ^ 63 then "typemin(Int64)" else toString k), v)
   return some (s!"{n}({k})", v)
 
+/-- The float with these bits in decimals, or as its bits if rounding to decimals changes it. -/
+def decimal (w b : Nat) : String := Id.run do
+  let x := if w == 64 then Float.ofBits b.toUInt64 else (Float32.ofBits b.toUInt32).toFloat
+  if x.isNaN then return "NaN"
+  let suffix := if w == 64 then "" else "f0"
+  if x.isInf then return (if x < 0.0 then "-Inf" else "Inf") ++ (if w == 64 then "" else "32")
+  if x == 0.0 then return (if b == 0 then "0.0" else "-0.0") ++ suffix
+  if let .inr decimal := JsonNumber.fromFloat? x then
+    let y := decimal.toFloat
+    if (if w == 64 then y else y.toFloat32.toFloat) == x then
+      let text := toString decimal
+      if text.contains 'e' then return if w == 64 then text else text.replace "e" "f"
+      return (if text.contains '.' then text else text ++ ".0") ++ suffix
+  return Import.floatArgument w b
+
 /-- Preorder tokens for Julia and the corresponding constructor expression for the reader. -/
 private partial def treeText (v : Expr) (nested := false) : MetaM (String × String) := do
   let ty ← inferType v
@@ -397,27 +516,103 @@ private partial def treeText (v : Expr) (nested := false) : MetaM (String × Str
       return (if s == "true" then "1" else "0", s)
     if n == ``Float || n == ``Float32 then
       let some b ← argumentBits? w n v | throwError "refute: expected a float, got {v}"
-      let x := if w == 64 then Float.ofBits b.toUInt64 else (Float32.ofBits b.toUInt32).toFloat
-      if x.isNaN then return (toString b, "NaN")
-      if x.isInf then return (toString b, if x < 0.0 then "-Inf" else "Inf")
-      if x == 0.0 then return (toString b, if b == 0 then "0.0" else "-0.0")
-      -- Lean prints only six fractional digits. Keep the bits if rounding changes the value.
-      if let .inr decimal := JsonNumber.fromFloat? x then
-        let y := decimal.toFloat
-        if (if w == 64 then y else y.toFloat32.toFloat) == x then
-          let text := toString decimal
-          return (toString b, if text.contains '.' then text else text ++ ".0")
-      return (toString b, Import.floatArgument w b)
+      return (toString b, decimal w b)
     let some b ← valueBits? w n v | throwError "refute: expected an integer, got {v}"
     let s := toString (number signed w b)
     return (s, s)
   let v ← whnf v
   let .const name _ := v.getAppFn | throwError "refute: expected a constructor, got {v}"
   let ctor ← getConstInfoCtor name
-  let fields ← v.getAppArgs.mapM (treeText · true)
+  let fields ← (v.getAppArgs.drop ctor.numParams).mapM (treeText · true)
   let wire := ",".intercalate (toString ctor.cidx :: fields.toList.map Prod.fst)
-  let text := " ".intercalate (ctor.name.getString! :: fields.toList.map Prod.snd)
+  -- A structure is written with its own name.
+  let shown := if ctor.name.getString! == "mk" then ctor.induct else ctor.name
+  let text := " ".intercalate (shown.getString! :: fields.toList.map Prod.snd)
   return (wire, if nested && !fields.isEmpty then s!"({text})" else text)
+
+/-- The character with these bits as Julia writes it, if it is a printable one of ASCII. -/
+def characterText? (bits : Nat) : Option String := do
+  let c := bits / 2 ^ 24
+  guard (bits % 2 ^ 24 == 0 && 32 ≤ c && c < 127)
+  let c := Char.ofNat c
+  return if c == '\'' || c == '\\' then s!"'\\{c}'" else s!"'{c}'"
+
+/-- The value `v : t` as Julia writes it, and an expression that makes it in Julia without a constructor of the program. -/
+partial def juliaValue (t : Import.DataTy) (v : Expr) : MetaM (String × String) := do
+  let env ← getEnv
+  let julia := t.julia env
+  let struct_ (parts : List Import.DataTy) (xs : Array Expr) : MetaM (List String × String) := do
+    unless xs.size == parts.length do throwError "refute: expected the fields of {julia}, got {xs.size} values"
+    let fields ← (parts.zip xs.toList).mapM fun (t, x) => juliaValue t x
+    return (fields.map (·.1), String.join (fields.map (·.2 ++ ", ")))
+  match t with
+  | .prim p =>
+    let some (made, _) ← juliaNumber p.E v | throwError "refute: expected a number, got {v}"
+    return ((← treeText v).2, made)
+  | .vector e =>
+    let rec items (l : Expr) : MetaM (List Expr) := do
+      match (← Import.kw l).getAppFnArgs with
+      | (``List.cons, #[_, x, rest]) => return x :: (← items rest)
+      | (``List.nil, _) => return []
+      | _ => throwError "refute: expected the elements of a vector, got {l}"
+    let (``Array.mk, #[_, l]) := (← Import.kw v).getAppFnArgs | throwError "refute: expected a vector, got {v}"
+    let some e ← Import.DataTy.of? e.E | throwError "refute: values of {julia} are not supported"
+    let items ← (← items l).mapM (juliaValue e)
+    let T := e.julia env
+    let list (xs : List String) : String := s!"[{", ".intercalate xs}]"
+    -- Without its type, Julia takes `[]` for a vector of anything and `[1]` for one of `Int64`.
+    let plain := !items.isEmpty && T ∈ ["Int64", "Float64", "Bool"]
+    return ((if plain then "" else T) ++ list (items.map (·.1)), T ++ list (items.map (·.2)))
+  | .nothing => return ("nothing", "nothing")
+  | .typeValue _ =>
+    let T := ((julia.dropPrefix "Type{").dropEnd 1).toString
+    return (T, T)
+  | .bits _ p =>
+    let .app _ x ← Import.kw v | throwError "refute: expected a {julia}, got {v}"
+    let some bits ← valueBits? p.width p.type x | throwError "refute: expected the bits of a {julia}, got {x}"
+    let made := s!"reinterpret({julia}, {p.name}({bits}))"
+    return (if julia == "Char" then (characterText? bits).getD made else made, made)
+  | .tuple parts =>
+    let rec elements : Nat → Expr → MetaM (List Expr)
+      | n + 2, v => do
+        let (``Prod.mk, #[_, _, a, b]) := (← Import.kw v).getAppFnArgs | throwError "refute: expected a tuple, got {v}"
+        return a :: (← elements (n + 1) b)
+      | _, v => return [v]
+    let (texts, made) ← struct_ parts (← elements parts.length v).toArray
+    return (s!"({", ".intercalate texts})", s!"({made})")
+  | .struct name _ parts =>
+    let (texts, made) ← struct_ parts (← Import.kw v).getAppArgs
+    let made := s!"Main.J2LImport.madestruct({julia}, ({if parts.isEmpty then "" else made}))"
+    if julia.startsWith "Tuple{" then return (tupleText texts, made)
+    if julia.startsWith "@NamedTuple" then
+      let fields := ((getStructureFields env name).toList.zip texts).map fun (n, x) => s!"{n.getString!} = {x}"
+      return (s!"({", ".intercalate fields}{if fields.length == 1 then "," else ""})", made)
+    return (s!"{julia}({", ".intercalate texts})", made)
+  | .cases _ alternatives =>
+    let v ← Import.kw v
+    let some (c, t) := alternatives.find? fun (c, _) => c.getAppFn.constName? == v.getAppFn.constName?
+      | throwError "refute: expected a constructor of {julia}, got {v}"
+    match t with
+    | .enumerator _ _ n => return (c.constName!.getString!, s!"{julia}({n})")
+    | .nothing => return ("nothing", "nothing")
+    | t => juliaValue t v.appArg!
+  | _ => throwError "refute: values of {julia} are not supported"
+
+/-- A result with its floats in decimals and its characters as Julia writes them. -/
+def readableResult (s : String) : String :=
+  let inside (s start stop : String) (read : Nat → Option String) : String := match s.splitOn start with
+    | first :: rest => rest.foldl (init := first) fun out part =>
+      let digits := (part.takeWhile Char.isDigit).toString
+      match digits.toNat?.bind read with
+      | some x => if ((part.drop digits.length).startsWith stop) then out ++ x ++ (part.drop (digits.length + stop.length)).toString else out ++ start ++ part
+      | none => out ++ start ++ part
+    | [] => s
+  let float (w b : Nat) : Option String :=
+    let s := decimal w b
+    if s == "NaN" then none else some s
+  let s := inside s "reinterpret(Float64, UInt64(" "))" (float 64)
+  let s := inside s "reinterpret(Float32, UInt32(" "))" (float 32)
+  inside s "reinterpret(Char, " ")" characterText?
 
 /-- Reinsert a NaN that Julia actually returned, including successful loops and
 methods that can throw. Outer calls receive these bits, not a fresh NaN. -/
@@ -431,7 +626,7 @@ private partial def nanResult (ty : Expr) (raw : Nat) : MetaM Expr := do
 def patience : Nat := 20
 
 /-- What Julia says about each call of an imported function in `p`: a line of text. -/
-unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM (Array MessageData) := do
+unsafe def askJulia (p : Expr) (named : Array (Expr × Name) := #[]) : TermElabM (Array MessageData) := do
   let mut lines := #[]
   let mut doubts : Array String := #[]
   let mut results : Std.HashMap Expr Expr := {}
@@ -441,6 +636,10 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
     let mut names := #[]
     let mut rawArgs := #[]
     let mut rounding := none
+    let mut treeCall := false
+    let nameOf (a : Expr) (text : String) : String := match named.filter (·.1 == a) with
+      | #[(_, n)] => n.toString
+      | _ => text
     for a in actual.getAppArgs do
       let ty ← inferType a
       if Import.isFused ty then
@@ -448,38 +647,47 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
         continue
       if let some view ← Import.viewOf? ty then
         let (wire, text) ← treeText a
-        arguments := arguments.push s!"Main.J2LImport.treeinput({repr view.type.toString},\"{wire}\")"
-        let vars := trees.filter (·.1 == a)
-        names := names.push (if vars.size == 1 then vars[0]!.2.toString else text)
-      else
+        arguments := arguments.push s!"Main.J2LImport.treeinput({repr view.key},\"{wire}\")"
+        names := names.push (nameOf a text)
+        treeCall := true
+      else if (width? ty).isSome then
         let some (arg, bits) ← juliaNumber ty a |
           throwError "could not run `{m.call}` in Julia: an argument did not reduce to a number or Boolean"
         arguments := arguments.push arg
-        names := names.push arg
+        names := names.push (readableResult arg)
         rawArgs := rawArgs.push bits
+      else
+        let some t ← made? ty | throwError "could not run `{m.call}` in Julia: refute cannot make a value of the type {ty}"
+        let (text, arg) ← juliaValue t a
+        arguments := arguments.push arg
+        names := names.push (if text.contains '(' || text.contains '[' then nameOf a text else text)
     let call := s!"{m.call}({", ".intercalate arguments.toList})"
-    let treeCall := rawArgs.size != arguments.size
+    let raws := if rawArgs.size == arguments.size then some rawArgs else none
     let result (args : Array Expr) : MetaM Expr := do
-      if treeCall then return actual
+      if treeCall then return ← Import.resultText m actual.getAppArgs actual
       let some value := (← getConstInfo m.name).value? | throwError "`{m.name}` has no value"
-      mkAppM ``JuliaText.text #[(Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta args]
-    let text ← if treeCall then mkAppM ``JuliaText.text #[actual] else result actual.getAppArgs
-    let inLean ← evalExpr String (mkConst ``String) text
+      Import.resultText m (← args.filterM fun a => return !Import.isFused (← inferType a)) ((Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta args)
+    let inLean ← evalExpr String (mkConst ``String) (← result actual.getAppArgs)
     let folder := (← findOLean m.module).parent.getD "."
     let original ← IO.FS.readFile (folder / "path")
     let source := folder / "source" / (System.FilePath.mk original).fileName.getD "source.jl"
     let (cmd, args) ← Import.juliaCommand (← IO.FS.readFile (folder / "project"))
     let translator ← Import.translatorFolder
-    let args := args ++ #["--startup-file=no", (translator / "import.jl").toString, "--call", source.toString, original, call]
-    let done ← Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd args }] 1 patience IO.checkCanceled
+    let args := args ++ #["--startup-file=no", (translator / "import.jl").toString]
+    let run (more : Array String) (seconds : Nat) := Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd (args ++ more) }] 1 seconds IO.checkCanceled
+    -- Julia compiles the translator when it runs it for the first time, which takes longer than a call may.
+    if let some library := translator.parent then
+      unless ← (library / ".lake" / "build" / "julia").pathExists do discard <| run #["--compile"] 600
+    let done ← run #["--call", source.toString, original, call] patience
     let some (some f) := done.find? `julia | throwError "Julia did not finish {call} within {patience} seconds"
     -- After the result there can be a remark about the arguments.
     let line :: remarks := f.stdout.trimAscii.toString.splitOn "\n" | unreachable!
     if f.exitCode != 0 then throwError "Julia could not run {call} (exit {f.exitCode}): {f.stderr}"
     if line.isEmpty then throwError "Julia gave no result for {call}"
-    let agrees ← if !treeCall then Import.compareText m.name (pure rawArgs) line inLean (rounding.getD (0, 0))
-      else if inLean == "NaN" || inLean == "NaN32" then pure (Import.nanBits? line inLean).isSome
-      else pure (line == inLean)
+    let returned (s : String) : String := (s.splitOn "; argument ").headD s
+    let nan := Import.nanBits? (returned line) (returned inLean)
+    let agrees ← if !treeCall then Import.compareText m.name (pure raws) line inLean (rounding.getD (0, 0))
+      else pure (Import.withoutPayloads line == Import.withoutPayloads inLean && (nan.isSome || !["NaN", "NaN32"].contains (returned inLean)))
     let display := s!"{m.call}({", ".intercalate names.toList})"
     if let (false, some r) := (agrees, rounding) then
       -- Julia may have rounded in another way than the counterexample says.
@@ -487,14 +695,21 @@ unsafe def askJulia (p : Expr) (trees : Array (Expr × Name) := #[]) : TermElabM
       let f ← withLocalDeclD `fused choice fun fused => do
         mkLambdaFVars #[fused] (← result (← actual.getAppArgs.mapM fun a => return if Import.isFused (← inferType a) then fused else a))
       let f ← evalExpr ((Nat → Bool) → String) (← mkArrow choice (mkConst ``String)) f
-      if ← Import.roundings.anyM fun r => do return ← Import.compareText m.name (pure rawArgs) line (f (Import.fusedBy r.1 r.2)) r then
+      if ← Import.roundings.anyM fun r => do return ← Import.compareText m.name (pure raws) line (f (Import.fusedBy r.1 r.2)) r then
         lines := lines.push m!"{said display inLean} if {roundingText r}. Julia may do that, although {said display line} here"
         continue
     unless agrees do
       throwError "{m.name} disagrees with Julia: {said call line} in Julia, and {said call inLean} in Lean"
-    let mut shown := inLean
-    if let some raw := Import.nanBits? line inLean then
-      let w := if inLean == "NaN" then 64 else 32
+    let mut shown := readableResult inLean
+    if let some effect := m.effect then
+      let result :: contents := shown.splitOn "; argument " | unreachable!
+      shown := result
+      for n in names, i in [0:names.size] do
+        unless effect.changed.contains i do continue
+        for c in contents do
+          if c.startsWith s!"{i + 1} is then " then shown := s!"{shown}; {n}{(c.dropPrefix (toString (i + 1))).toString}"
+    if let (some raw, true) := (nan, m.effect.all (·.changed.isEmpty)) then
+      let w := if returned inLean == "NaN" then 64 else 32
       shown := Import.floatArgument w raw
       results := results.insert e (← nanResult (← inferType e) raw)
     lines := lines.push m!"{said display shown}"
@@ -505,10 +720,11 @@ where
     if result == "does not end" then s!"{call} does not end within {patience} seconds"
     else if result.startsWith "throws" then s!"{call} {result}" else s!"{call} = {result}"
 
-/-- The leading variables with a primitive type or a registered view and the choices for `muladd`, and the rest. -/
+/-- The leading variables whose values `refute` can make and the choices for `muladd`, and the rest. -/
 partial def peel (e : Expr) (vars : Array (Name × Expr)) : MetaM (Array (Name × Expr) × Expr) := do
   if let .forallE n ty b _ := e then
-    if (width? ty).isSome || Import.isFused ty || (← Import.viewOf? ty).isSome then return ← peel b (vars.push (n, ty))
+    if (width? ty).isSome || Import.isFused ty || (← Import.viewOf? ty).isSome || (← made? ty).isSome then
+      return ← peel b (vars.push (n, ty))
   return (vars, e)
 
 syntax (name := refute) "refute" : tactic
@@ -524,36 +740,45 @@ syntax (name := refute) "refute" : tactic
       let hyps ← (← getLCtx).foldlM (init := #[]) fun hs d => return if d.isImplementationDetail then hs else hs.push d.toExpr
       instantiateMVars (← mkForallFVars hyps target)
   let (vars, body) ← peel (← zetaReduce all) #[]
-  if vars.isEmpty then throwError "refute: the goal is not a law about numbers, Booleans or registered views"
-  let sampleOnly := vars.any fun (_, ty) => (width? ty).isNone || ty.isConstOf ``Float || ty.isConstOf ``Float32
+  if vars.isEmpty then throwError "refute: the goal is not a law about numbers, Booleans, values of imported types or registered views"
+  let types ← vars.toList.mapM fun (_, ty) => do if (← Import.viewOf? ty).isSome then return none else made? ty
+  -- The solver knows integers and Booleans, but no vectors of any length.
+  let sampleOnly := types.any fun
+    | none => true
+    | some t => hasPart (· matches .prim .float64 | .prim .float32 | .vector _) t
+  let compiled := sampleOnly || types.any fun
+    | some (.prim _) => false
+    | _ => true
   let count := match (vars.filter (!Import.isFused ·.2)).size with
-    | 1 => if sampleOnly then 96 else 300
+    | 1 => if types.any (·.any fun t => !(t matches .prim _)) then 400 else if compiled then 96 else 300
     | 2 => 40
-    | 3 => if sampleOnly then 24 else 12
-    | 4 => if sampleOnly then 96 else 6
-    | _ => if sampleOnly then 96 else 3
+    | 3 => if compiled then 24 else 12
+    | 4 => if compiled then 96 else 6
+    | _ => if compiled then 96 else 3
   let unfolded ← unfoldImported body
   let numerals := constants unfolded
   let literals ← if sampleOnly then floatLiterals unfolded else pure []
   let values ← vars.toList.mapIdxM fun i (_, ty) => inputSamples ty numerals literals count i
-  let found ← match ← if sampleOnly then byFloatSamples values body else bySamples values body #[] with
+  let found ← match ← if compiled then byCompiledSamples values body else bySamples values body #[] with
     | some r => pure (some r)
     | none => do
       if sampleOnly then throwError "refute: the sampled inputs give no counterexample"
-      try bySolver (vars.map (·.2)) body catch _ =>
+      try bySolver (types.filterMap id) body catch _ =>
         throwError "refute: small and extreme values satisfy this law, and the SAT solver cannot decide it"
   let some (vs, h) := found | throwError "refute: small and extreme values satisfy this law, and the SAT solver finds no counterexample"
   let mut inputs := #[]
-  let mut trees := #[]
-  for (n, ty) in vars, v in vs do
+  let mut named := #[]
+  for (n, ty) in vars, v in vs, t in types do
     let name := n.eraseMacroScopes
     if let some r := rounding? v then
       inputs := inputs.push m!"{roundingText r}"
       continue
-    let (_, text) ← treeText v
-    if (width? ty).isNone then trees := trees.push (v, name)
+    let text ← match t with
+      | some t => pure (← juliaValue t v).1
+      | none => pure (← treeText v).2
+    if (width? ty).isNone then named := named.push (v, name)
     inputs := inputs.push m!"{name} = {text}"
-  let calls ← askJulia (body.instantiateRev vs) trees
+  let calls ← askJulia (body.instantiateRev vs) named
   let report := m!"{MessageData.joinSep inputs.toList ", "}{MessageData.joinSep (calls.toList.map fun c => m!"\n{c}") ""}"
   unless negated.isSome do throwError "this law is false: {report}"
   logInfo m!"counterexample: {report}"

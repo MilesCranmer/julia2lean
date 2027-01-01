@@ -803,7 +803,9 @@ mutual
       | _,_ => .noMatch
 end
 
-def relationFuel (w : World) : Nat := 64 + w.typenames.size * 4
+/-- The most steps that a relation between types may take. It grows with the number of type names. Only the depth of
+their table is read, because a proof about any step that compares types has to compute this. -/
+def relationFuel (w : World) : Nat := 64 + 2 ^ w.typenames.depth * 4
 
 /-- The type names a concrete argument type `a` is a subtype of, by the same
 supertype steps `matchType` takes for a DataType pattern with another name: the

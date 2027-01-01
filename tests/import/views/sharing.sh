@@ -45,6 +45,6 @@ between(a::List, b::List) = Int(repeats(nodes!(nodes!([], a), b)))
 EOF2
 for call in 'within(BST)' 'between(List,List)'; do
   ${JULIA:-julia +1.13.3} --project=@stdlib --startup-file=no ../../../translator/import.jl --sample "$file" "$file" "$call" 1 > "$work/samples"
-  awk -F '\t' -v call="$call" '$3 != "ready" { if ($3 !~ /^[01]$/) { print; exit 1 }; seen[$3] = 1 }
+  awk -F '\t' -v call="$call" '$3 != "ready" { sub(/; argument .*/, "", $3); if ($3 !~ /^[01]$/) { print; exit 1 }; seen[$3] = 1 }
     END { if (!seen[0] || !seen[1]) { print call ": the samples never share, or always do"; exit 1 } }' "$work/samples"
 done

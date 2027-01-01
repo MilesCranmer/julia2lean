@@ -10,7 +10,7 @@ readable values in the place of both.
 namespace J2L.Import
 
 /-- A call that is over in the way `t` has the readable result `read t`. -/
-def AtReturn {T Z : Type} (read : T → Z) (z : Z) : T ⊕ Outcome → Prop
+def AtReturn {T Z : Type} (read : T → Z) (z : Z) : T ⊕ End → Prop
   | .inl t => read t = z
   | .inr _ => False
 
@@ -23,7 +23,7 @@ theorem empty_forall {P : Empty → Prop} : ∀ t, P t := nofun
 namespace Same
 
 section
-variable {T U Z W : Type} {read : T → Z} {rel : W → U ⊕ Outcome → Prop} {r : Option (T ⊕ Outcome)} {k : T → Option (U ⊕ Outcome)}
+variable {T U Z W : Type} {read : T → Z} {rel : W → U ⊕ End → Prop} {r : Option (T ⊕ End)} {k : T → Option (U ⊕ End)}
 
 /-- A call that may never end, and what follows. -/
 theorem after {r' : Option Z} (next : Z → Option W) (h : Same (AtReturn read) r r') (hk : ∀ t, Same rel (k t) (next (read t))) :
@@ -41,7 +41,7 @@ theorem after_some {z : Z} (next : Z → Option W) (h : Same (AtReturn read) r (
 end
 
 /-- A call whose result is the result. -/
-theorem after_id {T U W : Type} {read : T → W} {rel : W → U ⊕ Outcome → Prop} {r : Option (T ⊕ Outcome)} {k : T → Option (U ⊕ Outcome)}
+theorem after_id {T U W : Type} {read : T → W} {rel : W → U ⊕ End → Prop} {r : Option (T ⊕ End)} {k : T → Option (U ⊕ End)}
     {r' : Option W} (h : Same (AtReturn read) r r') (hk : ∀ t, Same rel (k t) (some (read t))) : Same rel (Import.after r k) r' := by
   have := after (rel := rel) some h hk
   rwa [show r'.bind some = r' by cases r' <;> rfl] at this
@@ -50,7 +50,7 @@ theorem at_ {X Y Z T : Type} {rel : Z → T → Prop} {π : X → Y} {f : X → 
     (x : X) {y : Y} (hy : π x = y) : Same rel (f x) (f' y) := hy ▸ h x
 
 /-- A recursive method and its readable version. -/
-theorem recursion {X Y T Z : Type} {read : T → Z} (π : X → Y) (body : (X → Option (T ⊕ Outcome)) → X → Option (T ⊕ Outcome))
+theorem recursion {X Y T Z : Type} {read : T → Z} (π : X → Y) (body : (X → Option (T ⊕ End)) → X → Option (T ⊕ End))
     (mono : Lean.Order.monotone body) (body' : (Y → Option Z) → Y → Option Z) (mono' : Lean.Order.monotone body')
     (h : ∀ f f', (∀ x, Same (AtReturn read) (f x) (f' (π x))) → ∀ x, Same (AtReturn read) (body f x) (body' f' (π x))) (x : X) :
     Same (AtReturn read) (_root_.recursion body mono x) (_root_.recursion body' mono' (π x)) :=

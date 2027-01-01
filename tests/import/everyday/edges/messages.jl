@@ -4,10 +4,16 @@ struct Point
 end
 Point(x::Int) = Point(x, 0)
 norm1(p::Point) = abs(p.x) + abs(p.y)
+struct Span <: AbstractSet{Int}
+    lo::Int
+    hi::Int
+end
+width(s::Span) = s.hi - s.lo
 @enum Color red green
 closure(x::Int) = (f = y -> y + x; f(2))
-total(v::Vector{Int}) = sum(v)
+total(v::Matrix{Int}) = sum(v)
 double(x) = 2x
+bytes(x::AbstractString) = ncodeunits(x)
 big_sum(x::Int) = Int(big(x) + 1)
 exponential(x::Float64) = exp(x)
 printed(x::Int) = length(string(x))

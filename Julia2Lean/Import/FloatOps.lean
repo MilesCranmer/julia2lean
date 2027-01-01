@@ -279,4 +279,32 @@ theorem compare32 (cfg : Config) (op : FPCmp) (a b : BitVec 32)
     · exact decide_eq_false (fun heq => Bool.false_ne_true (hl.symm.trans (of_decide_eq_true heq)))
     · exact decide_eq_false (fun heq => Bool.false_ne_true (hle.symm.trans (of_decide_eq_true heq)))
 
+/-- The machine's operation for a comparison. -/
+def FPCmp.builtin : FPCmp → Builtin
+  | .eq => .eq_float | .ne => .ne_float | .lt => .lt_float | .le => .le_float
+
+private theorem builtin_compare (w : World) (heap : Heap) (cfg : Config) (bindings : List (Nat × Nat)) (t : JType) (op : FPCmp) (n : Nat) (a b : BitVec n) :
+    J2L.builtin w heap cfg op.builtin [.bits t n a, .bits t n b] none bindings =
+      (floatIntrinsic w cfg op.builtin [.bits t n a, .bits t n b] false).bind fun v => pure (BuiltinAction.value v heap) := by
+  cases op <;> rfl
+
+private theorem intrinsic_compare32 (w : World) (cfg : Config) (t : JType) (op : FPCmp) (a b : BitVec 32)
+    (hf : floatFormat w t 32 = true) :
+    floatIntrinsic w cfg op.builtin [.bits t 32 a, .bits t 32 b] false =
+      if (propagatedNaN cfg 32 [a.toNat, b.toNat]).isSome then .ok (boolVal w op.unordered)
+      else .ok (boolVal w (op.eval (read32 a) (read32 b))) := by
+  have ra : Float32.ofBits { toBitVec := a } = read32 a := by have := read32_ofNat a.toNat; simpa using this.symm
+  have rb : Float32.ofBits { toBitVec := b } = read32 b := by have := read32_ofNat b.toNat; simpa using this.symm
+  unfold floatIntrinsic
+  cases op <;> simp [FPCmp.builtin, hf, ra, rb, FPCmp.eval, FPCmp.unordered, bind, pure, Result.bind, List.mapM, List.mapM.loop] <;> rfl
+
+/-- A comparison of `Float32`s. This is proved once for all payloads, because the kernel would count down a known one in the
+interpreter's rule for the small formats. -/
+theorem compare_step32 (w : World) (heap : Heap) (cfg : Config) (bindings : List (Nat × Nat)) (t : JType) (op : FPCmp) (a b : BitVec 32)
+    (hf : floatFormat w t 32 = true) :
+    J2L.builtin w heap cfg op.builtin [.bits t 32 a, .bits t 32 b] none bindings =
+      .ok (.value (boolVal w (op.eval (read32 a) (read32 b))) heap) := by
+  rw [builtin_compare, intrinsic_compare32 w cfg t op a b hf]
+  exact fp_compare w heap _ _ _ (compare32 cfg op a b)
+
 end J2L.Import

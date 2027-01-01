@@ -5,33 +5,50 @@
 #       their world as Lean modules `MODULE.*` and `import.json` (what to import, and what
 #       not and why) to DIR.
 #   import.jl --samples FILE ORIGINAL DIR   Run the same methods on sample inputs. Writes what Julia
-#       returned to `samples.json` in DIR.
+#       returned to `samples.json` and `Method1.json`, `Method2.json`, ... in DIR.
 #   import.jl --sample FILE ORIGINAL CALL FIRST   Run a method of FILE, given as a call such as
 #       `f(::Int8)`, on its sample inputs, from number FIRST on. The form above starts this
-#       in a process it can kill.
-#   import.jl --check FILE ORIGINAL DIR   Look at the code that the proofs ran or needed, listed in the
-#       files `*.executed` and `*.missing` in DIR. Writes to `unfixed.json` which methods run code whose
-#       result Julia does not fix, or need code that is too large to export, and why.
+#       in a process it can kill. With a further argument `separate`, the samples share no objects.
+#   import.jl --check FILE ORIGINAL DIR PID   Look at the code that the proofs ran or needed, listed in the
+#       files `*.executed` and `*.missing` in DIR, until DIR has the file `proved` or the process PID ends. Writes to `unfixed.json`
+#       which methods run code whose result Julia does not fix, or need code that is too large to export, and why.
 #   import.jl --trace FILE ORIGINAL CALL   Trace dynamic dispatches on the first sample.
 #   import.jl --call FILE ORIGINAL CALL   Print what a call such as `f(1, 2)` does.
+#   import.jl --compile   Only store the compiled code of this script, which every form does if it is missing.
+#   import.jl --observe FILE ORIGINAL PATH   Run the constructors of the type in `PATH.type` and write to PATH how
+#       their objects use the fields that can hold another object (`observed.jl`).
 #
 # FILE holds the snapshot. ORIGINAL is its absolute filename in the user's project.
-# As in translate.jl, everything but FILE lives in a module, so FILE is the only code in `Main`.
+# As in translate.jl, everything but FILE lives in a module, so FILE is the only code in `Main`. The module is a
+# package, so that Julia keeps its compiled code: compiling it takes much longer than running it.
+
+if abspath(PROGRAM_FILE) == @__FILE__
+    let library = dirname(@__DIR__), depots = copy(DEPOT_PATH)
+        # The compiled code stays in the first folder. Julia finds the source files below the second one, so a copy
+        # of the library can use the compiled code that was copied with it.
+        pushfirst!(DEPOT_PATH, joinpath(library, ".lake", "build", "julia"), library)
+        append!(empty!(LOAD_PATH), [@__DIR__, "@stdlib"])
+        package = Base.require(Base.PkgId(Base.UUID("86da85b9-b061-4856-b7f2-4f6e90eda3a6"), "J2LImport"))
+        append!(empty!(DEPOT_PATH), depots)
+        # Do not fall back to packages from the user's global environment.
+        append!(empty!(LOAD_PATH), ["@", "@stdlib"])
+        exit(Base.invokelatest(package.exitcode, ARGS))
+    end
+end
 
 module J2LImport
 
-# Do not fall back to packages from the user's global environment.
-empty!(LOAD_PATH)
-append!(LOAD_PATH, ["@", "@stdlib"])
 using Random
+import InteractiveUtils
 include("host.jl")
-# The last three forms run often and need no translator.
-first(ARGS, 1) in (["--sample"], ["--trace"], ["--call"]) || include("translate.jl")
+include("translate.jl")
 
 is_type_wrapper(t) = J2LTranslator.is_type_wrapper(t)
 
 const INTEGERS = (Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64)
 const SUPPORTED = (INTEGERS..., Bool, Float32, Float64)
+
+include("types.jl")
 
 """A method of FILE to import. `path` is the function's name, with its modules below `Main`."""
 struct Importable
@@ -39,6 +56,9 @@ struct Importable
     path::Vector{String}
     f::Function
     types::Vector{Type}
+    """What it returns, if an argument or the result is linked and Julia infers the type."""
+    result::Union{Type, Nothing}
+    linked::Bool
 end
 
 struct Refusal
@@ -171,7 +191,12 @@ function load(file, original)
     end
     isempty(included) || fail("$(basename(original)) includes $(join(unique(basename.(included)), ", ")). " *
         "`import_julia` reads one file: put the code in $(basename(original))")
+    SOURCE[] = (; file, original)
+    methods = filemethods(original)
+    Base.invokelatest(define_keyword_methods, methods, original)
+    Base.invokelatest(define_callable_methods, methods, original)
     Base.invokelatest(loadviews, file)
+    collectwords(syntax)
     (; file, original, syntax)
 end
 
@@ -181,7 +206,9 @@ end
 fail(message) = throw(Failure(message))
 
 include("views.jl")
+include("linked.jl")
 include("objects.jl")
+include("observed.jl")
 
 """The name of `f` as Julia code in `Main` writes it, split at the dots."""
 function functionpath(f)
@@ -192,7 +219,7 @@ end
 
 """The function named by `path` as Julia code: `f`, `Base.:+`, `var"end"`."""
 function code(path)
-    word(s) = Meta.parse(s; raise=false) === Symbol(s) ? s : "var" * repr(s)
+    word(s) = Meta.parse(s; raise=false) === Symbol(s) ? s : "var\"$(Base.escape_raw_string(s))\""
     name = last(path)
     Base.isoperator(Symbol(name)) || return join(word.(path), ".")
     length(path) == 1 ? name : join(word.(path[1:end-1]), ".") * ".:" * name
@@ -209,14 +236,19 @@ end
 
 argtypes(m) = Any[p for p in Base.unwrap_unionall(m.sig).parameters[2:end]]
 
-"""Distinct names for the arguments of `m`: its own where it has them."""
-function argumentnames(m)
-    names = [startswith(string(n), "#") || !Base.isidentifier(n) ? "x$i" : string(n)
+"""Distinct names for `count` arguments of `m`: its own where it has them, and `xs1`, `xs2` for a final `xs...`. The names
+that stand for a missing one are not in `taken`."""
+function argumentnames(m, count=m.nargs - 1; taken=())
+    names = [startswith(string(n), "#") || !Base.isidentifier(n) ? unused("x$i", taken) : string(n)
              for (i, n) in enumerate(Base.method_argnames(m)[2:end])]
-    allunique(names) ? names : ["x$i" for i in eachindex(names)]
+    if count != length(names)
+        xs = pop!(names)
+        append!(names, "$xs$i" for i in 1:count-length(names))
+    end
+    allunique(names) ? names : [unused("x$i", taken) for i in eachindex(names)]
 end
 
-signature(name, types) = "$name($(join(("::$t" for t in types), ", ")))"
+signature(name, types) = "$name($(join(("::$(fulltext(t))" for t in types), ", ")))"
 
 """The names and lines of the methods that the file itself writes down. `nothing` stands for a name that
 the code makes, as in `@eval \$name(x) = x`."""
@@ -240,17 +272,40 @@ function writtenmethods(syntax)
     written
 end
 
+"""Does the method `m` call its argument number `i`? `i` may be `nothing`."""
+iscalled(m, i) = i !== nothing && any(Base.uncompressed_ast(m).code) do st
+    Meta.isexpr(st, :(=)) && (st = st.args[2])
+    Meta.isexpr(st, :call) && st.args[1] == Core.SlotNumber(i + 1)
+end
+
+"""The type that every value of a parameter's type is in."""
+upperbound(t) = t isa TypeVar ? upperbound(t.ub) : t
+
 """Why a method with an argument of type `t` cannot be imported, and what to write instead. `name` is its function."""
 function typeadvice(name, t)
     name, short = string(name), rstrip(string(name), '!')
     if !isconcretetype(t) && !(t isa Union) && !canview(t)
-        "`$t` is not a concrete type. Write a method for one type, such as `$(short)_int(x::Int) = $name(x)`, and import that"
+        i = findfirst(T -> T <: upperbound(t), (Int, Float64, String, Symbol))
+        T = i === nothing ? nothing : ("Int", "Float64", "String", "Symbol")[i]
+        "`$t` is not a concrete type. Write a method for one type" *
+            (T === nothing ? "" : ", such as `$(short)_$(lowercase(T))(x::$T) = $name(x)`,") * " and import that"
+    elseif t <: Vector
+        "vectors with elements of type `$(eltype(t))` are not supported yet, only with numbers of up to 64 bits, Bool, String, Symbol and immutable structs of these"
+    elseif t <: Array
+        "arrays with $(ndims(t)) dimensions are not supported yet, only vectors"
     elseif t <: AbstractArray
-        "an array argument has no fixed length. Take the elements as arguments, such as `$(short)3(a::Int, b::Int, c::Int) = $name([a, b, c])`"
+        "arguments of type `$t` are not supported. Take a `Vector`"
     elseif t <: Union{BigInt, BigFloat}
         "`$t` leaves the arithmetic to a C library. Use a number type of fixed size"
     elseif t isa DataType && t <: Enum
-        "arguments of the `@enum` type `$t` are not supported. Take the number, such as `$(short)_of(x::Int) = $name($t(x))`"
+        "the `instances` of `$t` are missing or not all different, so it has no Lean type. Take the number that stands for a value as the argument instead"
+    elseif canview(t) && owncollection(t) !== nothing
+        u, F = map(typetext, owncollection(t))
+        "`$u` holds values of its own type in a `$F`, which is not supported. A type can hold itself in a field, also in a " *
+            "`Union` with `nothing`, through an abstract type, in a tuple or in an immutable struct. A linked list can replace the `$F`"
+    elseif canview(t) && containeachother(t) !== nothing
+        "$(join(("`$(typetext(u))`" for u in containeachother(t)), ", ", " and ")) contain each other, which is not supported. " *
+            "One struct with a field that says which of them it is can replace them"
     elseif canview(t)
         advice = "missing view for `$t`. Import a module defining `julia_view Tree for \"$t\" where ...`"
         isconcretetype(t) && 0 < fieldcount(t) <= 4 && all(in(SUPPORTED), fieldtypes(t)) || return advice
@@ -261,6 +316,17 @@ function typeadvice(name, t)
     end
 end
 
+"""The Lean names of the methods `chosen`, split at the dots. If a function has several methods, the types of the arguments
+are a part of the name: `f.A_B`. Where two methods would get one name, they get `f.«A, B»` and `f.A_B`."""
+function leannames(chosen)
+    text(t) = nameable(haskey(VIEWS, t) && !VIEWS[t].automatic ? VIEWS[t].name : fulltext(t))
+    path(c) = map(nameable, c.path)
+    name(c, separator) = count(d -> path(d) == path(c), chosen) == 1 ? path(c) :
+        [path(c); isempty(c.types) ? "NoArguments" : join(map(text, c.types), separator)]
+    names = [name(c, "_") for c in chosen]
+    [count(==(n), names) == 1 ? n : name(c, ", ") for (c, n) in zip(chosen, names)]
+end
+
 """The methods FILE defines, in the order of the file: to import, or refused with a reason. Constructors,
 the bodies of closures, and methods that a macro such as `@enum` adds and that cannot be imported are neither."""
 function choose(source)
@@ -268,15 +334,17 @@ function choose(source)
     methods = [m for m in J2LTranslator.session_methods() if string(m.file) == source.original && worlds[m][2] == typemax(UInt)]
     # Of two methods with equal signatures, Julia runs the newer one.
     methods = filter(m -> !any(n -> n.primary_world > m.primary_world && n.sig == m.sig, methods), methods)
-    sort!(methods; by=m -> m.line)
+    # Every process of an import has to see them in the same order.
+    sort!(methods; by=m -> (m.line, string(m.name), fulltext(m.sig)))
     written = writtenmethods(source.syntax)
     mods = unique!([m.module for m in methods])
     chosen, refused = Importable[], Refusal[]
     for m in methods
         F = Base.unwrap_unionall(m.sig).parameters[1]
         types = argtypes(m)
+        iswritten(name) = (Symbol(name), Int(m.line)) in written || (nothing, Int(m.line)) in written
         function refuse(name, signature, reason)
-            (Symbol(name), Int(m.line)) in written || (nothing, Int(m.line)) in written || return
+            iswritten(name) || return
             push!(refused, Refusal(signature, reason))
         end
         if is_type_wrapper(F) || F isa UnionAll || !(F isa DataType) || F === Type
@@ -285,11 +353,13 @@ function choose(source)
             f = types[2]
             name = f isa DataType && Base.issingletontype(f) ? code(functionpath(f.instance)) : string(m.name)
             startswith(name, "#") && continue
-            refuse(last(split(name, '.')), "$name($(join(("::$t" for t in types[3:end]), ", ")); ...)",
+            f isa DataType && Base.issingletontype(f) && takeskeywords(m, f.instance) && continue
+            refuse(last(split(name, '.')), "$name($(join(("::$(fulltext(t))" for t in types[3:end]), ", ")); ...)",
                 "it takes keyword arguments. Write a method that passes them on, such as `$(rstrip(name, '!'))_with(x::Int, by::Int) = $name(x; by)`, and import that")
         elseif !(F <: Function && Base.issingletontype(F))
             F <: Function && startswith(string(nameof(F)), "#") && continue
-            push!(refused, Refusal("(::$F)($(join(("::$t" for t in types), ", ")))", "it is a callable object, not a function"))
+            (m.module, Symbol(nameof(F), "_call")) in CALLABLES && continue
+            push!(refused, Refusal("(::$F)($(join(("::$t" for t in types), ", ")))", "it is a callable object, and `$(nameof(F))_call` already has another meaning"))
         elseif startswith(string(nameof(F.instance)), "#")
             name = boundname(F.instance, mods)
             name === nothing && continue
@@ -297,11 +367,32 @@ function choose(source)
         else
             path = functionpath(F.instance)
             name = code(path)
-            unsupported = [t for t in types if !(t in SUPPORTED || haskey(VIEWS, t))]
+            fits(t) = haskey(VIEWS, t) || isargument(t)
+            instances = instantiations(m, F.instance, fits)
+            unsupported = filter(!fits, map(Base.unwrapva, types))
+            # Without a keyword that has no default value, the method always throws.
+            if !isempty(Base.kwarg_decl(m)) && takeskeywords(m, F.instance)
+                instances = filter(ts -> Base.infer_return_type(F.instance, Tuple{ts...}) !== Union{}, instances)
+                isempty(instances) && continue
+            end
             if startswith(string(nameof(F.instance)), "@")
                 push!(refused, Refusal(name, "it is a macro"))
-            elseif m.isva
-                refuse(nameof(F.instance), signature(name, types), "it takes any number of arguments. Write a method with a fixed number, and import that")
+            elseif Base.moduleroot(parentmodule(F.instance)) in (Base, Core) && !iswritten(nameof(F.instance))
+                # `@enum` adds methods to `typemax` and others.
+                continue
+            elseif !isempty(instances)
+                for ts in instances
+                    result = resulttype(F.instance, ts)
+                    linked = islinkedcall(F.instance, ts, result)
+                    i = linked ? findfirst(t -> !(t in SUPPORTED) && valueview(t) === nothing, ts) : nothing
+                    if i !== nothing
+                        refuse(nameof(F.instance), signature(name, ts), argumentproblem(ts[i], first(filter(isviewed, Any[ts; result]))))
+                    elseif linked && resultproblem(result, first(filter(isviewed, Any[ts; result]))) !== nothing
+                        refuse(nameof(F.instance), signature(name, ts), resultproblem(result, first(filter(isviewed, Any[ts; result]))))
+                    else
+                        push!(chosen, Importable(m, path, F.instance, ts, result, linked))
+                    end
+                end
             elseif !isempty(unsupported)
                 t = first(unsupported)
                 i = findfirst(v -> t <: v.type || t isa UnionAll && typeintersect(t, v.type) !== Union{}, collect(values(VIEWS)))
@@ -310,12 +401,15 @@ function choose(source)
                     whole = join(("$n::$(u === t ? view.type : u)" for (n, u) in zip(argumentnames(m), types)), ", ")
                     "the view `$(view.name)` describes `$(view.type)`, and `$t` is only a part of it. Import a function on the " *
                         "whole type, such as `$(nameof(F.instance))_any($whole) = $name($(join(argumentnames(m), ", ")))`"
+                elseif t isa Type && t <: Function || iscalled(m, findfirst(==(t), types))
+                    "it takes a function as an argument. Write a method that has the function in it, such as " *
+                        "`$(rstrip(string(nameof(F.instance)), '!'))_abs(x::Int) = $name(abs, x)`, and import that"
                 else
                     typeadvice(nameof(F.instance), t)
                 end
                 refuse(nameof(F.instance), signature(name, types), reason)
             else
-                push!(chosen, Importable(m, path, F.instance, types))
+                refuse(nameof(F.instance), signature(name, types), "each type it was tried with, $(join(INSTANCES, " and ")), lacks an operation that it needs. Write a method for one type")
             end
         end
     end
@@ -340,9 +434,8 @@ uinttype(::Type{Float32}) = UInt32
 
 random(rng, t::Type{<:AbstractFloat}) = reinterpret(t, rand(rng, uinttype(t)))
 
-# Julia's isequal identifies NaNs. Keep every distinct argument bit pattern.
-samplekey(x) = x
-samplekey(x::AbstractFloat) = reinterpret(uinttype(typeof(x)), x)
+"""How large the numbers in `x` are."""
+magnitude(t, x) = t in SUPPORTED ? abs(big(x)) : maximum((abs(something(tryparse(BigInt, n), 1)) for n in tokens(t, x)); init=big(0))
 
 """A random number whose size is random too, so that small ones are common."""
 random(rng, ::Type{Bool}) = rand(rng, Bool)
@@ -355,13 +448,14 @@ end
 combinations of extreme ones."""
 function samples(types)
     isempty(types) && return [[()]]
-    any(t -> haskey(VIEWS, t), types) && return viewsamples(types)
+    any(isviewed, types) && return viewsamples(types)
     rng = Xoshiro(1)
-    small = [Tuple(t === Bool ? rand(rng, Bool) : t(rand(rng, 0:12)) for t in types) for _ in 1:24]
-    others = [Tuple(random(rng, t) for t in types) for _ in 1:80]
-    sort!(others; by=args -> maximum(abs ∘ big, args))
+    pick(n) = rand(rng, 1:n)
+    small = [Tuple(made(t, F -> F === Bool ? rand(rng, Bool) : F(rand(rng, 0:12)), pick) for t in types) for _ in 1:24]
+    others = [Tuple(made(t, F -> random(rng, F), pick) for t in types) for _ in 1:80]
+    sort!(others; by=args -> maximum(map(magnitude, types, args)))
     extremes = map(edges, types)
-    corners = if length(types) <= 2
+    corners = if prod(length, extremes) <= 400
         vec(collect(Iterators.product(extremes...)))
     else
         # Cover every floating-point edge in each position before drawing with replacement.
@@ -371,8 +465,8 @@ function samples(types)
         [Tuple(eltype(xs) <: AbstractFloat && i <= length(xs) ? xs[i] : rand(rng, xs)
                for xs in extremes) for i in 1:64]
     end
-    seen = Set{Tuple}()
-    [filter!(args -> !in!(map(samplekey, args), seen), group) for group in (small, others, corners)]
+    seen = Set{Any}()
+    [filter!(args -> !in!(map(tokens, types, args), seen), group) for group in (small, others, corners)]
 end
 
 errorname(e) = (t = typeof(e); "$(parentmodule(t)).$(nameof(t))")
@@ -381,9 +475,19 @@ argument(x) = string(x)
 argument(x::AbstractFloat) = string(reinterpret(uinttype(typeof(x)), x))
 
 # Compare results by bits, except that arithmetic may choose a different NaN sign or payload.
-resulttext(x) = "a $(typeof(x))"
+function resulttext(x)
+    t = typeof(x)
+    isviewed(t) && return viewtext(resultview(t), x)
+    leantype(t) === nothing && return "a $t"
+    t <: Enum && return string(Symbol(x))
+    name = typetext(t)
+    isprimitivetype(t) && return "reinterpret($name, $(reinterpret(unsignedtype(t), x)))"
+    all(i -> isdefined(x, i), 1:fieldcount(t)) || return "a $name with a field that is not set"
+    "$name($(join((resulttext(getfield(x, i)) for i in 1:fieldcount(t)), ", ")))"
+end
 resulttext(x::Union{Nothing, INTEGERS..., Bool}) = string(x)
-resulttext(x::Tuple) = "(" * join(map(resulttext, x), ", ") * ")"
+resulttext(x::Tuple) = "(" * join(map(resulttext, x), ", ") * (length(x) == 1 ? ",)" : ")")
+resulttext(x::Vector) = isvector(typeof(x)) ? "[$(join(map(resulttext, x), ", "))]" : "a $(typeof(x))"
 resulttext(x::Symbol) = "Symbol($(resulttext(string(x))))"
 function resulttext(x::String)
     plain(b) = 0x20 <= b < 0x7f && !(Char(b) in ('"', '\\', '$'))
@@ -394,58 +498,103 @@ function resulttext(x::AbstractFloat)
     "reinterpret($(typeof(x)), $(uinttype(typeof(x)))($(argument(x))))"
 end
 
-"""What `f(args...)` does, as text, and the nanoseconds it took."""
-function outcome(f, args)
-    started = time_ns()
+"""`x` as text, by the view of `t`, its type in the theorem."""
+resulttext(x, t) = t isa Type && x isa t && isviewed(t) && valueview(t) !== nothing ? viewtext(valueview(t), x) : resulttext(x)
+
+"""What the text of an answer has, by the types in the theorem: the result, if its type is known, and the arguments that
+have objects."""
+struct Answer
+    result::Any
+    own::Vector{Pair{Int, Type}}
+end
+"""What an answer of `f` for arguments of these types has. A linked method has another theorem."""
+function answerfor(f, types)
+    linked = islinkedcall(f, types)
+    has(t) = linked ? (v = valueview(t)) !== nothing && hasobjects(v) : isargument(t) && hasobjects(t)
+    Answer(linked ? resulttype(f, types) : nothing, Pair{Int, Type}[i => t for (i, t) in enumerate(types) if has(t)])
+end
+"""The types that the method for these arguments declares, or theirs."""
+function declaredtypes(f, args)
+    declared = argtypes(which(f, map(Core.Typeof, args)))
+    Type[t isa Type && isargument(t) ? t : typeof(x) for (t, x) in zip(declared, args)]
+end
+
+"""What `f(args...)` does, as text, and the nanoseconds it took without the text. After a return, the text has the contents
+of the arguments that have objects."""
+function outcome(f, args, answer=answerfor(f, declaredtypes(f, args)))
+    started = ended = time_ns()
     result = try
         # Julia removes a `catch` that it infers is never reached, but any call can run out of stack space.
         Base.inferencebarrier(identity)(nothing)
-        resulttext(f(args...))
+        value = f(args...)
+        # Otherwise the compiler could compute `value` after the clock stops.
+        Base.donotdelete(value)
+        ended = time_ns()
+        result = resulttext(value, answer.result)
+        for (i, t) in answer.own
+            result *= "; argument $i is then $(resulttext(args[i], t))"
+        end
+        result
     catch e
+        ended = time_ns()
         "throws " * errorname(e)
     end
-    result, time_ns() - started
+    result, ended - started
 end
 
 """Calls that take longer than this are not compared: Lean would need too long to repeat them."""
 const LONGEST = 20_000
 
+"""Some value of the type `t`, or `nothing` if this file cannot make one."""
+function example(t)
+    t === nothing && return nothing
+    if isviewed(t)
+        view = valueview(t)
+        return view === nothing ? nothing : input(ViewSample(view, viewcodes(view)[1], false))
+    end
+    isargument(t) ? made(t, F -> F(0), n -> 1) : nothing
+end
+
 function runsamples(f, types, first, out)
     # Compile everything before the clock starts.
     precompile(f, Tuple(types))
-    precompile(outcome, (typeof(f), Tuple{types...}))
+    precompile(outcome, (typeof(f), Tuple{types...}, Answer))
     inputs = reduce(vcat, samples(types))
+    answer = answerfor(f, types)
     for i in first:lastindex(inputs)
         args = materialize(inputs[i])
         if i == first
-            # Compile the package's constructors before starting the per-call timeout.
-            println(out, 0, '\t', last(outcome(+, (1, 1))), '\t', "ready")
+            # Compile the package's constructors and the code that writes an answer before starting the per-call timeout.
+            outcome(Returns(example(resulttype(f, types))), args, answer)
+            println(out, 0, '\t', last(outcome(+, (1, 1), Answer(nothing, Pair{Int, Type}[]))), '\t', "ready")
             flush(out)
         end
-        result, ns = outcome(f, args)
+        result, ns = outcome(f, args, answer)
         if ns > LONGEST # compilation, garbage collection, or really a long call
-            result, ns = outcome(f, materialize(inputs[i]))
+            result, ns = outcome(f, materialize(inputs[i]), answer)
         end
-        # The interpreter's stack has no limit.
-        result == "throws $(errorname(StackOverflowError()))" && continue
+        # The interpreter's stack has no limit, and its memory has another one than this machine.
+        result in ("throws $(errorname(StackOverflowError()))", "throws $(errorname(OutOfMemoryError()))") && continue
         println(out, i, '\t', ns, '\t', result)
         flush(out)
     end
 end
 
 """Run one sample group at a time. Kill a call after `limit` seconds and skip the
-remaining calls in the group after `patience` timeouts."""
-function samplepass(source, call, ends, flags; limit=1.0, patience=(3, 2, 2))
+remaining calls in the group after `patience` timeouts. The first answer of a process may take
+longer, because Julia compiles the code that writes it as text."""
+function samplepass(source, call, ends, flags; separate, limit=1.0, patience=(3, 2, 2))
     results = Dict{Int, Tuple{String, UInt64}}()
     next = 1
     killed = zeros(Int, length(ends))
     while next <= last(ends)
-        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no $flags $(@__FILE__) --sample $(source.file) $(source.original) $call $next`
+        cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no $flags $(@__FILE__) --sample $(source.file) $(source.original) $call $next $(separate ? ["separate"] : [])`
         process = open(pipeline(cmd; stderr=devnull))
         lines = Channel{String}(Inf)
         reader = @async (foreach(l -> put!(lines, l), eachline(process)); close(lines))
-        waiting = 60.0
-        while true
+        # To start, a process loads the file and its packages. That says nothing about the method.
+        waiting = 600.0
+        while next <= last(ends)
             if timedwait(() -> isready(lines) || !isopen(lines), waiting; pollint=0.002) !== :ok
                 kill(process, Base.SIGKILL)
                 group = findfirst(>=(next), ends)
@@ -461,11 +610,13 @@ function samplepass(source, call, ends, flags; limit=1.0, patience=(3, 2, 2))
             line = take!(lines)
             waiting = limit
             i, ns, result = split(line, '\t'; limit=3)
-            i == "0" && continue
+            i == "0" && (waiting = 5limit; continue)
             i == "error" && fail(result)
             next = parse(Int, i) + 1
             results[next-1] = (result, parse(UInt64, ns))
         end
+        # Every answer is there, or the next one needs a new process.
+        kill(process, Base.SIGKILL)
         wait(reader)
     end
     results
@@ -473,14 +624,16 @@ end
 
 withoutnans(result) = replace(result, r"\bNaN(32)?:\d+" => "NaN")
 
-function sampled(source, call, types, timed)
+function sampled(source, call, types, timed, separate)
     groups = samples(types)
     inputs = reduce(vcat, groups)
     ends = cumsum(length.(groups))
     actual, clock = try
-        optimized = samplepass(source, call, ends, ``)
-        # An optimized loop can run in constant time. Bound Lean's loop by the unoptimized timing.
-        optimized, timed ? samplepass(source, call, ends, `-O0`) : optimized
+        optimized = samplepass(source, call, ends, ``; separate)
+        # An optimized loop can run in constant time. Bound Lean's loop by the unoptimized timing. Optimized code can also
+        # return another NaN: on x86, `x >= 0 ? sqrt(x) : NaN` becomes `sqrt(x)`, which gives a negative one.
+        again = timed || any(contains("NaN") ∘ first, values(optimized))
+        optimized, again ? samplepass(source, call, ends, `-O0`; separate) : optimized
     catch e
         e isa Failure || rethrow()
         return (; signature=call, samples=NamedTuple[], reason=e.message)
@@ -491,8 +644,8 @@ function sampled(source, call, types, timed)
         result, _ = actual[i]
         other, ns = clock[i]
         # The theorems do not distinguish NaNs either.
-        unoptimized = withoutnans(result) == withoutnans(other) ? nothing : other
-        ns <= 50LONGEST && push!(samples_out, (; arguments=[argument(x) for x in inputs[i]], result, unoptimized, nanoseconds=ns))
+        result, unoptimized = withoutnans(result) == withoutnans(other) ? (other, nothing) : (result, other)
+        ns <= 50LONGEST && push!(samples_out, (; arguments=[x isa ViewSample ? argument(x) : join(tokens(t, x), ",") for (t, x) in zip(types, inputs[i])], result, unoptimized, nanoseconds=ns))
     end
     (; signature=call, samples=samples_out, reason="")
 end
@@ -502,6 +655,10 @@ json(x::Integer) = string(x)
 json(::Nothing) = "null"
 json(xs::Union{AbstractVector, Tuple}) = "[" * join((json(x) for x in xs), ", ") * "]"
 json(x::NamedTuple) = "{" * join(("\"$k\": " * json(v) for (k, v) in pairs(x)), ", ") * "}"
+
+"""The most elements of an array that is exported as part of a global value. To prove what the session holds, Lean needs
+about 0.02 seconds for each. Of the numeric tables in Base, only two that print floating-point numbers are larger."""
+const LARGEST_MEMORY = 512
 
 """The most methods a call may reach."""
 const LARGEST_CLOSURE = 2000
@@ -610,6 +767,7 @@ function checkpackagesources(dir)
     is_tracked(f) = f in tracked_files || any(d -> in_dir(f, d), tracked_dirs)
     untracked = String[]
     for id in keys(Base.loaded_modules)
+        id == Base.PkgId(@__MODULE__) && continue
         origin = get(Base.pkgorigins, id, nothing)
         is_local = haskey(local_ids, id) ||
             (origin !== nothing && origin.path !== nothing &&
@@ -649,9 +807,9 @@ function methods_by_name()
 end
 
 """What Lean wrote about each method in the files `*\$extension` in `dir`: the method's signature, the
-lines, what reads the types in them, and the file."""
-function reports(dir, extension)
-    files = filter(endswith(extension), readdir(dir; join=true))
+lines, what reads the types in them, and the file. Only for the files that are `wanted`."""
+function reports(dir, extension, wanted=file -> true)
+    files = filter(file -> endswith(file, extension) && wanted(file), readdir(dir; join=true))
     isempty(files) && return []
     exported = TOML.parsefile(joinpath(dir, "names.toml"))
     reader = J2LTranslator.TypeReader(exported["names"], exported["symbols"], exported["modules"], Dict())
@@ -680,7 +838,7 @@ function toolarge(mi, world)
     size = length(J2LTranslator.inferred_closure((), Method[], (), world, LARGEST_CLOSURE; prune=true, wanted=(mi,)).work)
     size <= LARGEST_ADDITION && return nothing
     mi.def.module === Base && mi.def.name in (:print_to_string, :string, :show, :print, :sprint, :repr) ?
-        "it turns a value into text, which is not supported. In an error message, leave the value out" :
+        "it turns a value into text, which is only supported for the message of an error" :
         "it calls `$(mi.def.name)`, which reaches too much code to export"
 end
 
@@ -708,6 +866,7 @@ function translate(source, dir, modules)
     # Running constructors in a tracing child would warm Julia's dispatch cache
     # and hide conversions used by the sample itself.
     warnings = @async viewwarnings(source)
+    read_names(dir)
     chosen, refused = choose(source)
     world = Base.get_world_counter()
     imports, entries = Importable[], Type[]
@@ -715,6 +874,8 @@ function translate(source, dir, modules)
     timing = Dict{String, Bool}()
     likely = Dict{String, String}()
     extra = Core.MethodInstance[]
+    changing = String[]
+    helpers = Set{Type}()
     missing_bodies = wanted_bodies(joinpath(dir, "previous"), chosen, world)
     valuetypes = view_value_types()
     traces = asyncmap(chosen; ntasks=min(4, Sys.CPU_THREADS)) do c
@@ -726,11 +887,11 @@ function translate(source, dir, modules)
         end
     end
     for (c, observed) in zip(chosen, traces)
-        entry = Tuple{typeof(c.f), c.types...}
+        calls = concretecalls(c.f, c.types)
         try
             observed isa Exception && throw(observed)
             wanted = get(missing_bodies, signature(code(c.path), c.types), Core.MethodInstance[])
-            candidate = J2LTranslator.inferred_closure([entry], Method[], observed, world, LARGEST_CLOSURE; importing=true, valuetypes, prune=true, wanted)
+            candidate = J2LTranslator.inferred_closure(calls, Method[], observed, world, LARGEST_CLOSURE; importing=true, valuetypes, prune=true, wanted)
             loop = any(candidate.work) do mi
                 src = J2LTranslator.import_source(mi, world)
                 src !== nothing && any(enumerate(src.code)) do (i, st)
@@ -739,38 +900,47 @@ function translate(source, dir, modules)
             end
             append!(extra, wanted)
             candidate.suspect === nothing || (likely[signature(code(c.path), c.types)] = candidate.suspect)
-            timing[signature(code(c.path), c.types)] = loop && !any(t -> haskey(VIEWS, t), c.types)
+            timing[signature(code(c.path), c.types)] = loop && !c.linked
+            c.linked && any(changesobject, candidate.work) && push!(changing, signature(code(c.path), c.types))
+            c.linked && union!(helpers, helperresults(candidate.work))
             append!(seeds, intersect(observed, candidate.work))
         catch e
             push!(refused, Refusal(signature(code(c.path), c.types), "it reaches code that cannot be translated: $(first(split(sprint(showerror, e), '\n')))"))
             continue
         end
         push!(imports, c)
-        push!(entries, entry)
+        append!(entries, calls)
     end
     methods = NamedTuple[]
     layouts = NamedTuple[]
+    assumptions = String[]
     if !isempty(imports)
         closure = J2LTranslator.inferred_closure(entries, Method[], seeds, world, 10LARGEST_CLOSURE; valuetypes, prune=true, wanted=extra)
-        functions = String[]
+        functions, tags = String[], String[]
+        # The types of the results. Those of the arguments are known.
+        foreach(leantype, u for c in imports for u in Base.uniontypes(Base.infer_return_type(c.f, Tuple{c.types...})))
+        used = viewsfor(Iterators.flatten(((t for c in imports if c.linked for t in [c.types; c.result] if t !== nothing), helpers)))
         function recorded(e)
-            used = unique(t for c in imports for t in c.types if haskey(VIEWS, t))
-            append!(layouts, describe(e, VIEWS[t]) for t in used)
+            append!(layouts, describe(e, v, used, !isempty(changing)) for v in used)
+            append!(tags, J2LTranslator.jtype(e, t) for t in taggedtypes())
             ("functions", append!(functions, J2LTranslator.value(e, c.f) for c in imports), "Val")
         end
         target = J2LTranslator.Target(dir, modules, modules, false)
-        exported = J2LTranslator.export_world(target, J2LTranslator.session_methods(), closure, world, recorded)
+        # Lean writes the file `no_objects` if it cannot prove what the objects of the session are.
+        exported = J2LTranslator.export_world(target, J2LTranslator.session_methods(), closure, world, recorded;
+                                              objects=!isfile(joinpath(dir, "no_objects")), largest=LARGEST_MEMORY)
         parallel_types(target, exported.e.typedefs)
         J2LTranslator.emitfile(target, "Tables", ["Julia2Lean.Syntax"], ["def constantTables : List Nat := [$(join(constant_tables(exported.e), ", "))]"])
-        count = Dict{Vector{String}, Int}()
-        foreach(c -> count[c.path] = get(count, c.path, 0) + 1, chosen)
+        write_definitions(dir, modules, tags)
+        isempty(used) || write_views(dir, modules, used)
+        append!(assumptions, "the Lean type `$(typetext(v.type))`: $(assumption(v)). Laws say nothing about other objects"
+                for v in used if assumption(v) !== nothing)
+        names = Dict(zip(chosen, leannames(chosen)))
         for (c, f) in zip(imports, functions)
-            several = count[c.path] > 1
-            suffix = isempty(c.types) ? "NoArguments" : join((haskey(VIEWS, t) ? VIEWS[t].name : string(t) for t in c.types), "_")
-            argnames = argumentnames(c.method)
-            push!(methods, (; name=several ? [c.path; suffix] : c.path, call=code(c.path), f,
+            argnames = argumentnames(c.method, length(c.types))
+            push!(methods, (; name=names[c], call=code(c.path), f,
                 signature=signature(code(c.path), c.types), line=c.method.line,
-                unfixed=get(likely, signature(code(c.path), c.types), ""),
+                unfixed=get(likely, signature(code(c.path), c.types), ""), c.linked, result=something(leanresult(c), ""),
                 arguments=[(; name=n, type=leanarg(t)) for (n, t) in zip(argnames, c.types)]))
         end
     end
@@ -779,40 +949,73 @@ function translate(source, dir, modules)
             "modules" => [collect(string.(fullname(m))) for m in exported.e.modules]))
     end
     open(joinpath(dir, "sampling.toml"), "w") do io
-        TOML.print(io, timing)
+        TOML.print(io, Dict("timed" => timing, "separate" => changing))
     end
     open(joinpath(dir, "layouts.json"), "w") do io
         println(io, json(layouts))
     end
     open(joinpath(dir, "import.json"), "w") do io
-        println(io, json((; methods, warnings=fetch(warnings), refused=[(; signature=r.signature, reason=r.reason) for r in refused],
+        println(io, json((; methods, warnings=[fetch(warnings); namenotices(); assumptions], refused=[(; signature=r.signature, reason=r.reason) for r in refused],
             cores=min(Sys.CPU_THREADS, something(tryparse(Int, get(ENV, "LEAN_NUM_THREADS", "")), Sys.CPU_THREADS)),
             memory=Sys.total_memory() ÷ 2^30)))
     end
 end
 
-"""Write `samples.json`: for each method of `source` that may be imported, what Julia returned."""
+"""Write `samples.json`: for each method of `source` that may be imported, what Julia returned. Before that, write the
+samples of the first method to `Method1.json` as soon as they are there, and so on: the process that proves something
+about a method waits for its file."""
 function sampleall(source, dir)
+    # The world that Lean compiles meanwhile is needed first.
+    Sys.iswindows() || ccall(:nice, Cint, (Cint,), 10)
     chosen, _ = choose(source)
-    timing = TOML.parsefile(joinpath(dir, "sampling.toml"))
+    sampling = TOML.parsefile(joinpath(dir, "sampling.toml"))
+    timing = sampling["timed"]
     calls = [(signature(code(c.path), c.types), c.types) for c in chosen]
     filter!(p -> haskey(timing, first(p)), calls)
-    results = asyncmap(calls; ntasks=Sys.CPU_THREADS) do (call, types)
-        sampled(source, call, types, timing[call])
+    results = asyncmap(enumerate(calls); ntasks=Sys.CPU_THREADS) do (i, (call, types))
+        result = sampled(source, call, types, timing[call], call in sampling["separate"])
+        file = joinpath(dir, "Method$i.json")
+        write(file * ".new", json(result.samples))
+        mv(file * ".new", file; force=true)
+        result
     end
     open(joinpath(dir, "samples.json"), "w") do io
         println(io, json(results))
     end
 end
 
-"""Write `unfixed.json`: the methods whose proofs run code whose result Julia does not fix. The methods that
+"""Write `unfixed.json`: the methods whose proofs run code whose result Julia does not fix. Lean writes the file
+`proved` when it is done with all methods; until then, look at those that it has compiled, as long as its process
+`lean` runs. The methods that
 need a missing body which is too large go there too, without their file `*.missing`."""
-function checkall(source, dir)
+function checkall(source, dir, lean)
     chosen, _ = choose(source)
     world = Base.get_world_counter()
     valuetypes = view_value_types()
     unfixed = NamedTuple[]
     refuse(call, reason) = push!(unfixed, (; signature=call, reason))
+    checked = Set{String}()
+    function check((call, lines, reader, file))
+        push!(checked, file)
+        any(r -> r.signature == call, unfixed) && return
+        c = only(c for c in chosen if signature(code(c.path), c.types) == call)
+        reached = nothing
+        function closure()
+            if reached === nothing
+                observed = observed_instances(source, c, world)
+                reached = J2LTranslator.inferred_closure(concretecalls(c.f, c.types), Method[], observed, world, LARGEST_CLOSURE; importing=true, valuetypes, prune=true).work
+            end
+            reached
+        end
+        reason = J2LTranslator.executed_reason(lines, methods_by_name(), reader, closure, world)
+        reason === nothing || refuse(call, "it runs code that cannot be translated: $reason")
+    end
+    while !isfile(joinpath(dir, "proved"))
+        # Signal 0 only asks whether the process is there.
+        ccall(:uv_kill, Cint, (Cint, Cint), lean, 0) == 0 || fail("Lean has stopped")
+        foreach(check, reports(dir, ".executed", file -> !(file in checked) && isfile(chopsuffix(file, ".executed") * ".olean")))
+        sleep(0.1)
+    end
     for (call, lines, reader, file) in reports(dir, ".missing")
         bodies = Iterators.flatten(first(J2LTranslator.read_executed(line, methods_by_name(), reader, () -> Core.MethodInstance[])) for line in lines)
         reasons = filter!(!isnothing, [toolarge(mi, world) for mi in bodies])
@@ -820,20 +1023,7 @@ function checkall(source, dir)
         refuse(call, first(reasons))
         rm(file)
     end
-    for (call, lines, reader, _) in reports(dir, ".executed")
-        any(r -> r.signature == call, unfixed) && continue
-        c = only(c for c in chosen if signature(code(c.path), c.types) == call)
-        reached = nothing
-        function closure()
-            if reached === nothing
-                observed = observed_instances(source, c, world)
-                reached = J2LTranslator.inferred_closure([Tuple{typeof(c.f), c.types...}], Method[], observed, world, LARGEST_CLOSURE; importing=true, valuetypes, prune=true).work
-            end
-            reached
-        end
-        reason = J2LTranslator.executed_reason(lines, methods_by_name(), reader, closure, world)
-        reason === nothing || refuse(call, "it runs code that cannot be translated: $reason")
-    end
+    foreach(check, reports(dir, ".executed", !in(checked)))
     open(joinpath(dir, "unfixed.json"), "w") do io
         println(io, json(unfixed))
     end
@@ -852,13 +1042,14 @@ end
 
 function main(args)
     VERSION == v"1.13.3" || fail("`import_julia` needs Julia 1.13.3, and this is Julia $VERSION")
-    if (length(args) == 5 && args[1] == "--sample") || (length(args) == 4 && args[1] == "--trace")
+    if (length(args) in (5, 6) && args[1] == "--sample") || (length(args) == 4 && args[1] == "--trace")
         load(args[2], args[3])
         out = stdout
         redirect_stdout(devnull)
         call = Meta.parse(args[4])
         f, types... = Core.eval.(Ref(Main), [x isa Expr && x.head === :(::) ? x.args[1] : x for x in call.args])
         args[1] == "--trace" && return Base.invokelatest(tracecall, f, types)
+        SEPARATE[] = length(args) == 6
         try
             Base.invokelatest(runsamples, f, types, parse(Int, args[5]), out)
         catch e
@@ -870,31 +1061,44 @@ function main(args)
         out = stdout
         redirect_stdout(devnull)
         Base.invokelatest(compareobjects, out)
+    elseif length(args) == 4 && args[1] == "--observe"
+        load(args[2], args[3])
+        redirect_stdout(devnull)
+        Base.invokelatest(recordobjects, args[4])
     elseif length(args) == 4 && args[1] == "--samples"
         Base.invokelatest(sampleall, load(args[2], args[3]), args[4])
-    elseif length(args) == 4 && args[1] == "--check"
-        Base.invokelatest(checkall, load(args[2], args[3]), args[4])
+    elseif length(args) == 5 && args[1] == "--check"
+        Base.invokelatest(checkall, load(args[2], args[3]), args[4], parse(Cint, args[5]))
     elseif length(args) == 4 && args[1] == "--call"
         load(args[2], args[3])
-        result, doubt = redirect_stdout(devnull) do
+        # `Refute.lean` writes some arguments as calls such as `Main.J2LImport.treeinput(...)`.
+        Core.eval(Main, :(const J2LImport = $(@__MODULE__)))
+        result, doubts = redirect_stdout(devnull) do
             f, inputs... = Core.eval.(Ref(Main), Meta.parse(args[4]).args)
-            doubt = Base.invokelatest(doubtfulinput)
-            first(Base.invokelatest(outcome, f, inputs)), doubt
+            # Before the call, which can change its arguments. `doubtfulinput` is about the ones with a view.
+            doubts = Any[Base.invokelatest(doubtfulinput), [Base.invokelatest(unmade, x) for x in inputs if !any(y -> y === x, values(CALL_TREES))]...]
+            first(Base.invokelatest(outcome, f, inputs)), filter!(!isnothing, doubts)
         end
         println(result)
-        doubt === nothing || println(doubt)
+        foreach(println, unique!(doubts))
     elseif length(args) == 4
         Base.invokelatest(translate, load(args[1], args[2]), args[3], args[4])
-    else
+    elseif args != ["--compile"]
         fail("usage: import.jl FILE ORIGINAL DIR MODULE")
     end
 end
 
+"""Do what `args` say. An error in the user's file is a message without this script's stack trace."""
+function exitcode(args)
+    try
+        main(args)
+        0
+    catch e
+        println(stderr, explain(e))
+        1
+    end
 end
 
-try
-    J2LImport.main(ARGS)
-catch e
-    println(stderr, J2LImport.explain(e))
-    exit(1)
+include("precompile.jl")
+
 end

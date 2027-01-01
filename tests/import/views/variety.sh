@@ -182,6 +182,9 @@ example : first_or .nil 7 = 7 ∧ first_or (.cons 3 .nil) 7 = 3 := by decide
 example : head (.cons 3 .nil) = .ok 3 := rfl
 example : ∃ e, head .nil = .error e := ⟨_, rfl⟩
 example (x y : Int64) (l : L) : second (.cons x (.cons y l)) = y := rfl
+example (x : Int64) (l : L) : tail (.cons x l) = l ∧ tail .nil = .nil := ⟨rfl, rfl⟩
+example (x : Int64) (l : L) : bump (.cons x l) = (x + 1, .cons (x + 1) l) ∧ bump .nil = (0, .nil) := ⟨rfl, rfl⟩
+example : nth (.cons 5 (.cons 9 .nil)) 2 = .ok 9 ∧ ∃ e, nth (.cons 5 .nil) 2 = .error e := ⟨rfl, _, rfl⟩
 example : third (.cons 1 (.cons 2 (.cons 3 .nil))) = 3 ∧ third (.cons 1 .nil) = -1 := by decide
 example (x y : Int64) (l : L) : extended (.cons y l) x = x + y := rfl
 example (x n : Int64) (l : L) : len_loop.loop (.cons x l) n = len_loop.loop l (n + 1) := rfl
@@ -190,6 +193,7 @@ example : largest (.cons 5 (.cons 9 (.cons 7 .nil))) = 9 ∧ largest .nil = Int6
 example : last_value (.cons 5 (.cons 9 (.cons 7 .nil))) = 7 := by decide
 example : product (.cons 5 (.cons 9 .nil)) (.cons 2 .nil) = 10 := by decide
 example : last_of_copy (.cons 5 (.cons 9 .nil)) = 9 := by decide
+example : last_reversed (.cons 5 (.cons 9 .nil)) = 5 := by decide
 example (x y : Int64) (l : L) : even_length (.cons x (.cons y l)) = even_length l := rfl
 example (x : Int64) : fits (.beside (.dot x) .blank .blank) x = 1 := by
   simp [fits.eq, fits.any_wider.eq]
@@ -229,10 +233,6 @@ echo 'ok    parametric and nested types, three children, literals, loops, and fu
 refused back 'in a loop that cannot be described: .*not smaller'
 refused same_object 'identity'
 refused loose 'view leaves open'
-refused tail 'only numbers and Booleans'
-refused nth 'calls itself and can throw'
-refused last_reversed 'in a loop that cannot be described: it keeps an object'
-refused bump 'changes an object that existed before the call'
 for f in total_width.agrees last_of_copy.agrees mirrored_width.agrees heaviest.agrees product.agrees; do
   grep -Fq "'$f' depends on axioms: [propext, Classical.choice, Quot.sound]" "$log" || { echo "FAIL  axioms of $f"; exit 1; }
 done

@@ -91,6 +91,14 @@ theorem cttz_int {n : Nat} (b : BitVec n) : BitVec.ofInt n (Int.ofNat (countLowZ
     rw [countLowZeros_eq n b.toNat b.ctz.toNat hlt (BitVec.getLsbD_true_ctz_of_ne_zero h) (fun i hi => BitVec.getLsbD_false_of_lt_ctz hi)]
     simp
 
+theorem clz_toNat_le {n : Nat} (x : BitVec n) : x.clz.toNat ≤ n := by
+  have := BitVec.le_def.mp (BitVec.clz_le (x := x))
+  have h := Nat.lt_pow_self (a := 2) (n := n) (by omega)
+  simpa [Nat.mod_eq_of_lt h] using this
+theorem ctz_toNat_le {n : Nat} (x : BitVec n) : x.ctz.toNat ≤ n := by
+  rw [BitVec.ctz_eq_reverse_clz]; exact clz_toNat_le _
+theorem cpop_toNat_le {n : Nat} (x : BitVec n) : x.cpop.toNat ≤ n := BitVec.toNat_cpop_le x
+
 /-! The bytes of a number in reverse order. -/
 
 def swap16 (x : BitVec 16) : BitVec 16 := x.extractLsb' 0 8 ++ x.extractLsb' 8 8

@@ -482,6 +482,25 @@ A final result must also determine its numeric value. -/
 def observedReturn (v : Val) : Outcome :=
   if containsAddress v then .gap addressChoiceGap else .returned v
 
+/-- Is `v` a number, a `Bool`, a `Char`, a `String`, a `Symbol` or `nothing`? Base prints these with its own code. -/
+def isPlain (w : World) : Val → Bool
+  | .str _ | .sym _ => true
+  | .bits (.dt n []) _ _ => let k := w.wk
+    [k.int64, k.float64, k.bool, k.char, k.int8, k.int16, k.int32, k.int128, k.uint8, k.uint16, k.uint32, k.uint64, k.uint128,
+      k.float16, k.float32].contains n
+  | .struct_ (.dt n []) [] => n == w.wk.nothing
+  | _ => false
+
+/-- Does a call of the method `id` do nothing but turn plain values into a `String`? -/
+def turnsIntoText (w : World) (id : Nat) (args : List Val) : Bool :=
+  w.textMethods.contains id && args.all (isPlain w)
+
+/-- The answer of `cfg.text` for this call, if there is one. -/
+def chosenText (w : World) (cfg : Config) (id : Nat) (args : List Val) : Option Val :=
+  match cfg.text with
+  | none => none
+  | some text => if turnsIntoText w id args then some (.str (text id args)) else none
+
 /-- src/interpreter.c:eval_body, jl_fptr_interpret_call. Each call, return,
 statement and handler unwind is a machine step, with an explicit frame stack. -/
 def step (s : State) : State :=
@@ -558,9 +577,11 @@ def step (s : State) : State :=
         match inferredReturnType s.world s.heap args with
         | .ok v => { s with control := .returning v }
         | r => s.failure r
-      else match makeFrame s.world s.heap id f args params with
-        | .ok fr => { s with frames := fr::s.frames, control := .running }
-        | r => s.failure r
+      else match chosenText s.world s.config id args with
+        | some v => { s with control := .returning v }
+        | none => match makeFrame s.world s.heap id f args params with
+          | .ok fr => { s with frames := fr::s.frames, control := .running }
+          | r => s.failure r
     | r => s.failure r
   | .running => match s.frames with
     | [] => { s with control := .finished (.gap "empty execution frame stack") }

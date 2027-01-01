@@ -111,9 +111,21 @@ reject 'wrong number of child slots' 'children|slot'
 sed 's/constant = false/constant = true/' "$work/view" > TreeView.lean
 reject 'overlapping cases' 'overlap'
 cp "$work/view" TreeView.lean
-sed -i.bak '/^import TreeView/d' Functions.lean
-reject 'a missing view' 'julia_view .* for .*Node\{Float64, *2\}'
-sed -i.bak '1a import TreeView' Functions.lean
+cp Functions.lean "$work/functions"
+sed '/^import TreeView/d' "$work/functions" > Functions.lean
+cat >> Functions.lean <<'EOF'
+example (c c₁ : Bool) (v v₁ : Float) (f f₁ : UInt16) (o o₁ : UInt8) (l r : «Node{Float64, 2}») :
+    leftop (.degree2 c v f o (.degree1 c₁ v₁ f₁ o₁ l) r) = o₁ ∧ leftop (.degree1 c v f o l) = 0 := ⟨rfl, rfl⟩
+EOF
+warns 'without a view, the Lean type comes from the Julia type' 'Node\{Float64, 2\}.*describes only objects where `degree`'
+cat > trees.jl <<'EOF'
+struct Bag
+    inside::Dict{Int,Bag}
+end
+weight(b::Bag) = length(b.inside)
+EOF
+reject 'a type that holds itself in a dictionary' '`Bag` holds values of its own type in a `Dict\{Int64, Bag\}`, which is not supported'
+cp "$work/functions" Functions.lean
 head -3 "$work/trees" > trees.jl
 echo 'bump(t::Tree) = t.degree + UInt8(1)' >> trees.jl
 cat > "$work/saboteur" <<EOF

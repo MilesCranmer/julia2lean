@@ -35,7 +35,8 @@ end
 EOF
 file=$work/src/probe.jl
 ${JULIA:-julia +1.13.3} --project=../../../examples/packages --startup-file=no ../../../translator/import.jl --sample "$file" "$file" 'observe(Probe)' 1 > "$work/samples"
-awk '$3 != "ready" {
+awk -F '\t' '$3 != "ready" {
+         sub(/; argument .*/, "", $3)
          if ($3 !~ /^[0-9]+$/) { print; exit 1 }
          for (bit=1; bit<=128; bit*=2) seen[bit,int($3/bit)%2]=1
      }

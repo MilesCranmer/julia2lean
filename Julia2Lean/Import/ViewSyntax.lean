@@ -4,8 +4,9 @@ import Julia2Lean.Import.View
 # Declaring a view
 
 `julia_view` defines the inductive type before a Julia file has been translated. Julia then checks
-each line against its types (`translator/views.jl`), and `julia_layout` uses the field order and
-type numbers of one translated world to interpret the lines as a predicate on Julia values.
+each line against its types (`translator/views.jl`), or makes the view and its Lean type itself
+(`translator/linked.jl`). `julia_layout` uses the field order and type numbers of one translated world to
+interpret the lines as a predicate on Julia values.
 -/
 
 namespace J2L.Import
@@ -32,7 +33,6 @@ structure ViewSpec where
   module : Name
   /-- What `translator/views.jl` reads. -/
   toml : String
-  cases : Array ViewCase
   deriving Inhabited
 
 initialize viewSpecs : SimplePersistentEnvExtension ViewSpec (NameMap ViewSpec) ←
@@ -146,7 +146,9 @@ private def parseCase (view : Name) (stx : TSyntax ``viewCase) : CommandElabM (V
   let view ← simpleName id
   let type := (← getCurrNamespace) ++ view
   let mut cases : Array ViewCase := #[]
-  let mut toml := s!"[[views]]\nname = {(toJson type.toString).compress}\njulia = {(toJson julia.getString).compress}\n"
+  let module := (← getEnv).mainModule
+  let mut toml := s!"[[views]]\nname = {(toJson type.toString).compress}\njulia = {(toJson julia.getString).compress}\n\
+    module = {(toJson module.toString).compress}\n"
   for stx in cs do
     let (c, text) ← parseCase view stx
     if cases.any (·.name == c.name) then throwErrorAt stx "repeated constructor `{c.name}`"
@@ -157,7 +159,7 @@ private def parseCase (view : Name) (stx : TSyntax ``viewCase) : CommandElabM (V
   let ctors ← cases.mapM fun c => do
     let args ← c.args.mapM fun (x, t) => `(Lean.Parser.Term.bracketedBinderF| ($(mkIdent x) : $(mkIdent t)))
     `(Lean.Parser.Command.ctor| | $(mkIdent c.name):ident $[$args]*)
-  elabCommand (← `($[$doc:docComment]? inductive $id:ident where $[$ctors]* deriving Repr))
+  elabCommand (← `($[$doc:docComment]? inductive $id:ident where $[$ctors]* deriving DecidableEq, Repr, Inhabited))
   -- Declare the short names once, alongside the inductive type. Lean resolves the
   -- layout at the use site, where two imports must not silently pick one world.
   let atId := mkIdent (view ++ `At)
@@ -184,8 +186,7 @@ private def parseCase (view : Name) (stx : TSyntax ``viewCase) : CommandElabM (V
       ∃ h v, $atId h v $t $l := by
     obtain ⟨h, v, p, _⟩ := $tidy $t $l
     exact ⟨h, v, p⟩))
-  let module := (← getEnv).mainModule
-  modifyEnv (viewSpecs.addEntry · { type, module, toml, cases })
+  modifyEnv (viewSpecs.addEntry · { type, module, toml })
 
 /-! ## The predicate in one world -/
 
@@ -202,10 +203,18 @@ inductive Stored where
   | anything
   /-- Any value, or none yet: a field of an object can be uninitialized. -/
   | field
+  /-- A field of an object that is not set. -/
+  | unset
+  /-- A constant of a primitive type that is not one of Lean's numbers, such as an `@enum` value. -/
+  | constant (type : String) (width : Nat) (value : Int)
+  /-- A value of such a type whose bits are an argument. -/
+  | bits (type : String) (width : Nat) (name : String)
   /-- A reference to any object. -/
   | reference
   /-- An immutable value. If `unset`, more fields can follow or not, as far as it was initialized. -/
   | struct (type : String) (fields : Array Stored) (unset : Bool)
+  /-- A tuple whose type depends on its values. An empty type is that of the value. -/
+  | tuple (types : Array String) (fields : Array Stored)
   | object (type : String) (fields : Array Stored)
   deriving Inhabited
 
@@ -217,6 +226,12 @@ private partial def Stored.read (j : Json) : Except String Stored := do
   | "argument" => return .argument (← str "name")
   | "self" => return .self
   | "field" => return .field
+  | "unset" => return .unset
+  | "constant" =>
+    let text ← str "value"
+    let some value := text.toInt? | throw s!"not a number: {text}"
+    return .constant (← str "type") (← j.getObjValAs? Nat "width") value
+  | "bits" => return .bits (← str "type") (← j.getObjValAs? Nat "width") (← str "name")
   | "reference" => return .reference
   | "any" =>
     let type ← str "type"
@@ -229,18 +244,55 @@ private partial def Stored.read (j : Json) : Except String Stored := do
       | _ => match text.toInt? with | some n => pure n | none => throw s!"not a number: {text}"
     return .number (← str "type").toName value
   | "struct" => return .struct (← str "type") (← fields) (← j.getObjValAs? Bool "unset")
+  | "tuple" => return .tuple (← j.getObjValAs? (Array String) "types") (← fields)
   | "object" => return .object (← str "type") (← fields)
   | kind => throw s!"unknown kind of value: {kind}"
 
 private structure LayoutCase where
-  name : String
+  /-- The Lean constructor. -/
+  constructor : String
+  /-- The names and the Lean types of its arguments. -/
+  args : Array (Array String)
   value : Json
   deriving FromJson
 
-private structure Layout where
+private structure LayoutInto where
   name : String
+  /-- The Lean function that takes a value of this view to the same one of that view. -/
+  map : String
+  deriving FromJson
+
+private structure Layout where
+  /-- The Lean type. -/
+  name : String
+  /-- What the translator calls the view. -/
+  key : String
+  /-- The name of the predicate's namespace in the generated module. Empty: next to the type. -/
+  root : Array String
+  /-- The views that have all values of this one. -/
+  into : Array LayoutInto
+  /-- Does a value have mutable objects? -/
+  objects : Bool
+  /-- Does a method of the import change objects? Then `At.Owns` says which ones belong to a value. -/
+  owns : Bool
   cases : Array LayoutCase
   deriving FromJson
+
+/-- An argument of a constructor: a number, or a value with a view. -/
+private structure Argument where
+  name : Name
+  type : Expr
+  view : Option View
+
+/-- Lean code that the translator wrote. -/
+private def termOf (text : String) : CommandElabM Term := do
+  match Parser.runParserCategory (← getEnv) `term text with
+  | .ok stx => return ⟨stx⟩
+  | .error e => throwError "invalid Lean term `{text}`: {e}"
+
+private def typeOf (text : String) : CommandElabM Expr := do
+  let stx ← termOf text
+  liftTermElabM do instantiateMVars (← Term.elabType stx)
 
 private def layoutType (world : Ident) (s : String) : CommandElabM Ident := do
   -- `jtype` emits a reference to a declaration in the generated world.
@@ -257,8 +309,27 @@ private structure Parts where
   /-- Further facts, with their proofs. -/
   facts : Array (Term × Term) := #[]
 
+/-- The Julia type of a value, if the constructor fixes it. A value with a view has the type that `juliaType` says. -/
+private partial def storedType? (world : Ident) (args : Array Argument) : Stored → CommandElabM (Option Term)
+  | .nothing => return some (← `(Val.tag (nothingVal $world)))
+  | .number t _ | .any t => return some (← `(Val.tag (JuliaPrim.val $world (default : $(mkIdent t)))))
+  | .argument x => do
+    let some { name := x, type, view } := args.find? (·.name == Name.mkSimple x) | throwError "missing argument `{x}`"
+    let some view := view | return some (← `(Val.tag (JuliaPrim.val $world (default : $(mkIdent type.getAppFn.constName!)))))
+    let name := view.at_.getPrefix ++ `juliaType
+    unless (← getEnv).contains name do return none
+    return some (← `($(mkIdent (`_root_ ++ name)) $(localId "x" x)))
+  | .constant t .. | .bits t .. | .struct t .. | .object t _ => return some (← layoutType world t)
+  | .tuple types fields => do
+    let mut tags : Array Term := #[]
+    for t in types, f in fields do
+      let some t ← if t.isEmpty then storedType? world args f else some <$> (layoutType world t : CommandElabM Term) | return none
+      tags := tags.push (← `(TParam.ty $t))
+    return some (← `(JType.dt (WellKnown.tuple (World.wk $world)) [$tags,*]))
+  | _ => return none
+
 /-- The interpreter's value for `v`. Children are the variables `v_x`. -/
-private partial def storedTerm (world : Ident) (c : ViewCase) (view : Name) (object last : Ident) :
+private partial def storedTerm (world : Ident) (args : Array Argument) (object last : Ident) :
     Stored → StateT Parts CommandElabM Term
   | .nothing => `(nothingVal $world)
   | .self => `(Val.obj $object)
@@ -268,8 +339,9 @@ private partial def storedTerm (world : Ident) (c : ViewCase) (view : Name) (obj
     let k : Term := quote n.natAbs
     if n < 0 then `(JuliaPrim.val $world (-$k : $(mkIdent t))) else `(JuliaPrim.val $world ($k : $(mkIdent t)))
   | .argument x => do
-    let some (x, t) := c.args.find? (·.1.toString == x) | throwError "missing argument `{x}`"
-    if t == view then return localId "v" x
+    let some { name := x, type, view } := args.find? (·.name == Name.mkSimple x) | throwError "missing argument `{x}`"
+    if view.isSome then return localId "v" x
+    let .const t _ := type | throwError "`{type}` has no view"
     let arg := localId "x" x
     unless t == ``Float || t == ``Float32 do return ← `(JuliaPrim.val $world $arg)
     let bits := localId "bits" x
@@ -285,12 +357,23 @@ private partial def storedTerm (world : Ident) (c : ViewCase) (view : Name) (obj
     let x ← fresh "x" (mkIdent t) (← if t == ``Bool then `(true) else `(0))
     `(JuliaPrim.val $world $x)
   | .anything => return ← fresh "u" (mkIdent ``Val) (← `(nothingVal $world))
-  | .field => throwError "a field outside an object"
+  | .field | .unset => throwError "a field outside an object"
+  | .constant t width n => do
+    let k : Term := quote n.natAbs
+    let value ← if n < 0 then `(BitVec.ofInt $(quote width) (-$k)) else `(BitVec.ofNat $(quote width) $k)
+    `(Val.bits $(← layoutType world t) $(quote width) $value)
+  | .bits t width x => do
+    let some { name := x, .. } := args.find? (·.name == Name.mkSimple x) | throwError "missing argument `{x}`"
+    `(Val.bits $(← layoutType world t) $(quote width) ($(localId "x" x)).toBitVec)
   | .reference => do `(Val.obj $(← fresh "a" (mkIdent ``Nat) (← `(Array.size $last))))
   | .struct t fields unset => do
-    let fields ← fields.mapM (storedTerm world c view object last)
+    let fields ← fields.mapM (storedTerm world args object last)
     let more : Term ← if unset then fresh "more" (← `(List Val)) (← `([])) else `([])
     `(Val.struct_ $(← layoutType world t) $(← fields.foldrM (fun x xs => `($x :: $xs)) more))
+  | .tuple types fields => do
+    let some t ← storedType? world args (.tuple types fields) | throwError "a tuple of values without a type"
+    let fields ← fields.mapM (storedTerm world args object last)
+    `(Val.struct_ $t [$fields,*])
   | .object .. => throwError "an object inside a value"
 where
   width (t : Name) : Term := if t == ``Float then Syntax.mkApp (mkIdent ``BitVec) #[quote 64] else Syntax.mkApp (mkIdent ``BitVec) #[quote 32]
@@ -303,45 +386,66 @@ where
     return x
 
 /-- Generate the predicate and its witness together. Make the children from left to right, then
-the value itself. Each step preserves everything already allocated. -/
-private def defineLayout (spec : ViewSpec) (world : Ident) (layout : Layout) : CommandElabM Unit := do
-  -- The generated file opens other namespaces, which can also have these names.
-  let view := mkIdent (`_root_ ++ spec.type)
-  let viewName := Name.mkSimple spec.type.getString!
-  let root := world.getId.getPrefix ++ spec.type
-  let atId := mkIdent (root ++ `At)
-  let size := mkIdent (root ++ `heapSize)
-  let alloc := mkIdent (root ++ `allocate)
-  let tidy := mkIdent (root ++ `exists_tidy)
-  let existsId := mkIdent (root ++ `exists)
-  let mono := mkIdent (root ++ `At.mono)
-  let model := mkIdent (root ++ `At.layout)
+the value itself. Each step preserves everything already allocated. A child is a value with a view: this one
+(`self`), or one that has its layout already. `short` says that `julia_view` declared short names for the predicate. -/
+private def defineLayout (world : Ident) (layout : Layout) (short : Bool) : CommandElabM Unit := do
+  let view ← termOf layout.name
+  let type ← typeOf layout.name
+  let .const typeName _ := type.getAppFn | throwError "`{type}` is not an inductive type"
+  let root := if layout.root.isEmpty then typeName else layout.root.foldl .str world.getId.getPrefix
+  let names := (`_root_ ++ root)
+  let atId := mkIdent (names ++ `At)
+  let size := mkIdent (names ++ `heapSize)
+  let alloc := mkIdent (names ++ `allocate)
+  let tidy := mkIdent (names ++ `exists_tidy)
+  let existsId := mkIdent (names ++ `exists)
+  let mono := mkIdent (names ++ `At.mono)
+  let model := mkIdent (names ++ `At.layout)
   let h := mkIdent `h
   let a := mkIdent `a
   let v := mkIdent `v
   let t := mkIdent `t
+  let own : View := { type, at_ := root ++ `At }
+  let cases ← layout.cases.mapM fun c => do
+    let value ← match Stored.read c.value with | .ok v => pure v | .error e => throwError e
+    let ctor : Ident ← match ← termOf c.constructor with
+      | `($x:ident) => pure x
+      | _ => throwError "`{c.constructor}` is not a constructor"
+    let args ← c.args.mapM fun arg => do
+      let #[name, text] := arg | throwError "an argument needs a name and a type"
+      let argType ← typeOf text
+      let view ← if argType == type then pure (some own) else liftTermElabM (viewOf? argType)
+      return { name := Name.mkSimple name, type := argType, view : Argument }
+    return (value, ctor, args, args.map fun arg => localId "x" arg.name)
+  -- The type of a tuple can depend on the values in it.
+  let types ← cases.mapM fun (value, ctor, args, xs) => do
+    (← storedType? world args value).mapM fun t => `(Parser.Term.matchAltExpr| | $ctor:ident $xs* => $t)
+  if let some types := types.mapM id then
+    elabCommand (← `(noncomputable def $(mkIdent (names ++ `juliaType)):ident ($t:ident : $view) : JType := match $t:ident with $types:matchAlt*))
   let mut alts := #[]
   let mut sizes := #[]
   let mut minors := #[]
-  for c in spec.cases do
-    let some value := (layout.cases.find? (·.name == c.name.toString)).map (·.value) | throwError "no layout for `{c.name}`"
-    let value ← match Stored.read value with | .ok v => pure v | .error e => throwError e
-    let ctor := mkIdent (`_root_ ++ spec.type ++ c.name)
-    let xs := c.args.map fun (x, _) => localId "x" x
-    let children := c.args.filterMap fun (x, t) => if t == viewName then some x else none
-    let ihs := children.map (localId "ih")
+  for (value, ctor, args, xs) in cases do
+    let children := args.filterMap fun arg => arg.view.map (arg.name, ·)
+    let isSelf (w : View) : Bool := w.at_ == own.at_
+    -- What another view's layout defined has its names next to its predicate.
+    let of (w : View) (n : Name) : Ident := mkIdent (`_root_ ++ w.at_.getPrefix ++ n)
+    -- Inside its own definition, Lean knows a name only without `_root_`.
+    let inside (w : View) (n : Name) : Ident := if isSelf w then mkIdent (root ++ n) else of w n
+    let ihs := children.filterMap fun (x, w) => if isSelf w then some (localId "ih" x) else none
     let mut steps := #[]
     let mut last := h
     let mut equations := #[size, mkIdent ``Nat.add_zero, mkIdent ``Nat.add_assoc, mkIdent ``Array.size_push]
-    for x in children do
+    for (x, w) in children do
       let next := localId "h" x
       let sz := localId "size" x
-      steps := steps.push (← `(tactic| obtain ⟨$next, $(localId "v" x), $(localId "g" x), $sz, $(localId "p" x)⟩ := $(localId "ih" x) $last))
+      let made ← if isSelf w then `($(localId "ih" x) $last) else `($(of w `allocate) $(localId "x" x) $last)
+      steps := steps.push (← `(tactic| obtain ⟨$next, $(localId "v" x), $(localId "g" x), $sz, $(localId "p" x)⟩ := $made))
       equations := equations.push sz
       last := next
     let mut parts : Parts := {}
     -- Children first: the names of everything else count from there.
-    for x in children do
+    for (x, _) in children do
       parts := { parts with vars := parts.vars.push (localId "v" x, mkIdent ``Val, localId "v" x) }
     -- The value, and for an object what is at its address.
     let mut form : Array (Term × Term) := #[]
@@ -355,28 +459,30 @@ private def defineLayout (spec : ViewSpec) (world : Ident) (layout : Layout) : C
           let u := mkIdent (Name.mkSimple s!"u{parts.vars.size}")
           parts := { parts with vars := parts.vars.push (u, ← `(Option Val), ← `(none)) }
           out := out.push u
+        else if f matches .unset then
+          out := out.push (← `(none))
         else
-          let (x, parts') ← (storedTerm world c viewName a last f).run parts
+          let (x, parts') ← (storedTerm world args a last f).run parts
           parts := parts'
           out := out.push (← `(some $x))
       let o ← `(({ ty := $(← layoutType world ty), fields := #[$out,*] } : HeapObject))
       object := some o
       form := #[(← `($v = Val.obj $a), ← `(rfl)), (← `($h[$a]? = some $o), ← `(Array.getElem?_push_size))]
     | value =>
-      let (x, parts') ← (storedTerm world c viewName a last value).run parts
+      let (x, parts') ← (storedTerm world args a last value).run parts
       parts := parts'
       form := #[(← `($v = $x), ← `(rfl))]
     let grown0 := mkIdent `grown
     let mut count ← if object.isSome then `(1) else `(0)
     let mut grown : Term := grown0
     let mut facts : Array (Term × Term) := #[]
-    for x in children.reverse do
+    for (x, w) in children.reverse do
       let arg := localId "x" x
       let val := localId "v" x
-      let preserved ← `($mono _ _ (Heap.Grown.kept $grown) $val $arg $(localId "p" x))
-      facts := facts.push (← `($atId $h $val $arg), preserved)
+      let preserved ← `($(of w `At.mono) _ _ (Heap.Grown.kept $grown) $val $arg $(localId "p" x))
+      facts := facts.push (← `($(inside w `At) $h $val $arg), preserved)
       grown ← `(Heap.Grown.trans $(localId "g" x) $grown)
-      count ← `($size $arg + $count)
+      count ← `($(inside w `heapSize) $arg + $count)
     sizes := sizes.push (← `(Parser.Term.matchAltExpr| | $ctor:ident $xs* => $count))
     let claims := form ++ facts.reverse ++ parts.facts
     let mut (pred, witness) := claims.back!
@@ -401,40 +507,60 @@ private def defineLayout (spec : ViewSpec) (world : Ident) (layout : Layout) : C
       simp only [$lemmas,*]))
   elabCommand (← `(def $atId:ident ($h:ident : Heap) ($v:ident : Val) ($t:ident : $view) : Prop :=
     match $t:ident with $alts:matchAlt*))
-  liftTermElabM (registerView { type := spec.type, at_ := atId.getId })
+  liftTermElabM (registerView { own with key := layout.key, hasObjects := layout.objects })
+  if layout.owns then
+    let some registered := (juliaViews.getState (← getEnv))[type]? | throwError "no view for `{type}`"
+    liftTermElabM (defineOwns registered)
   elabCommand (← `(def $size:ident ($t:ident : $view) : Nat := match $t:ident with $sizes:matchAlt*))
   let motive ← `(fun (t : $view) => ∀ h : Heap, ∃ h' v, Heap.Grown $world h h' ∧
     Array.size h' = Array.size h + $size t ∧ $atId h' v t)
   elabCommand (← `(theorem $alloc:ident ($t:ident : $view) : $motive $t :=
-    $(mkIdent (spec.type ++ `rec)) (motive := $motive) $minors* $t))
+    $(mkIdent (`_root_ ++ typeName ++ `rec)) (motive := $motive) $minors* $t))
   elabCommand (← `(theorem $tidy:ident ($t:ident : $view) :
       ∃ h v, $atId h v $t ∧ Heap.Tidy $world h ∧ Array.size h = $size $t := by
     obtain ⟨h, v, g, s, p⟩ := $alloc $t #[]
     exact ⟨h, v, p, g.tidy (by intro i o m hi; simp at hi), by simpa using s⟩))
+  for i in layout.into do
+    let views := juliaViews.getState (← getEnv)
+    let some target := views[← typeOf i.name]? | throwError "no layout for `{i.name}`"
+    let function : Ident ← match ← termOf i.map with
+      | `($x:ident) => pure x
+      | _ => throwError "`{i.map}` is not a function"
+    let thm := root ++ `At ++ Name.mkSimple s!"into{target.type.getAppFn.constName!.getString!}"
+    elabCommand (← `(theorem $(mkIdent (`_root_ ++ thm)):ident ($h:ident : Heap) ($v:ident : Val) ($t:ident : $view) (p : $atId $h $v $t) :
+        $(mkIdent (`_root_ ++ target.at_)) $h $v ($function $t) := by cases $t:ident; exact p))
+    let function ← liftTermElabM (realizeGlobalConstNoOverload function)
+    modifyEnv (juliaEmbeddings.addEntry · { source := own.at_, target := target.at_, function, theorem_ := thm })
+  unless short do
+    elabCommand (← `(theorem $existsId:ident ($t:ident : $view) : ∃ h v, $atId h v $t := by
+      obtain ⟨h, v, p, _⟩ := $tidy $t
+      exact ⟨h, v, p⟩))
+    return
   elabCommand (← `(noncomputable def $model:ident : View.Layout $view :=
     ⟨$world, $atId, $size, $mono, $tidy⟩))
   elabCommand (← `(theorem $existsId:ident ($t:ident : $view) : ∃ h v, $atId h v $t :=
-    $(mkCIdent (spec.type ++ `exists)) $t $model))
+    $(mkCIdent (typeName ++ `exists)) $t $model))
   -- A hypothesis from an agreement theorem uses the concrete predicate. Let
   -- `At.mono` infer its layout just as it does for a hypothesis written with `At`.
-  elabCommand (← `(unif_hint $(mkIdent (root ++ `At.inferLayout)):ident
+  elabCommand (← `(unif_hint $(mkIdent (names ++ `At.inferLayout)):ident
       (l : View.Layout $view) (h : Heap) (v : Val) (t : $view) where
     l =?= $model
     ⊢ l.predicate h v t =?= $atId h v t))
-  modifyEnv (addAlias · (spec.type ++ `At.layout) model.getId)
+  modifyEnv (addAlias · (typeName ++ `At.layout) (root ++ `At.layout))
 
-syntax (name := juliaLayout) "julia_layout " ident ident str : command
+/-- `julia_layout "T" world "layouts.json"` says what the values of the Lean type `T` are in `world`. -/
+syntax (name := juliaLayout) "julia_layout " str ident str : command
 
 @[command_elab juliaLayout] def elabJuliaLayout : CommandElab := fun stx => do
-  let `(julia_layout $id:ident $world:ident $file:str) := stx | throwUnsupportedSyntax
-  let type ← liftTermElabM (realizeGlobalConstNoOverload id)
-  let some spec := (viewSpecs.getState (← getEnv)).find? type | throwErrorAt id "no julia_view for `{type}`"
+  let `(julia_layout $name:str $world:ident $file:str) := stx | throwUnsupportedSyntax
   let folder := (System.FilePath.mk (← getFileName)).parent.getD "."
   let data ← IO.FS.readFile (folder / file.getString)
   let .ok (layouts : Array Layout) := Json.parse data >>= fromJson? | throwErrorAt file "invalid Julia layouts"
-  let #[layout] := layouts.filter (·.name == type.toString) | throwErrorAt file "expected one layout for `{type}`"
+  let #[layout] := layouts.filter (·.name == name.getString) | throwErrorAt file "expected one layout for `{name.getString}`"
   let world ← liftTermElabM (realizeGlobalConstNoOverload world)
-  defineLayout spec (mkIdent world) layout
+  let specs := viewSpecs.getState (← getEnv)
+  let short := (← typeOf layout.name).constName?.any specs.contains
+  defineLayout (mkIdent world) layout short
 
 end ViewSyntax
 end J2L.Import

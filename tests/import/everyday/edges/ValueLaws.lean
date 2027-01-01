@@ -24,13 +24,18 @@ example (x : Int64) : runs_newer x = 2 := rfl
 /-! The agreement theorems name the Julia value. -/
 
 open J2L in
-example (w : World) (s : String) (v : Val) : JuliaReturn.represents w s v = (v = stringVal s) := rfl
+example (w : World) (s : String) (v : Val) : JuliaType.represents w #[] s v = (v = stringVal s) := rfl
 example : union_below 987654321 = true ∧ invokes 987654321 = 1 ∧ names_type 987654321 = true ∧ same_object 987654321 = true := by decide
 example (x : Int64) : redefined x = x + 2 := rfl
 example : ring 5 = .ok 10 ∧ ring 0 = .ok 40 ∧ ring (-1) = .ok 30 := by decide
 #check @parity.agrees
 #check @sum_and_difference.agrees
 #check @forget.agrees
+example (x : Int64) (h : 0 < x) : or_nothing x = .some x := by simp [or_nothing, h]
+example : or_nothing (-3) = .nothing := by decide
+#print axioms or_nothing.agrees
+example (x : Int64) : (right_nested x).2 = (x, x) := rfl
+#print axioms right_nested.agrees
 #print axioms parity.agrees
 #print axioms labelled.agrees
 #print axioms half_and_sign.agrees

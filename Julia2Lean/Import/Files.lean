@@ -285,34 +285,39 @@ structure Job where
   name : Name
   needs : Array Name
   start : IO Running
+  /-- The seconds it may take, if not those of all jobs. -/
+  limit : Option Nat := none
 
 /-- Run `jobs`, at most `atOnce` at a time and each for at most `seconds`. `none` in the
 result means that a job was stopped. A failed job does not stop the others, except the ones
-that need it, which are left out. -/
-partial def runJobs (jobs : Array Job) (atOnce seconds : Nat) (cancelled : IO Bool) : IO (NameMap (Option Finished)) := do
-  let rec loop (waiting : Array Job) (running : Array (Name × Running)) (done : NameMap (Option Finished)) := do
+that need it, which are left out. The clock of a job stands still while it `idles`. -/
+partial def runJobs (jobs : Array Job) (atOnce seconds : Nat) (cancelled : IO Bool)
+    (idles : Name → IO Bool := fun _ => pure false) : IO (NameMap (Option Finished)) := do
+  let rec loop (waiting : Array Job) (running : Array (Job × Running)) (done : NameMap (Option Finished)) (last : Nat) := do
     if ← cancelled then
       for (_, r) in running do r.kill
       throw <| IO.userError "interrupted"
     let mut still := #[]
     let mut done := done
-    for (name, r) in running do
-      if let some f ← r.finished? then done := done.insert name (some f)
-      else if (← IO.monoMsNow) - r.started > 1000 * seconds then
+    let now ← IO.monoMsNow
+    for (job, r) in running do
+      let r := if ← idles job.name then { r with started := r.started + (now - last) } else r
+      if let some f ← r.finished? then done := done.insert job.name (some f)
+      else if now - r.started > 1000 * job.limit.getD seconds then
         r.kill
-        done := done.insert name none
-      else still := still.push (name, r)
+        done := done.insert job.name none
+      else still := still.push (job, r)
     let succeeded (n : Name) : Bool := match done.find? n with
       | some (some f) => f.exitCode == 0
       | _ => false
     let mut later := #[]
     for job in waiting do
-      if still.size < atOnce && job.needs.all succeeded then still := still.push (job.name, ← job.start)
+      if still.size < atOnce && job.needs.all succeeded then still := still.push (job, ← job.start)
       else if job.needs.all fun n => !done.contains n || succeeded n then later := later.push job
     if still.isEmpty && (later.isEmpty || later.size == waiting.size) then return done
     IO.sleep 10
-    loop later still done
-  loop jobs #[] {}
+    loop later still done now
+  loop jobs #[] {} (← IO.monoMsNow)
 
 /-- Hash of the files at `paths`, in this order. -/
 def hashFiles (paths : Array FilePath) (seed : UInt64) : IO UInt64 :=

@@ -20,7 +20,7 @@ function known_types(e)
                       "add_ptr", "sub_ptr", "invoke: argument type error", "Expr"])
         sym(e, s)
     end
-    jtype(e, Core.ConcurrencyViolationError)
+    foreach(t -> jtype(e, t), (Core.ConcurrencyViolationError, OutOfMemoryError))
     # `Expr.args` is a `Vector{Any}`: the runtime allocates it and its memory.
     foreach(t -> jtype(e, t), (Expr, Vector{Any}, Memory{Any}, MemoryRef{Any}))
     roles = [
@@ -303,12 +303,13 @@ end
 """Write the Lean files of the world that `closure` (`inferred_closure`) needs, with `world`
 defined in `World.lean`. `recorded(e)` gives one more list to define there, exported with the
 session's mutable objects as they were before it ran: its name, its terms and their type."""
-function export_world(target, allmethods, closure, world, recorded)
+function export_world(target, allmethods, closure, world, recorded; objects=true, largest=typemax(Int))
     (; bodies, work, queries) = closure
     worlds = entry_worlds()
     unbucketed = [m for m in allmethods if isempty(method_buckets(m))]
     isempty(unbucketed) || error("methods outside every dispatch bucket would never be dispatched: $(first(unbucketed, 5))")
     e = Exporter()
+    e.objects, e.largest = objects, largest
     wk = known_types(e)
     builtins = builtin_types(e)
     for mi in work
@@ -452,6 +453,8 @@ function export_world(target, allmethods, closure, world, recorded)
     first_types = sortperm(e.datatypes; by=!in(e.stored))
     datatypeterms = datatypeterms[first_types]
     typeimports = emitchunks(target, "Types", e.typedefs; size=target.compiled ? 150 : length(e.typedefs))
+    # To start Lean for a file takes as long as to read a hundred definitions that need no compiled code.
+    larger = target.compiled ? 1 : 4
     bodylines = String[]
     for (i, m) in enumerate(selected)
         haskey(bodyterms, m) && push!(bodylines, "def body$(i-1) : CodeInfo := " * bodyterms[m])
@@ -459,23 +462,23 @@ function export_world(target, allmethods, closure, world, recorded)
             push!(bodylines, "def staged$(i-1)_$k : CodeInfo := " * term)
         end
     end
-    bodyimports = emitchunks(target, "Bodies", bodylines; imports=typeimports, size=10, chain=false)
-    methodimports = emitchunks(target, "Methods", methodterms; imports=bodyimports, size=75, chain=false)
+    bodyimports = emitchunks(target, "Bodies", bodylines; imports=typeimports, size=10larger, chain=false)
+    methodimports = emitchunks(target, "Methods", methodterms; imports=bodyimports, size=75larger, chain=false)
     imports = copy(methodimports)
     declarations = String[]
     tries = (("names", nameterms, "TypeNameDef"), ("globals", globalterms, "GlobalDef"), ("methods", ["method$i" for i in 0:length(selected)-1], "MethodDef"), ("symbols", [leanstr(s) for s in e.symbols], "String"), ("symbolObjectIds", [string(UInt64(objectid(s))) for s in e.symbols], "Nat"), ("modules", [leanstr(m) for m in e.modules], "String"))
     for (prefix, terms, ty) in tries
-        root, paths = emittrie(target, prefix, [(i-1, t) for (i, t) in enumerate(terms)], ty, prefix == "methods" ? methodimports : typeimports)
+        root, paths = emittrie(target, prefix, [(i-1, t) for (i, t) in enumerate(terms)], ty, prefix == "methods" ? methodimports : typeimports; size=100larger)
         append!(imports, paths)
         push!(declarations, "def exported$(uppercasefirst(prefix)) : IdMap $ty := $root")
     end
-    root, paths = emittrie(target, "table", tableentries, "(List Nat)", typeimports; size=50)
+    root, paths = emittrie(target, "table", tableentries, "(List Nat)", typeimports; size=50larger)
     append!(imports, paths)
     push!(declarations, "def exportedTable : IdMap (List Nat) := $root")
     lists = (("builtins", builtins, "(Builtin × JType)", 25, "exportedBuiltins"), ("datatypes", datatypeterms, "(JType × DataTypeInfo)", 50, "exportedDataTypes"), ("heap", e.heapdefs, "HeapDef", 25, "exportedHeap"), ("returntypes", returnterms, "(JType × JType)", 50, "exportedReturnTypes"), (listname, listterms, listtype, REPLAY_PART, listname))
     for (prefix, terms, ty, size, name) in lists
         if !target.compiled || prefix == "datatypes"
-            term, paths = emitlist(target, prefix, terms, ty, typeimports; size=size)
+            term, paths = emitlist(target, prefix, terms, ty, typeimports; size=size * larger)
             append!(imports, paths)
             push!(declarations, "def $name : List $ty := $term")
             continue
@@ -489,7 +492,7 @@ function export_world(target, allmethods, closure, world, recorded)
     returnmethod = get(ids, which(Base._return_type, Tuple{Any, DataType}), nothing)
     have_fma_32 = boolean(Core.Intrinsics.have_fma(Float32))
     have_fma_64 = boolean(Core.Intrinsics.have_fma(Float64))
-    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), haveFma := some ($have_fma_32, $have_fma_64), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), returnTypes := exportedReturnTypes }")
+    push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), haveFma := some ($have_fma_32, $have_fma_64), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), textMethods := $(list(sort!([ids[m] for m in textmethods() if haskey(ids, m)]))), returnTypes := exportedReturnTypes }")
     emitfile(target, "World", unique(imports), declarations)
     (; e, info, generated, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
      nbodyterms=length(bodyterms), nbuckets=length(table), nreturns=length(returnterms),

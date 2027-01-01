@@ -211,6 +211,9 @@ example : built_box = 0 := by decide
 example (id : Int64) (r : R) : r_len (.cons id r) = 1 + r_len r := rfl
 example (n : Int64) : w_tag (.mk n) = n := rfl
 example (v : Int64) (r : RingV) : ring_len (.step v r) = 1 + ring_len r := rfl
+example (v : Int64) (a b : T) : zero_all! (.node v a b) = .node 0 (zero_all! a) (zero_all! b) := by rw [zero_all!.eq]
+example (t : T) : (zero_then_read t).1 = 0 := rfl
+example : zero_then_read (.node 3 .empty (.node 4 .empty .empty)) = (0, .node 0 .empty (.node 0 .empty .empty)) := rfl
 example : ¬ ∀ t : RB, no_red_red t = true := by refute
 example : ¬ ∀ s t : RB, no_red_red s = no_red_red t := by refute
 example (t : RB) : double_height.black_height t = black_height t := by
@@ -246,8 +249,6 @@ echo 'ok    no warning about views that cover every object'
 # refused FUNCTION REASON
 refused() { grep -Eq "$1\(.*not imported: .*$2" "$log" || fail "the reason why $1 is refused"; echo "ok    $(grep -Eo "$1\(.*not imported.*" "$log")"; }
 refused ring_walk_self 'object identity'
-refused 'zero_all!' 'changes an object that existed before the call'
-refused zero_then_read 'changes an object that existed before the call'
 ! grep -q 'ends quickly in Julia' "$log" || fail 'samples of a view with open places'
 
 cat > Impossible.lean <<'EOF2'

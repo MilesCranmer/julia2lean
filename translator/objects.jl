@@ -65,7 +65,13 @@ function guesses(v::Pools, T)
 end
 
 interleave(lists) = [l[i] for i in 1:maximum(length, lists; init=0) for l in lists if i <= length(l)]
-combinations(lists, most) = first(vec(collect(Iterators.take(Iterators.product(lists...), most))), most)
+
+"""The first `most` ways to take one element of each list. The first list varies fastest."""
+function combinations(lists, most)
+    steps = accumulate((n, l) -> min(n * length(l), most), lists; init=1)
+    # Vectors: a tuple would need new compiled code for each number of lists.
+    [[l[k ÷ n % length(l) + 1] for (l, n) in zip(lists, [1; steps])] for k in 0:last([1; steps])-1]
+end
 
 """Does the constructor `m` of `T` leave data unset that Julia does not mark as unset? Such an object holds
 whatever was in memory before."""
@@ -79,12 +85,12 @@ end
 
 """Call `use(object, text)` for the objects of type `T` that its constructors make from `choose(F, field)`: the
 values for an argument of type `F`, if it may be that field of `T`. Stops when `use` returns `true`, and says
-whether it did."""
-function eachobject(use, T, choose)
+whether it did. Constructors that leave data unset are left out, or with `partial` only those without arguments."""
+function eachobject(use, T, choose; partial=false)
     names = fieldnames(T)
     wrapper = Base.typename(T).wrapper
     for f in unique(Any[T, wrapper]), m in methods(f)
-        ours(m.module) && !leavesgarbage(m, T) || continue
+        ours(m.module) && (partial && m.nargs > 1 || !leavesgarbage(m, T)) || continue
         types = [F isa TypeVar ? F.ub : F for F in Base.unwrap_unionall(m.sig).parameters[2:end]]
         any(Base.isvarargtype, types) && continue
         whole = length(types) == length(names)
@@ -117,28 +123,38 @@ fits(::Free, x, object) = true
 fits(p::Literal, x, object) = x === p.value
 fits(p::Binder, x, object) = x isa p.type
 fits(::Self, x, object) = x === object
-fits(p::Composite, x, object) = typeof(x) === p.type &&
-    all(i -> p.fields[i] isa Free || isdefined(x, i) && fits(p.fields[i], getfield(x, i), object), eachindex(p.fields))
+fits(p::Raw, x, object) = x isa p.type
+fits(p::Composite, x, object) = x isa p.type &&
+    all(i -> p.fields[i] isa Free || (p.fields[i] isa Unset ? !isdefined(x, i) : isdefined(x, i) && fits(p.fields[i], getfield(x, i), object)), eachindex(p.fields))
+
+"""Call `use(object, text)` for objects that the constructors of the types `ts` make from small values, from numbers
+and from each other."""
+function eachmade(use, ts; partial=false)
+    v = Pools(ts)
+    # An argument for a field can also have another type, which the constructor converts.
+    choose(T) = (F, field) -> [candidates(v, F); F === Any || field !== nothing && !(F in SUPPORTED) ? guesses(v, T) : Made[]]
+    for round in 1:3, T in copy(v.types)
+        known = pool(v, T)
+        eachobject(T, choose(T); partial) do x, text
+            length(known) < 4 && !any(y -> y.text == text, known) && push!(known, Made(x, text))
+            use(x, text)
+            nothing
+        end
+    end
+end
 
 """One line for each type of which a constructor makes an object that fits no case of `view`, and for each type that
 no case mentions."""
 function uncovered(report, view)
     missed(what) = report("$what fits no case of the view $(view.name): laws about $(view.name) say nothing about it")
     leaves = leaftypes(view.type)
-    v = Pools(Type[T for T in leaves if isconcretetype(T) && T !== Nothing])
     seen = Set{Any}()
     Nothing in leaves && !any(c -> fits(c.pattern, nothing, nothing), view.cases) && missed("nothing")
-    # An argument for a field can also have another type, which the constructor converts.
-    choose(T) = (F, field) -> [candidates(v, F); F === Any || field !== nothing && !(F in SUPPORTED) ? guesses(v, T) : Made[]]
-    for round in 1:3, T in copy(v.types)
-        known = pool(v, T)
-        eachobject(T, choose(T)) do x, text
-            length(known) < 4 && !any(y -> y.text == text, known) && push!(known, Made(x, text))
-            if x isa view.type && !(T in seen) && !any(c -> fits(c.pattern, x, x), view.cases)
-                push!(seen, T)
-                missed(text)
-            end
-            nothing
+    eachmade(Type[T for T in leaves if isconcretetype(T) && T !== Nothing]) do x, text
+        T = typeof(x)
+        if x isa view.type && !(T in seen) && !any(c -> fits(c.pattern, x, x), view.cases)
+            push!(seen, T)
+            missed(text)
         end
     end
     for T in leaves
@@ -178,7 +194,8 @@ agrees(::Free, x, y, a, b) = true
 agrees(::Self, x, y, a, b) = y === b
 agrees(::Pattern, x, y, a, b) = x === y
 agrees(p::Composite, x, y, a, b) = typeof(x) === typeof(y) &&
-    all(i -> p.fields[i] isa Free || isdefined(y, i) && agrees(p.fields[i], getfield(x, i), getfield(y, i), a, b), eachindex(p.fields))
+    all(i -> p.fields[i] isa Free || (p.fields[i] isa Unset ? !isdefined(y, i) :
+        isdefined(y, i) && agrees(p.fields[i], getfield(x, i), getfield(y, i), a, b)), eachindex(p.fields))
 
 """Why Julia code may never have the value `x` of `view`, or `nothing`: a constructor throws for what it stores, or
 none makes it."""
@@ -247,7 +264,7 @@ end
 """What a reader should know about the values that `treeinput` made for a call, or `nothing`."""
 function doubtfulinput()
     for ((name, _), x) in CALL_TREES, view in values(VIEWS)
-        reason = view.name == name ? impossible(view, x) : nothing
+        reason = viewkey(view) == name ? impossible(view, x) : nothing
         reason === nothing || return "$reason, so Julia code may never have this value. To leave it out, add a condition to the law"
     end
 end

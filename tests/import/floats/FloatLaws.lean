@@ -6,6 +6,9 @@ example (x : Float32) : square32 x = x * x + 1.0 := rfl
 example (x : Float) : safe_sqrt x = if 0.0 ≤ x then x.sqrt else Float.nan := rfl
 example (x : Float) : clip x = if 1.0 < x then 1.0 else if x < -1.0 then -1.0 else x := rfl
 example (x y : Float) : average x y = (x + y) / 2.0 := rfl
+example (x : Float) : blend x = 0.1 * x + 0.9 := rfl
+example (x : Float) : small_or_large x = if x < 2.5e-7 then 1e300 else -0.75 := rfl
+example (x : Float32) : scaled x = 0.3 * x := rfl
 example (n : Int64) : from_int n = n.toFloat := rfl
 example (x : Float) : round_down x = J2L.round64 .floor x := rfl
 example (x : Float) : magnitude x = x.abs := rfl
@@ -51,6 +54,9 @@ theorem square32_bound : ¬∀ x : Float32, square32 x ≥ 1.0 := by refute
 #print safe_sqrt
 #print clip
 #print average
+#print blend
+#print small_or_large
+#print scaled
 #print from_int
 #print round_down
 #print harmonic

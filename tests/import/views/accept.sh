@@ -22,9 +22,9 @@ calls=$(sed -nE 's/.*imported .*compared with Julia on ([0-9]+) calls.*/\1/p' "$
 [ "${calls:-0}" -ge 500 ] || fail 'too few comparisons with Julia'
 echo "ok    compared with Julia on $calls calls"
 for t in Num Var Add Mul; do
-  grep -Eq "evaluate\(::$t, ::Int64\) not imported: .*view \`Ex\`.*\(.*::Ex, .*::Int64\) = evaluate\(" "$log" || fail "evaluate(::$t, ::Int64) must be refused with a suggestion"
+  grep -Eq "(imported |, )evaluate.${t}_Int64(,|;)" "$log" || fail "evaluate(::$t, ::Int64) is imported for the struct itself"
 done
-echo 'ok    methods on one subtype suggest a function on the whole type'
+echo 'ok    methods on one subtype take a structure whose fields have the view'
 SECONDS=0
 build || fail 'unchanged build'
 if grep -Eq '(^| )Built ' "$log" || (( SECONDS >= 15 )); then fail 'unchanged build repeated work'; fi
@@ -40,8 +40,11 @@ laws='LinkedList.exists LinkedList.exists_tidy BST.exists BST.exists_tidy Ex.exi
     echo "run_cmd do let used := (← getConstInfo \`$f.agrees).type.getUsedConstants; unless used.contains \`$f && used.contains \`\`J2L.CallReturns do throwError \"$f.agrees does not relate $f to the interpreter\""
     laws="$laws $f.agrees $f.agreesWithNaNs"
   done
+  laws="$laws evaluate.Num_Int64.agrees evaluate.Var_Int64.agrees"
   for law in $laws; do echo "#print axioms $law"; done
   for f in $functions; do echo "#check @$f.agrees"; echo "#check @$f.eq"; done
+  echo 'example : ∀ n x : Int64, evaluate.Num_Int64 ⟨n⟩ x = n := fun _ _ => rfl'
+  echo 'example : ∀ (v : Var) (x : Int64), evaluate.Var_Int64 v x = x := fun _ _ => rfl'
 } > "$work/Checks.lean"
 lake env lean "$work/Checks.lean" > "$log" 2>&1 || fail 'the agreement statements'
 for law in $laws; do

@@ -363,6 +363,9 @@ structure Config where
   allocations may reuse storage. Without a placement, `none` leaves equality
   across allocations open, including when one pointer is one past the end. -/
   addressEquality : Option (Location → Location → Bool) := none
+  /-- The bytes that a method in `World.textMethods` returns for its arguments, if they are plain values
+  (`turnsIntoText`). `none` runs the method. -/
+  text : Option (Nat → List Val → List UInt8) := none
   deriving Inhabited
 
 /-- src/builtins.c:310,529; base/pointer.jl:18,310. A plain nonzero number

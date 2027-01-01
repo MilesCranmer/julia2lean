@@ -1,6 +1,6 @@
 # Stating and proving laws
 
-`import_julia "mycode.jl"` gives each Julia method a Lean function with the same name. If a function has several methods, their names end in the argument types: `double.Int8`, `double.Int64`, `f.Int8_Int64`. People review the statements of laws. Lean checks the proofs.
+`import_julia "mycode.jl"` gives each Julia method a Lean function with the same name. If a function has several methods, their names end in the argument types: `double.Int8`, `double.Int64`, `f.Int8_Int64`, ``width.«Box{Int64}»``. An untyped or generic method such as `twice(x) = x + x` becomes `twice.Int64` and `twice.Float64`. For `clampto(x::Int; lo::Int=0, hi=10)`, `clampto x` uses the default values, and `clampto_with x lo hi` takes the keywords after the other arguments. A method `(l::Line)(x::Int)` of a callable struct becomes `Line_call l x`. People review the statements of laws. Lean checks the proofs.
 
 Put `import_julia` in `Functions.lean` and write your proofs in `Laws.lean` after `import Functions`. This keeps Lean from reloading the generated code when you edit a proof. In `lakefile.toml`, list the Julia file in the `needs` of `Functions`. For example, `import_julia "src/functions.jl"` can use this input with `"wrapper"` in `needs`:
 
@@ -18,15 +18,21 @@ Julia loads a snapshot under the original absolute filename, so `@__DIR__`, `@__
 
 An agreement theorem describes the interpreter running the code that Julia supplied at import time. To apply it to your Julia program, check these assumptions:
 
-- Julia has enough stack space and memory. For example, `count_nodes` can throw `StackOverflowError` on a chain of 200,000 nodes even when Lean proves its count.
+- Julia has enough stack space and memory. For example, `count_nodes` can throw `StackOverflowError` on a chain of 200,000 nodes even when Lean proves its count. In Lean, a request for more than 2 TiB throws `OutOfMemoryError`. Julia's own limit depends on the machine, and compiled code can leave out memory that nothing uses, as in `length(Vector{Int}(undef, n))`. The import does not compare such calls with Julia.
 - No other package adds or overwrites methods after the import. Loading a package can activate an extension that changes which method Julia calls.
 - If the code uses `@__DIR__`, the project stays where you built it. After moving it, rebuild from a clean copy.
 - No code changes the numeric tables that Base and the standard libraries keep as constants, such as the powers of ten that `ndigits` reads. `import_julia` refuses a method that changes one itself.
 - Julia checks bounds as usual. A function that catches a `BoundsError` can behave differently with `--check-bounds=no`.
+- The memory of a vector argument has at most `2 ^ 40` bytes, which is 1 TiB. The elements can start anywhere in it, and there can be unused memory on both sides.
+- The two branches of an `if @generated` give the same result, as Julia requires. The theorem follows the generated one.
+- A `String` or `Symbol` argument is valid UTF-8, as every Lean `String` is. Julia can also make strings of other bytes, such as `String(UInt8[0xff])`. A theorem says nothing about those.
+- An error message can include numbers, `Bool`s, `Char`s, `String`s, `Symbol`s, or `nothing`. When `f.agrees` quantifies over `text`, it holds for any bytes that Base's printing returns. It assumes that printing these values finishes and has no side effects.
 - Unsafe code keeps its objects alive, as Julia requires. A method that reads through a pointer after its object may have been freed can import, although Julia does not fix the result. Use `GC.@preserve`.
-- Your [view](#trees-and-other-linked-objects) describes the objects your program constructs. `import_julia` builds its samples from the view itself. Wrong flags or a missing case of your own type can go unnoticed.
+- Different arguments are different objects and share no part. `transfer!(a, a, 5)` is not the call that `transfer! a a 5` describes, and the same holds for a method that gets one vector twice. Nor does one argument hold a vector or a mutable struct in two places: a theorem says nothing about `PairVec(v, v)`, for `struct PairVec; a::Vector{Int}; b::Vector{Int}; end`, where a change of `p.a` changes `p.b` too. An argument is not an object that a global variable refers to either, and all its fields are set. Lists and trees that a method only reads can share parts. If a method changes one, the theorem speaks only of a tree whose nodes are all different objects: where two places hold the same node, `t.key += 1` in both changes it twice.
+- Your lists and trees are values of the [Lean type](#trees-and-other-linked-objects). For a mutable or self-containing struct whose fields can be unset or unused, that type describes objects of the forms that its constructors made when the import tried them on small values. An object of another form, or one that refers back to itself, is not covered.
+- Your [`julia_view`](#choosing-the-constructors-julia_view), if you write one, describes the objects your program constructs. `import_julia` builds its samples from the view itself. Wrong flags or a missing case of your own type can go unnoticed.
 
-To check a case against the real constructor, add a function without arguments to the Julia file. For the list below:
+To check an object of your program, add a function without arguments to the Julia file. For the [list](#a-linked-list) below:
 
 ```julia
 built_list() = len(ListNode(3, ListNode(4, nothing)))
@@ -35,10 +41,10 @@ built_list() = len(ListNode(3, ListNode(4, nothing)))
 Check in `Laws.lean` that the answer is the one for the Lean value that you mean:
 
 ```lean
-example : built_list = len (.cons 3 (.cons 4 .nil)) ∧ built_list = 2 := by decide
+example : built_list = len (.ListNode 3 (.ListNode 4 .nothing)) ∧ built_list = 2 := by decide
 ```
 
-Repeat the check for each case. Each example tests one constructor call. It does not prove that every object satisfies the view.
+Repeat the check for each constructor. Each example tests one call. It does not prove that the Lean type describes every object.
 
 ## Result types
 
@@ -58,16 +64,166 @@ The value itself can be:
 | a string that is fixed on each path, as in `isodd(x) ? "odd" : "even"` | `String` |
 | a symbol such as `:up` | `⟨"up"⟩` of type `JuliaSymbol` |
 | a tuple of these, such as `(a, b, true)` | `(a, b, true)` of type `Int64 × Int64 × Bool` |
+| a struct, a named tuple, a `Char`, a value of an `@enum` type | a value of the [Lean type](#structs-and-other-types) with that name |
+| `nothing` on some paths and an `Int64` on others | `.nothing` or `.some x` of type `Maybe Int64` |
+| an `Int64` on some paths and a `Bool` on others | `.inl x` or `.inr b` of type `Int64 ⊕ Bool` or `Bool ⊕ Int64` |
 
-A method must return the same type on every path. `f.agrees` states what the Julia value is, down to the bytes of a string and the type of a tuple (`JuliaReturn` in [Result.lean](../Julia2Lean/Import/Result.lean)). A tuple whose last element is a tuple is not supported.
+`f.agrees` states what the Julia value is, down to the bytes of a string and the type of a tuple (`JuliaReturn` in [Result.lean](../Julia2Lean/Import/Result.lean)). A tuple whose last element is a tuple is not supported.
 
 When `f` throws, `f.agrees` guarantees the Julia exception type. The message and fields can differ.
 
 Broadcasting, as in `a .* 2`, asks whether two arrays share memory. If the result is the same either way, `f.agrees` covers both answers, as its argument `same`. If not, the import is refused.
 
+### Arguments that a method changes
+
+A mutable struct or a `Ref` as an argument is a Lean structure with its contents before the call. The function returns what Julia returns, and then the new contents of each argument that the method changes on some path:
+
+```julia
+mutable struct Counter; n::Int; end
+value(c::Counter) = c.n                          # Counter → Int64
+take!(c::Counter) = (old = c.n; c.n = 0; old)    # Counter → Int64 × Counter
+bump!(c::Counter) = (c.n += 1; c)                # Counter → Counter
+reset!(c::Counter) = (c.n = 0; nothing)          # Counter → Counter
+```
+
+An argument that the method itself returns, as in `bump!`, appears once. A `nothing` is left out if there are new contents, as in `reset!`. After an exception the theorem does not say what the arguments hold.
+
+`f.agrees` starts with the arguments in memory right behind the objects of the session, one after the other (`JuliaType.placed` in [Data.lean](../Julia2Lean/Import/Data.lean)). It says what the memory holds after the call for every such argument, changed or not (`AgreesIn` in [Result.lean](../Julia2Lean/Import/Result.lean)). It does not say whether two of them share an object then: after `b.owner = a`, a change of `a` is one of `b` too.
+
 ### Code whose result Julia does not fix
 
 Compiled Julia may add the terms of a floating-point `@simd` loop in any order. An `unsafe_trunc` outside the range of the integer type gives arbitrary bits, and `Threads.nthreads()` depends on the session. `import_julia` refuses a method that runs such code for some input, and names the code. It reads what runs from the proof, which goes through every path. Code that no input reaches does not count.
+
+## Structs and other types
+
+`import_julia` defines a Lean type for each Julia type that a method takes or returns, with the names that Julia uses:
+
+```julia
+struct Point{A,B}
+    t::Val{A}
+    x::B
+end
+shift(p::Point{2,Float64}, d::Float64) = Point(p.t, p.x + d)
+```
+
+```lean
+#print shift  -- fun p d => { t := p.t, x := p.x + d }
+
+example (p : «Point{2, Float64}») (d : Float) : (shift p d).x = p.x + d := rfl
+example : shift { t := {}, x := 1.0 } 0.5 = { t := {}, x := 1.5 } := by decide +kernel
+```
+
+A name with braces, commas or spaces stands between `«` and `»` (type `\f<<` and `\f>>`), spelled as Julia prints the type: `«Point{2, Float64}»`, with a space after the comma and `Int64` for `Int`. `#check @shift` shows it. If the Lean file already uses the name for something else, the type is in the namespace `Julia`, as `Julia.Char`, or in `Julia2`, `Julia3` and so on. The import says so.
+
+| Julia | Lean type | A value |
+|---|---|---|
+| `struct Rect; w::Int; h::Int; end` | `Rect` | `⟨3, 4⟩` or `{ w := 3, h := 4 }`, with the fields `r.w` and `r.h` |
+| `Rational{Int}` | `«Rational{Int64}»` | `{ num := 1, den := 2 }` |
+| `(x = 3, y = true)` | `«@NamedTuple{x::Int64, y::Bool}»` | `{ x := 3, y := true }` |
+| `Char` | `Julia.Char` | `⟨0x61000000⟩` is `'a'`: the bits that Julia stores, `reinterpret(UInt32, 'a')` |
+| `@enum Color red green` | `Color` | `.red` |
+| `Union{Nothing,Int}` | `Maybe Int64` | `.nothing` or `.some 3` |
+| `Union{Int,Bool}` | `Int64 ⊕ Bool` or `Bool ⊕ Int64`, in the order that Julia prints | `.inl 3`, `.inr true` |
+| `abstract type Shape end` with the subtypes `Circle` and `Square` | `Shape` | `.Circle ⟨2⟩` or `.Square ⟨3⟩` |
+
+`Maybe` is not Lean's `Option`: an `Option` result says whether the call ends.
+
+To prove a law about an enum, an abstract type or a `Maybe`, take the cases first, as in `cases c <;> rfl`. The Lean type of an abstract type has the subtypes that are loaded at the import. A package can add another one later, and the theorem says nothing about it.
+
+**A theorem covers every value of a struct**, including those that its constructors refuse. (An `@enum` has only the values that it lists. `reinterpret` can make others, which no law covers.) `Rational` throws for `0//0` and reduces `2//4`, but both are values of `«Rational{Int64}»`. State what the constructor guarantees as a hypothesis, such as `q.den ≠ 0`. `refute` adds a line if its counterexample is such a value:
+
+```text
+Rational{Int64}(0, 0) throws Core.ArgumentError, so Julia code may never have this value. To leave it out, add a condition to the law
+```
+
+The [worked laws](../tests/import/types/KindLaws.lean) have one law and one false law for each kind of type. A type that contains itself, such as a tree, gets a [recursive Lean type](#trees-and-other-linked-objects).
+
+## Vectors
+
+A `Vector{T}` of any length is a Lean `Array`, for `T` one of `Int8` to `Int64`, `UInt8` to `UInt64`, `Bool`, `Float32`, `Float64`, `String`, `Symbol` and the immutable structs of these:
+
+```julia
+# vectors.jl
+put!(v::Vector{Int}, i::Int, x::Int) = (v[i] = x; nothing)
+
+function position(v::Vector{Int}, x::Int)
+    for i in eachindex(v)
+        v[i] == x && return i
+    end
+    0
+end
+```
+
+```lean
+#print put!
+-- fun v i x => if 1 ≤ i ∧ i ≤ v.size.toInt64 then Except.ok (v.setAt i x) else throw JuliaError.BoundsError
+
+example : put! #[5, 6] 2 9 = .ok #[5, 9] := by decide
+```
+
+| Julia | Lean |
+|---|---|
+| `length(v)` | `v.size.toInt64`, where `v.size` is a natural number |
+| `v[i]` | `v.getAt i`, which counts from 1. Lean's own `v[k]` counts from 0 |
+| `v` after `v[i] = x` | `v.setAt i x` |
+| `v` after `push!(v, x)` | `v.push x` |
+| `v` after `pop!(v)` | `v.pop` |
+| `Int[]`, `[1, 2]` | `#[]`, `#[1, 2]` |
+
+An index out of range gives `.error .BoundsError`. A method that changes a vector [returns its new contents](#arguments-that-a-method-changes), as `put!` does here. `refute` tries short vectors and prints them as Julia does, for example `v = [1, 0]` or `v = Int64[]`.
+
+### A law about a loop over a vector
+
+`position` prints with a loop. Its first argument is the vector, and `position.step` is one pass:
+
+```lean
+#print position
+-- fun v x => if v.size.toInt64 < 1 then some 0 else whileLoop (fun x_1 => position.step v x x_1) 1
+
+#print position.step
+-- fun v x x3 => if v.getAt x3 = x then Sum.inr x3 else if x3 = v.size.toInt64 then Sum.inr 0 else Sum.inl (x3 + 1)
+```
+
+`whileLoop_passes inv post n` proves that such a loop ends with a result that satisfies `post`. You say what holds for the loop's variables after `k` passes, and that there are at most `n` passes. The law here says that `position` gives 0 or a place where `x` is:
+
+```lean
+theorem position_correct (v : Array Int64) (x : Int64) (small : v.size < 2 ^ 62) :
+    ∃ i, position v x = some i ∧ (i = 0 ∨ v.getAt i = x) := by
+  have size := v.size_conditions (by omega)
+  simp only [position, size]
+  split
+  · exact ⟨0, rfl, .inl rfl⟩
+  -- After `k` passes, the loop looks at the position `k + 1`, and there is such a position.
+  refine whileLoop_passes (fun k i => i = (k + 1).toInt64 ∧ k < v.size) _ v.size ?_ ?_ 0 ⟨rfl, by omega⟩
+  · -- a pass that goes on
+    rintro k _ i ⟨rfl, hk⟩ next
+    have last : (k + 1).toInt64 = v.size.toInt64 ↔ k + 1 = v.size := Nat.toInt64_inj (by omega) (by omega)
+    grind [position.step, Nat.toInt64_add_one]
+  · -- the last pass
+    rintro k _ i ⟨rfl, hk⟩ done
+    grind [position.step]
+```
+
+The law asks for `v.size < 2 ^ 62`, because an `Int64` cannot count further than `2 ^ 63 - 1`. The [worked laws](../tests/import/vectors/VectorLaws.lean) also prove that 0 means that `x` is not in `v`. They have a sum, a maximum, a reversal in place and vectors of `Bool` too.
+
+These lemmas ([VectorLaws.lean](../Julia2Lean/Import/VectorLaws.lean), [WhileLoop.lean](../Julia2Lean/Import/WhileLoop.lean)) help with the positions and with the loop:
+
+- `v.size_conditions` turns the conditions on `length(v)` at the start of a loop into conditions on `v.size`.
+- `v.getAt_toInt64` says that `v.getAt (k + 1).toInt64` is `v[k]`. `Nat.toInt64_le`, `Nat.toInt64_lt` and `Nat.toInt64_inj` compare positions as natural numbers.
+- `whileLoop_through` is for a loop whose variables you can write down after every pass, such as a sum. It gives the exact result.
+- `comprehension_eq` is for `[f(x) for x in v]`. For `doubled(v::Vector{Int}) = [2x for x in v]`, `comprehension_eq (2 * ·) h fun _ _ => rfl` proves `doubled v = some (v.map (2 * ·))`, where `h : v.size < 2 ^ 63 - 1`.
+
+### What methods on vectors can do
+
+They can read and set elements in loops, use `length`, `isempty`, `map`, comprehensions and broadcasting such as `v .* 2`, and return a vector. On vectors of numbers they can also use `push!`, `pop!`, `reverse!`, `copy` and `fill!`, and on vectors of integers `popfirst!`. A struct can have a vector as a field.
+
+Not supported:
+
+- `push!` and `copy` on a vector of `Char`s, `String`s, `Symbol`s or structs.
+- `push!` in a loop, several `push!` in one method, and `filter`. To build a vector, use a comprehension, or make one of the final length with `zeros(Int, n)` and set its elements.
+- `sum`, `maximum`, `sort` and parts such as `v[2:3]`. Write the loop yourself, as in the [test functions](../tests/import/vectors/functions.jl).
+- `@inbounds` where an index can be out of range, and `@simd` on floats.
+- Vectors of other elements, such as vectors or mutable structs, and arrays with more dimensions.
 
 ## Stating a law
 
@@ -80,7 +236,7 @@ Machine integers wrap in Lean as in Julia, so `(100 : Int8) + 100 = -56`. To spe
 
 Bit counting has the functions `x.countOnes`, `x.leadingZeros`, `x.trailingZeros` and `x.byteSwap`, for Julia's `count_ones`, `leading_zeros`, `trailing_zeros` and `bswap`. `bv_decide` can prove laws about them.
 
-Before proving a law, try `by refute`. It looks for an input that breaks the law and shows what real Julia returns there. If it finds none, that proves nothing.
+Before proving a law, try `by refute`. It looks for an input that breaks the law and shows what real Julia returns there. The variables of the law can have any type that a method takes, except vectors of `String`s or `Symbol`s. If it finds none, that proves nothing.
 
 ## Floating-point laws
 
@@ -115,7 +271,7 @@ Julia's `fma` always rounds once and imports as `J2L.fma x y z`. `have_fma(T)` r
 
 ## Trees and other linked objects
 
-To prove laws about Julia functions on a linked structure, say once how Julia stores it. `julia_view` defines a Lean inductive type. Each line has a constructor with its arguments on the left, and the Julia value that it stands for on the right.
+A struct, a union or an abstract type that contains itself becomes a recursive Lean type. You write nothing for it.
 
 ### A linked list
 
@@ -125,51 +281,57 @@ mutable struct ListNode
     value::Int
     next::Union{Nothing,ListNode}
 end
-const List = Union{Nothing,ListNode}
+const LinkedList = Union{Nothing,ListNode}
 
-len(l::List) = l === nothing ? 0 : 1 + len(l.next)
+len(l::LinkedList) = l === nothing ? 0 : 1 + len(l.next)
+prepend(l::LinkedList, x::Int) = ListNode(x, l)
 ```
 
-```lean
--- Views.lean
-import Julia2Lean
+`import_julia "structures.jl"` defines two Lean types:
 
-julia_view LinkedList for "Union{Nothing,ListNode}" where
-  | nil                                      => nothing
-  | cons (value : Int64) (next : LinkedList) => ListNode(value, next)
+```lean
+#print LinkedList  -- the constructors `nothing` and `ListNode value next`
+#print ListNode    -- a structure with the fields `value` and `next`
 ```
 
-`ListNode(value, next)` is an object of that type with all its fields in order. It describes what is stored, so no constructor runs. The type after `for` is the one that your functions declare for the argument, in the scope of `structures.jl`.
+The union has a constructor for each struct in it, with the name of the struct, and its arguments are the fields in their order. `LinkedList` is the name of the `const`. Without that line, the type is `«Union{Nothing, ListNode}»`. A `ListNode` can stand where a `LinkedList` is expected.
 
-The view needs a module of its own, because each imported method is compiled in a separate process that reads it. Add `Views` as a library in [lakefile.toml](../tests/import/views/lakefile.toml), and import it next to the Julia file:
-
-```lean
--- Functions.lean
-import Julia2Lean
-import Views
-import_julia "structures.jl"
-```
-
-`len` is now a function on `LinkedList`, and its laws are ordinary Lean:
+`#print` does not show a recursive function in a readable form. Use `#check @f.eq`, which shows all cases and the recursive calls:
 
 ```lean
--- Laws.lean
-import Functions
-
 #check @len.eq
 -- len l = match l with
---   | LinkedList.nil => 0
---   | LinkedList.cons value next => 1 + len next
+--   | LinkedList.nothing => 0
+--   | LinkedList.ListNode value next => 1 + len next
 
-example (x : Int64) (l : LinkedList) : len (.cons x l) = 1 + len l := rfl
+example (x : Int64) (l : LinkedList) : len (.ListNode x l) = 1 + len l := rfl
 ```
 
-The [worked laws](../tests/import/views/Laws.lean) prove that `len` is the length of the list, if that fits in `Int64`, and that `lookup` in a search tree finds every key when the tree is ordered.
+A law about every list usually needs an induction. In each case, rewrite with the equation `f.eq`, then use the hypothesis `ih` about the rest of the list. This function adds `d` to every number of a list, and the law says that the length stays the same:
+
+```julia
+function raise!(l::LinkedList, d::Int)
+    l === nothing && return nothing
+    l.value += d
+    raise!(l.next, d)
+end
+```
+
+```lean
+theorem len_raise (l : LinkedList) (d : Int64) : len (raise! l d) = len l := by
+  induction l with
+  | nothing => rfl
+  | ListNode value next ih =>
+    rw [raise!.eq, len.eq, len.eq (.ListNode value next)]
+    simp [ih]
+```
+
+The [worked laws](../tests/import/linked/Laws.lean) prove that `len` is the length of the list, if that fits in `Int64`, and that `lookup` in a search tree finds a key after `insert`.
 
 A loop that goes along the structure becomes a recursive function of the variables that the loop changes. For
 
 ```julia
-function len_loop(l::List)
+function len_loop(l::LinkedList)
     n = 0
     while l !== nothing
         n += 1
@@ -179,11 +341,11 @@ function len_loop(l::List)
 end
 ```
 
-`#check @len_loop.loop.eq` shows `len_loop.loop (.cons value next) n = len_loop.loop next (n + 1)`. Laws about a loop usually need an induction that holds for every start value of `n`.
+`#check @len_loop.loop.eq` shows `len_loop.loop (.ListNode value next) n = len_loop.loop next (n + 1)`. Laws about a loop usually need an induction that holds for every start value of `n`.
 
 ### An expression type with subtypes
 
-An abstract type gets one line for each subtype. The subtypes can be mutable or not.
+An abstract type has a constructor for each subtype. The subtypes can be mutable or not.
 
 ```julia
 abstract type Ex end
@@ -198,27 +360,82 @@ evaluate(e::Add, x::Int) = evaluate(e.l, x) + evaluate(e.r, x)
 value(e::Ex, x::Int) = evaluate(e, x)
 ```
 
-```lean
-julia_view Ex for "Ex" where
-  | num (value : Int64) => Num(value)
-  | var                 => Var()
-  | add (l r : Ex)      => Add(l, r)
-```
-
-`import_julia` refuses the methods of `evaluate`, because each covers only one subtype. Import a function on the whole type, such as `value`. Its equation has all the cases:
+The function on the whole type has all the cases in its equation. Laws are easiest to state about it:
 
 ```lean
-example (a b : Ex) (x : Int64) : value (.add a b) x = value a x + value b x := rfl
+example (a b : Ex) (x : Int64) : value (.Add a b) x = value a x + value b x := rfl
 
-example (a : Ex) (x : Int64) : value (.add a a) x = value a x := by refute
--- error: this law is false: a = num 1, x = 0
--- value(add (num 1) (num 1), 0) = 2
+example (a : Ex) (x : Int64) : value (.Add a a) x = value a x := by refute
+-- error: this law is false: a = Num 1, x = 0
+-- value(Add (Num 1) (Num 1), 0) = 2
 -- value(a, 0) = 1
 ```
 
-**An abstract type is open.** Any package can add a subtype later. The theorem covers the subtypes that the view lists and says nothing about others.
+**An abstract type is open.** Any package can add a subtype later. The theorem covers the subtypes that are loaded at the import and says nothing about others.
 
-### A type from a package
+### Objects that the Lean type leaves out
+
+A type does not always say which of its fields are in use. The nodes of DynamicExpressions have room for two children, and the field `degree` says how many of them count. To find such a rule, the import runs the constructors of the struct on small values and looks at the objects that they make. The Lean type gets a constructor for each form that it saw:
+
+```lean
+#print «Node{Float64, 2}»  -- the constructors `degree0`, `degree1` and `degree2`
+```
+
+The import then warns:
+
+```text
+the Lean type `Node{Float64, 2}`: It describes only objects where `degree` of a `Node{Float64, 2}` says which of the other objects in it are used, as in every object that the constructors made when they were tried on small values. Laws say nothing about other objects
+```
+
+Julia code can break the rule, for example by setting `degree` to 1 on a node without a child, or to 3. No value of the Lean type stands for such a node, so no law speaks about it. The warning asks you to check that your program never makes one.
+
+If a constructor leaves a field unset, that form gets a Lean constructor such as `Chain_without_rest`. Here too, laws speak only about the forms that the import saw, but there is no warning.
+
+A field of a type that has no Lean type is not an argument of the constructor. A method that reads such a field is refused.
+
+### What linked methods can do
+
+They can go along the structure by recursion or in a loop, throw, and return a number, a part of the structure or a new one that they build by recursion or in a loop. They can also change one argument: its numbers, and which objects it links to. The Lean function then returns the new contents after Julia's value, and only the new contents if Julia returns `nothing` or the argument itself:
+
+| Julia | Lean |
+|---|---|
+| `raise!(l, d)` adds `d` to every value and returns `nothing` | `raise! : LinkedList → Int64 → LinkedList` |
+| `pushfront!(s, x)` puts `x` in front and returns `s` | `pushfront! : Stack → Int64 → Stack` |
+| `popfront!(s)` takes the first value off, returns it, and throws if there is none | `popfront! : Stack → Except JuliaError (Int64 × Stack)` |
+
+Not supported: changing a list when the method takes two of them, a loop that changes a list other than by going along it element by element, such as one that takes the first element off a stack until it is empty (write that as a recursive function), linking an object into a second place or into itself, and a test such as `a === b` for two lists. A type that holds itself in an array or a dictionary is not supported either.
+
+### Choosing the constructors: `julia_view`
+
+The constructors of the automatic type have Julia's names and all of Julia's fields. To choose your own, describe the type with a `julia_view`. Each line has a constructor with its arguments on the left, and the Julia value that it stands for on the right:
+
+```lean
+-- Views.lean
+import Julia2Lean
+
+julia_view Chain for "Union{Nothing,ListNode}" where
+  | nil                                 => nothing
+  | cons (value : Int64) (next : Chain) => ListNode(value, next)
+```
+
+`ListNode(value, next)` is an object of that type with all its fields in order. It describes what is stored, so no constructor runs. The type after `for` is the one that your functions declare for the argument, in the scope of `structures.jl`. It can be a struct, a union, or an abstract type with a line for each subtype.
+
+The view needs a module of its own, because each imported method is compiled in a separate process that reads it. Add `Views` as a library in [lakefile.toml](../tests/import/views/lakefile.toml), and import it next to the Julia file:
+
+```lean
+-- Functions.lean
+import Julia2Lean
+import Views
+import_julia "structures.jl"
+```
+
+`len` is then a function on `Chain`:
+
+```lean
+example (x : Int64) (l : Chain) : len (.cons x l) = 1 + len l := rfl
+```
+
+### A view of a type from a package
 
 [trees.jl](../tests/import/trees/trees.jl) calls DynamicExpressions. Give each argument a concrete type:
 
@@ -283,19 +500,17 @@ State the condition as a Lean function on the view, such as `Positive : PList �
 
 ### What the theorem says
 
-`LinkedList.At heap v l` says that the Julia value `v`, with the objects on `heap` that it refers to, stores `l`. `LinkedList.exists` proves that every `l` has such a value and heap. `len.agrees` says that for any such `v` and `heap`, with any caller, the interpreter returns `len l` and leaves the heap unchanged. When a call needs temporary storage, existing objects stay unchanged, and the theorem requires a tidy heap (each shared empty memory has the form Julia's runtime allocates) and room for that storage below `2 ^ 21` objects, about two million in total.
+`LinkedList.At heap v l` says that the Julia value `v`, with the objects on `heap` that it refers to, stores `l`. `LinkedList.exists` proves that every `l` has such a value and heap. `len.agrees` says that for any such `v` and `heap`, with any caller, the interpreter returns `len l` and leaves the heap unchanged. For a method that changes its argument, such as `raise!`, the theorem says that the argument holds the new contents afterwards, in its own objects and new ones, and that no other object changed. A part that the method also returns can share objects with the argument. When a call needs temporary storage, existing objects stay unchanged, and the theorem requires a tidy heap (each shared empty memory has the form Julia's runtime allocates) and room for that storage below `2 ^ 21` objects, about two million in total.
 
-Two parts of a structure can be one object: the theorem covers lists that share a tail and trees that share nodes. It says nothing about cycles, because no finite Lean value describes one. A view describes the contents of an object, so it cannot distinguish two equal copies from two references to the same object. A function whose answer depends on that, such as `a === b` for two lists, is refused.
+Two parts of a structure can be one object: the theorem covers lists that share a tail and trees that share nodes, unless the method changes them. The theorem about a method that changes a tree requires that no two parts of it are one object. No theorem speaks about cycles, because no finite Lean value describes one. The Lean type describes the contents of an object, so it cannot distinguish two equal copies from two references to the same object. A function whose answer depends on that, such as `a === b` for two lists, is refused.
 
-Check the view against the Julia constructors, as shown [above](#what-a-theorem-assumes). The importer compares the Lean function with real Julia on values with up to about twelve nodes that it builds from the view. It builds them with separate nodes and with equal nodes shared, varies what the view leaves open, and includes both signs of zero, infinities and several NaN encodings. These checks can catch a wrong tag or a bad translation. They cannot establish that every constructor call satisfies the view or that two programs agree beyond the samples. Lean checks the agreement theorem for every input satisfying its hypotheses.
+Check the type against the Julia constructors, as shown [above](#what-a-theorem-assumes). The importer compares the Lean function with real Julia on values with up to about twelve nodes that it builds from the Lean type. It builds them with separate nodes and with equal nodes shared, varies what the type leaves open, and includes both signs of zero, infinities and several NaN encodings. These checks can catch a wrong tag or a bad translation. They cannot establish that the type describes the result of every constructor call or that two programs agree beyond the samples. Lean checks the agreement theorem for every input satisfying its hypotheses.
 
-The function can read the structure by recursion or in a loop, and return a number or a Boolean, wrapped in `Except JuliaError` if it can throw. Its helpers can also return a part of the structure or a new one: `slope(e::Ex, x::Int) = value(derivative(e), x)` is imported, although `derivative` itself is not. Not supported: changing a structure, returning one from the imported function itself, a recursive function that can throw, a loop that makes new objects, a view with another view inside, atomic fields, and tuples whose type depends on the values in them, such as `Tuple{Int,Union{Nothing,Int}}` with an unknown second part.
-
-Use `#check @f.eq` to see all cases and the recursive calls. If it shows a call to a helper such as `f.any` or `f.loop`, use `#check @f.any.eq` to see the helper's cases. Each function has its own copy of its helpers. If `f` calls `len`, which you also imported, prove `f.len l = len l` once, by `induction l <;> grind [f.len.eq, len.eq]`. Then you can use your laws about `len`. Avoid `open J2L.Import` here, since it brings an unrelated `Tree` into scope.
+If `#check @f.eq` shows a call to a helper such as `f.any` or `f.loop`, use `#check @f.any.eq` to see the helper's cases. Each function has its own copy of its helpers. If `f` calls `len`, which you also imported, prove `f.len l = len l` once, by `induction l <;> grind [f.len.eq, len.eq]`. Then you can use your laws about `len`. Avoid `open J2L.Import`, since it brings an unrelated `Tree` into scope.
 
 When two imported modules use the same view, specify which module's Julia code you mean. For example, `Functions.Tree.At` and `Review.Tree.At` describe the layouts in `Functions` and `Review`, respectively. The unqualified `Tree.At` suffices with one import.
 
-The [worked laws about DynamicExpressions](../tests/import/trees/Laws.lean) use induction on `Tree` and the generated equations. The condition `t.count < 2 ^ 63` there prevents integer overflow. It is separate from the interpreter's heap limit.
+The worked laws about DynamicExpressions, for the [automatic type](../tests/import/linked/nodes/Laws.lean) and for a [view](../tests/import/trees/Laws.lean), use induction and the generated equations. The condition `t.count < 2 ^ 63` there prevents integer overflow. It is separate from the interpreter's heap limit.
 
 ## Proving
 

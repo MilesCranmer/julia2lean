@@ -72,6 +72,10 @@ theorem sumto_forever : sumto Int64.maxValue = none :=
   whileLoop_forever _ (fun _ => True)
     (fun (i, s) _ => ⟨(i + 1, s + i), by simp [sumto.step, Int64.le_maxValue], trivial⟩) _ trivial
 
+-- Laws name the variables of a loop by position, so their order is fixed: `i` before `s`, although `s += i` comes first.
+example (n i s : Int64) : sumto.step n i s = if i ≤ n then .inl (i + 1, s + i) else .inr s := rfl
+example (n : Int64) : sumto n = whileLoop (fun (i, s) => sumto.step n i s) (1, 0) := rfl
+
 -- At i, s sums 1 through i - 1. The gap n - i shrinks until the last addition.
 theorem sumrange_sum (n : Int64) (h₀ : 0 ≤ n) :
     ∃ r, sumrange n = some r ∧ 2 * r = n * (n + 1) := by

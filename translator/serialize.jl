@@ -22,12 +22,15 @@ mutable struct Exporter
     heapdefs::Vector{String}
     heapids::IdDict{Any, Int}
     snapshot::Bool
+    # Whether global values with mutable objects are exported, and the most elements of an array in one.
+    objects::Bool
+    largest::Int
     # The types of the objects in `heapdefs` and of what they hold.
     stored::IdSet{DataType}
     # Set once the dispatch tables are computed (`request_callable!`).
     tables_done::Bool
 end
-Exporter() = Exporter(Symbol[], Dict(), Module[], IdDict(), Core.TypeName[], IdDict(), IdDict(), IdDict(), String[], GlobalRef[], Dict(), Set([(:ctorAny, nothing)]), String[], DataType[], String[], IdDict(), false, IdSet{DataType}(), false)
+Exporter() = Exporter(Symbol[], Dict(), Module[], IdDict(), Core.TypeName[], IdDict(), IdDict(), IdDict(), String[], GlobalRef[], Dict(), Set([(:ctorAny, nothing)]), String[], DataType[], String[], IdDict(), false, true, typemax(Int), IdSet{DataType}(), false)
 
 function intern!(items, ids, x)
     get!(ids, x) do
@@ -212,6 +215,7 @@ end
 function heapdef(e, x)
     t = typeof(x)
     if x isa GenericMemory
+        length(x) > e.largest && throw(UnexportableConstant("$t with $(length(x)) elements"))
         instance = isdefined(t, :instance) && t.instance === x
         # src/staticdata.c copies each image memory's bytes into the image.
         # For other memories, follow src/julia.h:jl_genericmemory_how. Inline
@@ -447,7 +451,7 @@ address. If any part of `x` cannot be exported, the heap objects added for it ar
 removed and the `UnexportableConstant` propagates."""
 function snapshotvalue(e, x)
     mark = length(e.heapdefs)
-    e.snapshot = true
+    e.snapshot = e.objects
     try
         value(e, x)
     catch err

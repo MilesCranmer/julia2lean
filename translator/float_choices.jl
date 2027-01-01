@@ -7,11 +7,12 @@ end
 
 call_target(src, st) = Meta.isexpr(st, :call) ? known_operand(src, st.args[1]) : nothing
 
+"""Can a value of type `T` be a float or have one in a field?"""
+holdsfloat(T) = typeintersect(T, AbstractFloat) !== Union{} || isbitstype(T) && any(holdsfloat, fieldtypes(T))
+
 function floating_arithmetic(src, i)
     st = src.code[i]
-    if Meta.isexpr(st, :invoke)
-        return typeintersect(operand_type(src, Core.SSAValue(i)), AbstractFloat) !== Union{}
-    end
+    Meta.isexpr(st, :invoke) && return holdsfloat(operand_type(src, Core.SSAValue(i)))
     Meta.isexpr(st, :call) || return false
     f = call_target(src, st)
     f isa Core.IntrinsicFunction || return !(f isa Core.Builtin)  # unresolved call
@@ -44,8 +45,11 @@ function simd_reason(mi, interp, src, ran=eachindex(src.code))
     "@simd in $(mi.def.name) lets Julia change the order of floating-point operations and round differently. Write a plain loop without @simd instead"
 end
 
+"""The bits of the integer type `T` in LLVM, where a `Bool` has one."""
+bitwidth(T) = T === Bool ? 1 : 8sizeof(T)
+
 function truncation_limits(T, signed)
-    width = 8sizeof(T)
+    width = bitwidth(T)
     high = 2.0^(signed ? width - 1 : width)
     low = signed ? -high : 0.0
     # -128.9 still truncates to -128. For Int64, low - 1 rounds back to low.
@@ -164,7 +168,7 @@ function guarded_conversion(src, site, f)
         op = call_target(src, cast)
         if (op === Core.Intrinsics.sitofp || op === Core.Intrinsics.uitofp) && operand_type(src, x) in (Float32, Float64)
             S = operand_type(src, cast.args[3])
-            if S isa DataType && isprimitivetype(S) && sizeof(S) == sizeof(T) && signed == (op === Core.Intrinsics.sitofp)
+            if S isa DataType && isprimitivetype(S) && bitwidth(S) == bitwidth(T) && signed == (op === Core.Intrinsics.sitofp)
                 return ignores_frozen(src, site, x, (high, high))
             end
         end
