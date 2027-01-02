@@ -23,7 +23,24 @@ example : J2L.callIn w 100 (.builtin .checked_sadd_int) [i8 127, i8 1] =
     .returned (.struct_ (.dt 1 [.ty (.dt 3 []), .ty (.dt 2 [])]) [i8 (-128), .bits (.dt 2 []) 8 1]) := by decide
 example : J2L.callIn w 100 (.builtin .«===») [i8 1, i8 1] = .returned (.bits (.dt 2 []) 8 1) := by decide
 
-private def layoutInt (i off : Nat) : Val := .address (.dt wk.uint64 []) (layoutAddress i + off)
+private def layoutInt (i off : Nat) : Val := .pointer (.dt wk.uint64 []) (.layout i) ⟨1, off⟩
+private def atStride (stride index : Nat) : Val := ptrVal w (.addr (.layout 1) ⟨stride, index⟩)
+
+example : callIn w 100 (.builtin .«===») [atStride 8 2, atStride 1 16] = .returned (boolVal w true) := by decide
+example : callIn w 100 (.builtin .eq_int) [atStride 8 2, atStride 16 1] = .returned (boolVal w true) := by decide
+example : callIn w 100 (.builtin .eq_int) [atStride 8 1, atStride 16 1] = .returned (boolVal w false) := by decide
+example : callIn w 100 (.builtin .«===»)
+    [.struct_ (.dt 1 []) [atStride 8 2], .struct_ (.dt 1 []) [atStride 16 1]] =
+    .returned (boolVal w true) := by decide
+example : egal (.svec [atStride 8 2]) (.svec [atStride 1 16]) = true := by decide
+example : egal (atStride 8 (2^61 + 2)) (atStride 16 1) = true := by decide
+example : egal (atStride 0 3) (atStride 1 0) = true := by decide
+private def backToStart : Result Bool := do
+  let p ← Config.movePointer {} (.object (2^22)) (-9000)
+  let q ← Config.movePointer {} p 9000
+  addressEqual w #[] {} q (.object (2^22))
+
+example : (match backToStart with | .ok true => true | _ => false) = true := by decide
 private def shared : Config := { addressEquality := some fun p q =>
   p == (.layout 1, 4) && q == (.layout 2, 8) }
 
@@ -32,7 +49,7 @@ example : callIn w 100 (.builtin .eq_int) [layoutInt 1 4, layoutInt 2 8] =
 example : callInWith w shared 100 (.builtin .eq_int) [layoutInt 1 4, layoutInt 2 8] =
     .returned (boolVal w true) := by decide
 example : callInWith w shared 100 (.builtin .«===»)
-    [.svec [ptrVal w (layoutAddress 1 + 4)], .svec [ptrVal w (layoutAddress 2 + 8)]] =
+    [.svec [atStride 1 4], .svec [ptrVal w (.addr (.layout 2) ⟨1,8⟩)]] =
     .returned (boolVal w true) := by decide
 example : callInWith w shared 100 (.builtin .«===») [layoutInt 1 4, layoutInt 2 9] =
     .returned (boolVal w false) := by decide
@@ -42,6 +59,24 @@ example : callInWith w shared 100 (.builtin .sub_int) [layoutInt 1 20, layoutInt
     .returned (uintVal w 16) := by decide
 example : callInWith w shared 100 (.builtin .eq_int) [layoutInt 1 21, uintVal w 0] =
     .gap addressChoiceGap := by decide
+
+private def emptyMemory (tag : Nat) : HeapObject :=
+  { ty := .dt wk.genericMemory [.ty (.dt tag [])], fields := #[],
+    memory := some { storage := .boxed, zeroinit := true, length := 0 } }
+
+private def emptyHeap : Heap := #[emptyMemory 4, emptyMemory 4, emptyMemory 5]
+
+example : (match identical w emptyHeap {} (.obj 0) (.obj 1) with | .ok true => true | _ => false) = true := by decide
+example : (match identical w emptyHeap {} (.obj 0) (.obj 2) with | .ok false => true | _ => false) = true := by decide
+example : (match addressEqual w emptyHeap shared (.object 0) (.object 1) with | .gap _ => true | _ => false) = true := by decide
+example : (match addressEqual w emptyHeap { addressChoice := some 1 } (.object 0) (.object 1) with
+  | .gap _ => true | _ => false) = true := by decide
+
+private def limited : Config := { maxAllocation := 8, assumeMemory := true }
+example : (match allocString w #[] limited 7 with | .ok _ => true | _ => false) = true := by decide
+example : (match allocString w #[] limited 8 with | .gap msg => msg | _ => "") = outOfMemoryGap := by decide
+example : (match allocString w #[] { limited with assumeMemory := false } 8 with | .gap msg => msg | _ => "") =
+    "missing OutOfMemoryError declaration" := by decide
 
 private def tv : TVar := .mk 42 0 .bottom (.dt 0 [])
 private def diagonal : JType := .unionAll tv (.dt 1 [.ty (.var 42),.ty (.var 42)])

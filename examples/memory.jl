@@ -10,6 +10,16 @@ refoffset(k::Int) = Core.memoryrefoffset(Core.memoryrefnew(fill4(), k, true))
 memlength(n::Int) = length(Memory{Int16}(undef, n))
 nothinglength(n::Int) = length(Memory{Nothing}(undef, n))
 emptysame(n::Int8) = (Memory{Int}(undef, Int(n)) === Memory{Int}(undef, 0), Memory{Int8}(undef, 0) === Memory{Int8}(undef, 0))
+const empty_in_session = Memory{Int}(undef, 0)
+function empty_vectors()
+    a, b = Int[], Int[]
+    (a == b, isempty(a), a.ref.mem === b.ref.mem, a.ref.mem === Int8[].ref.mem, a.ref.mem === empty_in_session)
+end
+empty_id() = objectid(Int[].ref.mem) == objectid(Int[].ref.mem)
+function empty_pointers()
+    a, b = Int[], Int[]
+    GC.@preserve a b pointer(a) == pointer(b)
+end
 function unionmem(x::Int, b::Bool)
     m = Memory{Union{Nothing, Int}}(undef, 3)
     m[1] = b ? nothing : x
@@ -54,6 +64,7 @@ end
 
 const J2L_ENTRIES = [
     Tuple{typeof(refstep), Int}, Tuple{typeof(refoffset), Int}, Tuple{typeof(emptysame), Int8},
+    Tuple{typeof(empty_vectors)}, Tuple{typeof(empty_id)}, Tuple{typeof(empty_pointers)},
     Tuple{typeof(memlength), Int}, Tuple{typeof(nothinglength), Int}, Tuple{typeof(unionmem), Int, Bool},
     Tuple{typeof(boxedundef), Int},
     Tuple{typeof(complexbytes), Int8, Int8}, Tuple{typeof(refpairs), Int}, Tuple{typeof(overlapcopy), Int8},
@@ -63,6 +74,9 @@ const J2L_ENTRIES = [
 
 const J2L_CALLS = Tuple{String, Any, Tuple}[]
 let rng = Random.Xoshiro(20261102)
+    for f in (empty_vectors, empty_id, empty_pointers)
+        push!(J2L_CALLS, (string(nameof(f)), f, ()))
+    end
     for k in -3:5
         push!(J2L_CALLS, ("refstep $k", refstep, (k,)))
         push!(J2L_CALLS, ("refoffset $k", refoffset, (k,)))

@@ -68,8 +68,8 @@ value has. -/
 def readsNeverWritten (w : World) (c : CallCase) (s t : State) : Bool :=
   match s.outcome, t.outcome, c.julia with
   | .returned u, .returned v, .returned j =>
-    showValue 64 w (canonicalVal w s.heap s.config u) !=
-      showValue 64 w (canonicalVal w t.heap t.config v) &&
+    (canonicalVal w s.heap s.config u).map (showValue 64 w) !=
+      (canonicalVal w t.heap t.config v).map (showValue 64 w) &&
     match typeOf w s.heap u, typeOf w t.heap v, typeOf w s.heap j with
     | .ok a, .ok b, .ok tj => typeEgal [] a tj && typeEgal [] b tj
     | _, _, _ => false
@@ -108,17 +108,19 @@ private def verdict (w : World) (fuel : Nat) (c : CallCase) : Verdict := Id.run 
   | .gap msg => return if msg == addressChoiceGap then sampleAddresses w fuel c else .gap msg
   | .ub msg => return .ub msg
   | .outOfFuel => return .fuel
-  | out => if outcomeAgrees w out c.julia s.heap then return .agree
+  | out => if outcomeAgrees w out c.julia s.heap s.config then return .agree
   let shown := c.label ++ ": " ++ showOutcome w (match s.outcome with
-    | .returned v => .returned (canonicalVal w s.heap s.config v)
+    | .returned v => match canonicalVal w s.heap s.config v with
+      | some x => .returned x
+      | none => .gap unwrittenGap
     | o => o) ++ "; Julia " ++ expectedString w c.julia
   let choice (reason : String) := Verdict.choice (shown ++ "; agrees with " ++ reason)
-  if outcomeAgreesUpToNaN w s.outcome c.julia s.heap then return choice "NaN sign and payload"
+  if outcomeAgreesUpToNaN w s.outcome c.julia s.heap s.config then return choice "NaN sign and payload"
   let cfg := { s.config with uninitializedByte := some fun _ _ => 0xff }
   let t := runCall w cfg fuel c.f c.args
   if let .ub msg := t.outcome then return .ub s!"never-written bytes set to 0xff: {msg}"
   if readsNeverWritten w c s t then return choice "never-written memory, which Julia leaves uninitialized"
-  let sites := if s.muladds == 0 then [] else muladdSites w (replayConfig w) fuel c.f c.args
+  let sites := if s.choiceCount.calls == 0 then [] else muladdSites w (replayConfig w) fuel c.f c.args
   for unfused in (smallSubsets sites).take 200 do
     let cfg := { s.config with fusedMuladd := some fun _ site => !unfused.contains site }
     let t := runCall w cfg fuel c.f c.args

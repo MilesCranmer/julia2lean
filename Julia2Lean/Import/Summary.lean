@@ -55,8 +55,6 @@ structure Outcomes where
   allocates : Bool := false
   /-- At most how many objects, if that does not depend on the arguments. -/
   count : Option Nat := some 0
-  /-- The call allocates memory for arrays: it needs a tidy heap with room for this many objects. -/
-  memory : Option Nat := none
   deriving Inhabited
 
 partial def Returned.type : Returned → Expr
@@ -99,13 +97,9 @@ def Outcomes.type (o : Outcomes) : Expr :=
   if o.throws then mkApp2 (mkConst ``Except [0, 0]) (mkConst ``JuliaError) o.returned.type else o.returned.type
 
 def grownE (world h h' : Expr) : Expr := mkApp3 (mkConst ``Heap.Grown) world h h'
-def tidyE (world heap : Expr) : Expr := mkApp2 (mkConst ``Heap.Tidy) world heap
 def natLe (a b : Expr) : Expr := mkApp4 (mkConst ``LE.le [0]) (mkConst ``Nat) (mkConst ``instLENat) a b
 def natAdd (a b : Expr) : Expr := mkApp6 (mkConst ``HAdd.hAdd [0, 0, 0]) (mkConst ``Nat) (mkConst ``Nat) (mkConst ``Nat)
   (mkApp2 (mkConst ``instHAdd [0]) (mkConst ``Nat) (mkConst ``instAddNat)) a b
-/-- `heap.size + n < 2 ^ 21`: the model's address space holds 2 ^ 21 objects. -/
-def roomE (heap : Expr) (n : Nat) : MetaM Expr := do
-  mkAppM ``LT.lt #[natAdd (heapSize heap) (mkNatLit n), ← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 21]]
 
 /-- What the call that starts on `heap` leaves: `Heap → Prop`. -/
 def Outcomes.leaves (o : Outcomes) (world heap : Expr) (own : Option Own) : Expr :=
@@ -350,8 +344,6 @@ structure Point where
   views : Array Viewed := #[]
   /-- Earlier heaps `h`, each with a proof of `h.Grown world heap`. -/
   older : Array (Expr × Expr) := #[]
-  /-- A proof of `heap.Tidy world`, if that is known. -/
-  tidy : Option Expr := none
   /-- At most how many objects were allocated so far. -/
   count : Option Nat := some 0
   /-- Proofs of inequalities between addresses and heap sizes. -/
@@ -384,7 +376,6 @@ def Point.map (c : Point) (f : Expr → Expr) : Point where
   changed := c.changed.map fun h => { h with start := f h.start, parts := f h.parts, proof := f h.proof }
   older := c.older.map fun (h, e) => (f h, f e)
   sizes := c.sizes.map f
-  tidy := c.tidy.map f
   count := c.count
   params := c.params.map f
   ih := c.ih.map f
@@ -428,7 +419,6 @@ def Point.onto (c : Point) (new e : Expr) (n : Option Nat) (sizes : Array Expr) 
   let older := c.older.map fun (h, p) => (h, mkAppN (mkConst ``Heap.Grown.trans) #[c.world, h, c.heap, new, p, e])
   let size := mkApp3 (mkConst ``Heap.Extends.size) c.heap new (mkAppN (mkConst ``Heap.Grown.kept) #[c.world, c.heap, new, e])
   { c with heap := new, older := older.push (new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new)
-           tidy := c.tidy.map fun t => mkAppN (mkConst ``Heap.Grown.tidy) #[c.world, c.heap, new, e, t]
            count := do return (← c.count) + (← n), sizes := c.sizes.push size ++ sizes
            before := c.before ++ c.bounds
            changed := c.changed.bind fun h => if !h.grows then none else
@@ -460,8 +450,6 @@ structure Findings where
   recursion : Bool := false
   /-- The method calls itself, so the run needs the induction hypothesis. -/
   recursive : Bool := false
-  /-- The method needs a tidy heap with room for this many objects. -/
-  memory : Option Nat := none
   /-- The method changes its object. -/
   changes : Bool := false
   /-- It also returns something, or the object can have other parts then. -/
@@ -488,6 +476,8 @@ structure RunState where
   undecided : Std.HashSet Expr := {}
   /-- Those that depend on whether two references are to the same object. -/
   identities : Std.HashSet Expr := {}
+  /-- A call or a loop has no theorem because it compares references. -/
+  comparesObjects : Bool := false
   /-- About the method that is being summarized. -/
   now : Findings := {}
 
@@ -504,6 +494,10 @@ def nanDecls : Array (Name × Expr) := #[(`choice, mkConst ``NaNChoice), (`negat
 
 private def identityReason := "its result depends on object identity: two different objects can have the same Lean value"
 
+private def dependsOnIdentity {α : Type} : X α := do
+  modify fun s => { s with comparesObjects := true }
+  throwError identityReason
+
 def listTy (α : Expr) : Expr := mkApp (mkConst ``List [0]) α
 def pairTy (α β : Expr) : Expr := mkApp2 (mkConst ``Prod [0, 0]) α β
 def aroundDecls : Array (Name × Expr) :=
@@ -511,20 +505,26 @@ def aroundDecls : Array (Name × Expr) :=
   #[(`rest, listTy (mkConst ``Frame)), (`exceptions, listTy (mkConst ``Val)), (`scope, mkConst ``Val),
     (`muladds, nat), (`nextTVar, nat), (`bindings, listTy (pairTy nat nat))]
 
+/-- The choices of a state after `nans` operations that chose a NaN. -/
+def choicesE (around : Array Expr) (nans : Expr) : Expr := mkApp2 (mkConst ``ChoiceCount.mk) around[3]! nans
+
+/-- How many operations chose a NaN before the state `s`. -/
+def nansOf (s : Expr) : Expr := (s.getArg! 7).getArg! 1
+
 /-- The start of a call `call` on `heap`, with variables around it. -/
-def startE (world config heap call : Expr) (around : Array Expr) : Expr :=
-  mkAppN (mkConst ``State.mk) #[world, config, heap, around[0]!, around[1]!, around[2]!, call, around[3]!, around[4]!, around[5]!]
+def startE (world config heap call nans : Expr) (around : Array Expr) : Expr :=
+  mkAppN (mkConst ``State.mk) #[world, config, heap, around[0]!, around[1]!, around[2]!, call, choicesE around nans, around[4]!, around[5]!]
 
 /-- The state with only the method's own frame above what is around the call. `at_` is the pair of that
 frame and the control. -/
-def loopStateE (world config heap at_ : Expr) (around : Array Expr) : Expr :=
+def loopStateE (world config heap at_ nans : Expr) (around : Array Expr) : Expr :=
   let (frame, control) := (at_.getAppArgs[2]!, at_.getAppArgs[3]!)
   mkAppN (mkConst ``State.mk) #[world, config, heap, mkApp3 (mkConst ``List.cons [0]) (mkConst ``Frame) frame around[0]!,
-    around[1]!, around[2]!, control, around[3]!, around[4]!, around[5]!]
+    around[1]!, around[2]!, control, choicesE around nans, around[4]!, around[5]!]
 
 /-- The state that the theorem for `p` is about. -/
-def Pattern.state (p : Pattern) (world config heap : Expr) (ps vals raw around : Array Expr) : Expr :=
-  (if p.loop.isSome then loopStateE else startE) world config heap (p.call ps vals raw) around
+def Pattern.state (p : Pattern) (world config heap nans : Expr) (ps vals raw around : Array Expr) : Expr :=
+  (if p.loop.isSome then loopStateE else startE) world config heap (p.call ps vals raw) nans around
 
 /-- `Ends world config (fun around => s) post` -/
 def endsE (world config : Expr) (around : Array Expr) (s post : Expr) : MetaM Expr := do
@@ -711,7 +711,7 @@ where
     let some d := atom | return ← identities t proof
     let identities := (← get).identities
     -- The type of a decision has the comparison as it was before the run evaluated a part of it.
-    if (d.find? identities.contains).isSome || ((← inferType d).find? identities.contains).isSome then throwError identityReason
+    if (d.find? identities.contains).isSome || ((← inferType d).find? identities.contains).isSome then dependsOnIdentity
     let some part := (t.find? fun e => (stuck? e).isSome).bind stuck? | throwError "nothing is stuck"
     if let some (read, value) ← stuckRead? (part.replace marked?) then
       let #[_, _, _, _, _, heap, a] := read.getAppArgs | throwError "not a read"
@@ -739,7 +739,7 @@ def bySizes? (c : Point) (goal : Expr) : MetaM (Option Expr) := do
   let g ← mkFreshExprMVar goal
   try
     let some g' ← g.mvarId!.falseOrByContra | return some (← instantiateMVars g)
-    g'.withContext do Lean.Elab.Tactic.Omega.omega (c.sizes.toList ++ (← getLocalHyps).toList) g' {}
+    g'.withContext do omegaWithin (c.sizes.toList ++ (← getLocalHyps).toList) g'
     return some (← instantiateMVars g)
   catch _ => return none
 
@@ -769,12 +769,12 @@ def Changes.allows (h : Changes) (x : Expr) : MetaM Expr := do
 
 /-- `heap` is now `new`, which has `obj` at `b` and is otherwise the same. Keep what is not
 about the object at `b`. -/
-def Point.written (c : Point) (new b obj hb others tidy size : Expr) : MetaM Point := do
+def Point.written (c : Point) (new b obj hb others size : Expr) : MetaM Point := do
   let mut older := #[]
   let mut sizes := c.sizes ++ #[← mkAppM ``lt_size #[hb], size]
   for (h, e) in c.older do
     let some before ← bySizes? c (← mkAppM ``LE.le #[← mkAppM ``Array.size #[h], b]) | continue
-    older := older.push (h, mkAppN (mkConst ``grown_written) #[c.world, h, c.heap, new, b, e, before, others, tidy])
+    older := older.push (h, mkAppN (mkConst ``grown_written) #[c.world, h, c.heap, new, b, e, before, others])
   let kept (h : Expr) : Bool := older.any (·.1 == h)
   let mut reads := #[{ heap := new, addr := b, obj, proof := hb }]
   for r in c.reads do
@@ -793,10 +793,9 @@ def Point.written (c : Point) (new b obj hb others tidy size : Expr) : MetaM Poi
   let changed ← c.changed.bindM fun h => do
     let some mem ← c.address? (← if h.grows then h.allows b else mkAppM ``Membership.mem #[h.parts, b]) | return none
     let thm := if h.grows then ``Heap.Touched.write else ``Heap.Changed.write
-    return some { h with proof := mkAppN (mkConst thm) #[c.world, h.start, c.heap, new, h.parts, b, h.proof, mem, others, tidy, size] }
+    return some { h with proof := mkAppN (mkConst thm) #[c.world, h.start, c.heap, new, h.parts, b, h.proof, mem, others, size] }
   return { c with heap := new, older := older.push (new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new), sizes, reads, views, changed
-                  forgot := c.forgot || views.size < c.views.size
-                  tidy := c.tidy.map fun t => mkApp tidy t }
+                  forgot := c.forgot || views.size < c.views.size }
 
 /-- `heap` is now `new`, after a call that changed only the objects at `s` and made new ones, by `h : heap.Touched world new s`. -/
 def Point.touched (c : Point) (new s h : Expr) : MetaM Point := do
@@ -820,8 +819,7 @@ def Point.touched (c : Point) (new s h : Expr) : MetaM Point := do
       older := older.push (h₀, mkAppN (mkConst ``Heap.Touched.grown) #[c.world, c.heap, new, s, h₀, e, newer, h])
   return { c with heap := new, older := older.push (new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new), reads, views, changed
                   sizes := c.sizes.push (mkAppN (mkConst ``Heap.Touched.size) #[c.world, c.heap, new, s, h])
-                  count := none, before := c.before ++ c.bounds, forgot := c.forgot || views.size < c.views.size
-                  tidy := c.tidy.map fun t => mkAppN (mkConst ``Heap.Touched.tidy) #[c.world, c.heap, new, s, h, t] }
+                  count := none, before := c.before ++ c.bounds, forgot := c.forgot || views.size < c.views.size }
 
 /-- `heap` is now `new`, after a call that changed only the objects at `s`, by `h`. -/
 def Point.called (c : Point) (new s h : Expr) : MetaM Point := do
@@ -842,8 +840,7 @@ def Point.called (c : Point) (new s h : Expr) : MetaM Point := do
     return some { p with proof := mkAppN (mkConst ``Heap.Changed.call) #[c.world, p.start, c.heap, new, all, s, p.proof, sub, h] }
   let size := mkAppN (mkConst ``Heap.Changed.size) #[c.world, c.heap, new, s, h]
   return { c with heap := new, older := #[(new, mkApp2 (mkConst ``Heap.Grown.refl) c.world new)], reads, views, changed, sizes := c.sizes.push size
-                  forgot := c.forgot || views.size < c.views.size
-                  tidy := c.tidy.map fun t => mkAppN (mkConst ``Heap.Changed.tidy) #[c.world, c.heap, new, s, h, t] }
+                  forgot := c.forgot || views.size < c.views.size }
 
 def sizeOfE (e : Expr) : MetaM Expr := mkAppM ``SizeOf.sizeOf #[e]
 
@@ -876,8 +873,7 @@ def valueName (n i : Nat) : Name := if n == 1 then `v else Name.mkSimple s!"v{i+
 
 /-- The number of variables and hypotheses in the theorem for `p`. -/
 def Pattern.arity (p : Pattern) (o : Outcomes) : Nat :=
-  p.params.size + 1 + 2 * (p.values.size + p.floats.size) + (if o.memory.isSome then 2 else 0) +
-    (if o.returned.changes then 2 else 0)
+  p.params.size + 2 + 2 * (p.values.size + p.floats.size) + (if o.returned.changes then 2 else 0)
 
 /-- The list `s` of the addresses of the value's objects, and `h : Owns heap v tree s`. -/
 def Pattern.withParts {n : Type → Type} [Monad n] [MonadControlT MetaM n] [MonadLiftT MetaM n] {α : Type}
@@ -891,22 +887,20 @@ def Pattern.withParts {n : Type → Type} [Monad n] [MonadControlT MetaM n] [Mon
 /-- The type of the theorem for `p` about results `value ps`, for all parameters. With `less`,
 only for smaller ones: the induction hypothesis. -/
 def Pattern.theorem_ (p : Pattern) (world config : Expr) (o : Outcomes) (value : Array Expr → MetaM Expr) (less : Option Expr := none) : MetaM Expr := do
-  withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => p.withFloats ps fun raw decoded => do
+  withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => withLocalDeclD `nans (mkConst ``Nat) fun nans =>
+      p.withFloats ps fun raw decoded => do
     let n := p.values.size
     withLocalDeclsDND ((Array.range n).map fun i => (valueName n i, valTy)) fun vals => do
       let hyps := (p.values.zip vals).mapIdx fun i ((v, tree), a) =>
         (if n == 1 then `h else Name.mkSimple s!"h{i+1}", mkApp3 (mkConst v.at_) heap a (tree.beta ps))
-      let hyps ← match o.memory with
-        | none => pure hyps
-        | some k => pure (hyps ++ #[(`tidy, tidyE world heap), (`room, ← roomE heap k)])
       let less ← do
         let some m := less | pure #[]
         let some m' ← measure p ps | throwError "it calls itself, and none of its arguments is an object with a view"
         pure #[(`less, ← mkAppM ``LT.lt #[m', m])]
       let finish (hs : Array Expr) (own : Option Own) : MetaM Expr := withLocalDeclsDND less fun less => do
         withLocalDeclsDND aroundDecls fun around => do
-          let claim ← endsE world config around (p.state world config heap ps vals raw around) (← o.post world heap (← value ps) own)
-          mkForallFVars (ps ++ #[heap] ++ vals ++ raw ++ decoded ++ hs ++ less) claim
+          let claim ← endsE world config around (p.state world config heap nans ps vals raw around) (← o.post world heap (← value ps) own)
+          mkForallFVars (ps ++ #[heap, nans] ++ vals ++ raw ++ decoded ++ hs ++ less) claim
       withLocalDeclsDND hyps fun hs => do
         unless o.returned.changes do return ← finish hs none
         p.withParts heap vals ps fun s h => finish (hs ++ #[s, h]) (some (vals[0]!, s))
@@ -1173,7 +1167,7 @@ def placeOf (s : Expr) : Expr :=
 def Run.ownFrame? (g : Run) (s : Expr) : Option Expr := do
   let a := s.getAppArgs
   let (``List.cons, #[_, frame, rest]) := a[3]!.getAppFnArgs | none
-  guard (rest == g.around[0]! && a[4]! == g.around[1]! && a[5]! == g.around[2]! && a[7]! == g.around[3]! && a[8]! == g.around[4]! && a[9]! == g.around[5]!)
+  guard (rest == g.around[0]! && a[4]! == g.around[1]! && a[5]! == g.around[2]! && a[7]!.getArg! 0 == g.around[3]! && a[8]! == g.around[4]! && a[9]! == g.around[5]!)
   return mkApp4 (mkConst ``Prod.mk [0, 0]) (mkConst ``Frame) (mkConst ``Control) frame a[6]!
 
 /-- `here`, a frame and a control, with only those SSA values that the frame in `first` also has, and a proof
@@ -1306,14 +1300,6 @@ def Fit.parts (fit : Fit) (o : Outcomes) : Array Expr :=
   | some (s, h) => #[s, h]
   | none => #[]
 
-/-- Proofs that the heap is tidy and has room for `k` more objects. -/
-def memory (c : Point) (k : Nat) : X (Array Expr) := do
-  let some before := c.count | throwError "how much memory it allocates depends on its arguments"
-  if let some tidy := c.tidy then
-    if let some room ← bySizes? c (← roomE c.heap k) then return #[tidy, room]
-  modify fun s => { s with now.memory := some (before + k) }
-  throwError "it needs room on the heap"
-
 mutual
 
 /-- Run from the normal-form state `s`. The result's proof is about `s`. -/
@@ -1330,7 +1316,7 @@ partial def go (g : Run) (c : Point) (s : Expr) : X Res := do
   | (``Control.finished, #[o]) =>
     match o.getAppFnArgs with
     | (``Outcome.gap, #[why]) => refuseGap s why
-    | (``Outcome.ub, #[why]) => refuse s m!"it can reach undefined behaviour: {← evalString why}"
+    | (``Outcome.ub, #[why]) => stop s m!"it can reach undefined behaviour: {← evalString why}"
     | _ => throwError "a call ended the machine"
   | (``Control.returning, #[v]) => if back then return ← returned g c s v
   | (``Control.unwinding, #[e]) => if back then return ← threw g c s e
@@ -1339,12 +1325,10 @@ partial def go (g : Run) (c : Point) (s : Expr) : X Res := do
     if !f.isAppOf ``Val.builtin then return ← if back then enter g c s else call g c s
     let op := f.appArg!
     if op.isConstOf ``Builtin.muladd_float then
-      refuse s "it calls `muladd` and handles objects that a view describes, which is not supported together yet"
+      stop s "it calls `muladd` and handles objects that a view describes, which is not supported together yet"
     if fastFloatOps.contains op.constName! then
-      refuse s m!"{op.constName!.getString!}: @fastmath allows any rewriting that is right for real numbers, so no finite list of answers exists; write the formula without @fastmath"
+      stop s m!"{op.constName!.getString!}: @fastmath allows any rewriting that is right for real numbers, so no finite list of answers exists; write the formula without @fastmath"
     if let some (t, pf) ← floatStep? s op args then return ← next g c s t pf
-    if op.isConstOf ``Builtin.memorynew then
-      if let some r ← emptyMemory? g c s then return r
     if op.isConstOf ``Builtin._apply_iterate then
       if let some r ← splat? g c s then return r
     if let some (t, pf) ← (globalStep? s op args : M _) then return ← next g c s t pf
@@ -1403,7 +1387,6 @@ partial def emptyArray? (c : Point) (p : Expr) : X (Option (Expr × Expr)) := do
   let (``JType.dt, #[rn, rs]) := rty.getAppFnArgs | return none
   let some (_, [ptr, mem]) := ref.listLit? | return none
   let some (_, [dim]) := dims.listLit? | return none
-  let (``Val.bits, #[pt, _, _]) := ptr.getAppFnArgs | return none
   let (``Val.bits, #[it, _, size]) := dim.getAppFnArgs | return none
   let (``Val.obj, #[a]) := mem.getAppFnArgs | return none
   unless closed size do return none
@@ -1412,9 +1395,8 @@ partial def emptyArray? (c : Point) (p : Expr) : X (Option (Expr × Expr)) := do
   let (``HeapObject.mk, #[mty, mfields, data, _]) := m.obj.getAppFnArgs | return none
   let (``JType.dt, #[k, qs]) := mty.getAppFnArgs | return none
   let (``Option.some, #[_, md]) := data.getAppFnArgs | return none
-  let need ← memory c 0
-  let fits ← mkAppM ``LT.lt #[natAdd a (mkNatLit 1), ← mkAppM ``HPow.hPow #[mkNatLit 2, mkNatLit 21]]
-  let some room ← bySizes? { c with sizes := c.sizes ++ need[1:].toArray } fits | return none
+  let start := mkApp3 (mkConst ``refPointer) md a (mkNatLit 0)
+  unless ← isDefEq ptr (mkApp2 (mkConst ``ptrVal) c.world start) do return none
   let partsTy := mkApp (mkConst ``Result) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Nat) (mkConst ``JType))
   let parts ← (nf partsTy (mkApp2 (mkConst ``memoryParts) c.world mty)).run' none
   let (``Result.ok, #[_, pair]) := parts.getAppFnArgs | return none
@@ -1424,46 +1406,8 @@ partial def emptyArray? (c : Point) (p : Expr) : X (Option (Expr × Expr)) := do
   let none_ := rflE (mkApp (mkConst ``Option [0]) (mkConst ``Nat)) (mkApp (mkConst ``Option.none [0]) (mkConst ``Nat))
   let zero := rflE (mkConst ``Nat) (mkNatLit 0)
   let nil := mkApp (mkConst ``List.nil [0]) (mkConst ``Val)
-  let data := #[c.world, c.heap, (← readThe Cfg).config, p, n, rn, k, a, kind, ps, rs, qs, elem, pt, it, tt, mfields, md]
-  return some (nil, mkAppN (mkConst ``splat_empty) <| data ++ #[c.readNow r, c.readNow m, false_, true_, false_, rflE partsTy parts, false_, false_, none_, zero, room])
-
-/-- An allocation of memory of length 0. -/
-partial def emptyMemory? (g : Run) (c : Point) (s : Expr) : X (Option Res) := do
-  let a := s.getAppArgs
-  let some (_, [t, n]) := a[6]!.appArg!.listLit? | return none
-  let (``Val.type_, #[t]) := t.getAppFnArgs | return none
-  let (``JType.dt, #[k, ps]) := t.getAppFnArgs | return none
-  let (``Val.bits, #[_, _, n]) := n.getAppFnArgs | return none
-  unless closed t && closed n do return none
-  unless (← kw (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit 64) n)) == .lit (.natVal 0) do return none
-  let need ← memory c 1
-  let eval (e : Expr) : X (Option Expr) := do
-    let (``Result.ok, #[_, r]) := (← kw e).getAppFnArgs | return none
-    return some r
-  let some info ← eval (mkApp2 (mkConst ``typeInfo) g.world t) | return none
-  let (storageE, zeroinitE) ← do
-    let ty := mkApp (mkConst ``Result) (mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``ElementStorage) (mkConst ``Bool))
-    let (``Result.ok, #[_, r]) := (← (nf ty (mkApp2 (mkConst ``memoryStorage) g.world t)).run' none).getAppFnArgs | return none
-    let (``Prod.mk, #[_, _, x, y]) := r.getAppFnArgs | return none
-    pure (x, y)
-  let true_ := rflE (mkConst ``Bool) (mkConst ``true)
-  let F ← mkLambdaFVars g.around a[3]!
-  let E ← mkLambdaFVars g.around a[4]!
-  let obj (addr : Expr) : X Expr := do
-    (nf objectTy (mkAppN (mkConst ``Import.emptyObject) #[g.world, t, storageE, zeroinitE, addr])).run' none
-  withLocalDeclD `heap heapTy fun new => withLocalDeclD `b (mkConst ``Nat) fun b => do
-    let obj ← obj b
-    withLocalDeclD `he (grownE g.world c.heap new) fun he => do
-      withLocalDeclD `hn (natLe (heapSize new) (natAdd (heapSize c.heap) (mkNatLit 1))) fun hn => do
-        withLocalDeclD `hb (← isRead new b obj) fun hb => do
-          let c' := c.onto new he (some 1) #[hn, ← mkAppM ``lt_size #[hb]]
-          let t' := mkAppN s.getAppFn ((a.set! 2 new).set! 6 (mkApp (mkConst ``Control.returning) (mkApp (mkConst ``Val.obj) b)))
-          let r ← go g { c' with reads := c.reads.push { heap := new, addr := b, obj, proof := hb } } t'
-          if r.out.hasAnyFVar fun x => x == new.fvarId! || x == b.fvarId! then throwError "the result mentions an address"
-          let next ← mkLambdaFVars #[new, b, he, hn, hb] r.proof
-          return some { r with proof := mkAppN (mkConst ``Ends.emptyMemory) #[g.world, g.config, ← g.post r.out, c.heap, k, ps, info, storageE, zeroinitE, F, E,
-            true_, ← mkEqRefl (← mkAppOptM ``Result.ok #[none, info]), true_, ← mkEqRefl (← mkAppOptM ``Result.ok #[none, ← mkAppM ``Prod.mk #[storageE, zeroinitE]]), true_,
-            need[0]!, need[1]!, next] }
+  let data := #[c.world, c.heap, (← readThe Cfg).config, p, n, rn, k, a, kind, ps, rs, qs, elem, it, tt, mfields, md]
+  return some (nil, mkAppN (mkConst ``splat_empty) <| data ++ #[c.readNow r, c.readNow m, false_, true_, false_, rflE partsTy parts, false_, none_, zero])
 
 /-- Evaluate `e : ty`, splitting the run where the result is not determined, and go on with `k`. -/
 partial def resolve (g : Run) (c : Point) (s ty e : Expr) (k : Point → Expr → Expr → X Res) : X Res := do
@@ -1525,7 +1469,7 @@ partial def loop? (g : Run) (c : Point) (s x place : Expr) : X (Option Res) := d
       if m.pattern.loop == some place then
         if let some (fit, s', le) ← loopFit? c s here m.pattern then
           let fit ← owned c m.outcomes fit
-          let callee := mkAppN (mkConst m.thm) (g.choices ++ fit.params ++ #[c.heap] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ fit.parts m.outcomes)
+          let callee := mkAppN (mkConst m.thm) (g.choices ++ fit.params ++ #[c.heap, nansOf s] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ fit.parts m.outcomes)
           return some (← finishLoop g c s fit s' le m.outcomes callee (m.value.beta fit.params))
   let some { at_ := first, .. } := first | return none
   let some (at_, _) := withoutLater? first here | return none
@@ -1623,7 +1567,7 @@ partial def finishLoop (g : Run) (c : Point) (s : Expr) (fit : Fit) (s' le : Exp
       let a := s'.getAppArgs
       let frames := mkApp3 (mkConst ``List.cons [0]) (mkConst ``Frame) (.proj ``Prod 0 at_) g.around[0]!
       mkLambdaFVars #[at_] (mkAppN s'.getAppFn ((a.set! 3 frames).set! 6 (.proj ``Prod 1 at_)))
-    let S ← mkLambdaFVars g.around (loopStateE g.world g.config c.heap fit.call g.around)
+    let S ← mkLambdaFVars g.around (loopStateE g.world g.config c.heap fit.call (nansOf s) g.around)
     proof := mkAppN (mkConst ``Ends.at_) #[g.world, g.config, S', S, Q, ← mkLambdaFVars g.around (← mkCongrArg F same), callee]
   let a := s.getAppArgs
   let frame := s'.getAppArgs[3]!.appFn!.appArg!
@@ -1645,8 +1589,10 @@ partial def splitVariable (g : Run) (c : Point) (s x : Expr) : X Res := do
   modify fun s => { s with now.splits := true }
   if walk.depth > deepestWalk then
     match (← get).loopFailed with
-    | some why => refuse s m!"it goes along a `{v.key}` in a loop that cannot be described: {why}. Write the loop as a recursive function"
-    | none => refuse s m!"it goes along a `{v.key}` in a loop or a helper function that has no theorem of its own. Write it as a recursive function"
+    | some why => stop s m!"it goes along a `{v.key}` in a loop that cannot be described: {why}. Write the loop as a recursive function"
+    | none =>
+      if (← get).comparesObjects then stop s identityReason
+      stop s m!"it goes along a `{v.key}` in a loop or a helper function that has no theorem of its own. Write it as a recursive function"
   let deps := (← collectForwardDeps #[x] false).filter (· != x)
   let path (ctor : Name) (k : Array Expr → Array Expr → Res → X Res) : X Res := do
     forallTelescope (← inferType (v.ctor ctor)) fun xs _ => do
@@ -1758,7 +1704,7 @@ partial def substitute (g : Run) (c : Point) (s x value h : Expr) (k : Run → P
 
 /-- One step from `s` to `t`, with its proof. -/
 partial def next (g : Run) (c : Point) (s t pf : Expr) : X Res := do
-  if (← get).now.steps ≥ stepsPerMethod then refuse s m!"it takes more than {stepsPerMethod} interpreter steps"
+  if (← get).now.steps ≥ stepsPerMethod then stop s m!"it takes more than {stepsPerMethod} interpreter steps"
   modify fun s => { s with now.steps := s.now.steps + 1 }
   let c := { c with steps := c.steps + 1 }
   let h ← if g.outcomes.isSome then lemma_ (eqE stateTy (runE 1 s) t) pf else pure pf
@@ -1769,7 +1715,7 @@ partial def next (g : Run) (c : Point) (s t pf : Expr) : X Res := do
 /-- At `t`, reached from `s`. Forget how a new heap was built. -/
 partial def arrive (g : Run) (c : Point) (s t : Expr) : X Res := do
   checkGlobals s t
-  if ← skipsCheck s fun name => return (← simpWith c.known name).expr then refuse s skippedCheck
+  if ← skipsCheck s fun name => return (← simpWith c.known name).expr then stop s skippedCheck
   let heap := t.getAppArgs[2]!
   if heap == c.heap then return ← number g c s t
   match heap.getAppFnArgs with
@@ -1786,9 +1732,8 @@ partial def arrive (g : Run) (c : Point) (s t : Expr) : X Res := do
             let r ← number g { c' with reads := c.reads.push { heap := new, addr := b, obj, proof := hb } } s t'
             if r.out.hasAnyFVar fun x => x == new.fvarId! || x == b.fvarId! then throwError "the result mentions an address"
             let C ← mkLambdaFVars #[new, b] (← g.claim t' r.out)
-            let ordinary := rflE (mkConst ``Bool) (mkConst ``true)
             let proof ← mkLambdaFVars #[new, b, hb, he, hs, hn] r.proof
-            return { r with proof := mkAppN (mkConst ``allocated) #[g.world, old, obj, C, ordinary, proof] }
+            return { r with proof := mkAppN (mkConst ``allocated) #[g.world, old, obj, C, proof] }
   | (``Array.set!, #[_, old, b, obj]) =>
     unless old == c.heap do throwError "two writes in one step"
     let some r₀ := c.reads.find? (·.addr == b) | throwError "it writes to an unknown object"
@@ -1796,16 +1741,14 @@ partial def arrive (g : Run) (c : Point) (s t : Expr) : X Res := do
       let others ← withLocalDeclD `a (mkConst ``Nat) fun a => do
         mkForallFVars #[a] (← mkArrow (← mkAppM ``Ne #[a, b]) (← mkEq (← readE new a) (← readE old a)))
       withLocalDeclD `hb (← isRead new b obj) fun hb => withLocalDeclD `ho others fun ho => do
-        withLocalDeclD `ht (← mkArrow (tidyE g.world old) (tidyE g.world new)) fun ht => do
-          withLocalDeclD `hs (← mkEq (heapSize new) (heapSize old)) fun hs => do
-            let c' ← c.written new b obj hb ho ht hs
-            let t' := t.replace fun e => if e == heap then some new else none
-            let r ← number g c' s t'
-            if r.out.containsFVar new.fvarId! then throwError "the result mentions a heap"
-            let C ← mkLambdaFVars #[new] (← g.claim t' r.out)
-            let ordinary := rflE (mkConst ``Bool) (mkConst ``true)
-            let proof ← mkLambdaFVars #[new, hb, ho, ht, hs] r.proof
-            return { r with proof := mkAppN (mkConst ``written) #[g.world, old, b, r₀.obj, obj, C, c.readNow r₀, ordinary, proof] }
+        withLocalDeclD `hs (← mkEq (heapSize new) (heapSize old)) fun hs => do
+          let c' ← c.written new b obj hb ho hs
+          let t' := t.replace fun e => if e == heap then some new else none
+          let r ← number g c' s t'
+          if r.out.containsFVar new.fvarId! then throwError "the result mentions a heap"
+          let C ← mkLambdaFVars #[new] (← g.claim t' r.out)
+          let proof ← mkLambdaFVars #[new, hb, ho, hs] r.proof
+          return { r with proof := mkAppN (mkConst ``written) #[old, b, r₀.obj, obj, C, c.readNow r₀, proof] }
   | _ => throwError "unsupported change to the heap"
 
 /-- At `t`. If it returns a computed number, put that in readable form, and go on for every
@@ -1948,7 +1891,7 @@ where finish (o : Outcomes) (x h : Expr) : X Res := do
   let post := if e.throws then mkAppN (mkConst ``Gives.ok') #[α, g.world, H, E, x, c.heap, v, hh, h]
     else mkAppN (mkConst ``Gives.ok) #[α, H, E, x, c.heap, v, hh, h]
   let out := if e.throws then mkApp3 (mkConst ``Except.ok [0, 0]) (mkConst ``JuliaError) α x else x
-  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, ok, c.heap, post] }
+  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, ok, c.heap, nansOf s, post] }
 
 /-- The call threw `v`. -/
 partial def threw (g : Run) (c : Point) (s v : Expr) : X Res := do
@@ -1980,12 +1923,12 @@ partial def threw (g : Run) (c : Point) (s v : Expr) : X Res := do
   let post := mkAppN (mkConst ``Gives.error) #[α, g.world, e.leaves g.world g.start g.own, E, c.heap, error, v, hh, h]
   let out := mkApp3 (mkConst ``Except.error [0, 0]) (mkConst ``JuliaError) α error
   let r := mkApp3 (mkConst ``Except.error [0, 0]) (mkConst ``Val) (mkConst ``Val) v
-  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, r, c.heap, post] }
+  return { out, proof := mkAppN (mkConst ``Ends.done) #[g.world, g.config, ← g.post out, r, c.heap, nansOf s, post] }
 
 /-- The machine is about to call a Julia function. -/
 partial def call (g : Run) (c : Point) (s : Expr) : X Res := do
   let a := s.getAppArgs
-  let aroundIsPlain := a[5]! == g.around[2]! && a[7]! == g.around[3]! && a[8]! == g.around[4]! && a[9]! == g.around[5]!
+  let aroundIsPlain := a[5]! == g.around[2]! && a[7]!.getArg! 0 == g.around[3]! && a[8]! == g.around[4]! && a[9]! == g.around[5]!
   unless aroundIsPlain do return ← enter g c s
   let (shape, items) := (callShape (fun e => c.views.any (·.val == e)) a[6]!).run #[]
   if let some fit ← g.pattern.fit? c shape items then return ← recur g c s fit
@@ -1994,12 +1937,8 @@ partial def call (g : Run) (c : Point) (s : Expr) : X Res := do
       modify fun s => { s with mutual_ := true }
       throwError "it is part of a mutual recursion"
   let use (m : Summary) (fit : Fit) : X Res := do
-    let more ← match m.outcomes.memory with
-      | none => pure #[]
-      | some k => memory c k
     let fit ← owned c m.outcomes fit
-    let more := more ++ fit.parts m.outcomes
-    let callee := mkAppN (mkConst m.thm) (g.choices ++ fit.params ++ #[c.heap] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ more)
+    let callee := mkAppN (mkConst m.thm) (g.choices ++ fit.params ++ #[c.heap, nansOf s] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ fit.parts m.outcomes)
     after g c s fit m.outcomes callee (m.value.beta fit.params)
   for m in (← get).summaries ++ summariesExt.getState (← getEnv) do
     if let some fit ← m.pattern.fit? c shape items then return ← use m fit
@@ -2034,7 +1973,6 @@ partial def recur (g : Run) (c : Point) (s : Expr) (fit : Fit) (pass : Option (E
   if o.count.any (· > 0) then
     modify fun s => { s with now.wanted := some { o with count := none } }
     throwError "each level allocates"
-  if o.memory.isSome then throwError "each level needs room on the heap"
   let some ih := c.ih | do
     modify fun s => { s with now.recursive := true }
     throwError "it needs the induction hypothesis"
@@ -2044,7 +1982,7 @@ partial def recur (g : Run) (c : Point) (s : Expr) (fit : Fit) (pass : Option (E
   let equations := (← (c.params ++ fit.params).mapM fun x => (sizeEquations x : MetaM _)).flatten
   let some h ← bySizes? { c with sizes := equations } less | throwError "it calls itself with arguments that are not smaller:{indentExpr less}"
   let fit ← owned c o fit
-  let callee := mkAppN ih (fit.params ++ #[c.heap] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ fit.parts o ++ #[h])
+  let callee := mkAppN ih (fit.params ++ #[c.heap, nansOf s] ++ fit.values.map (·.val) ++ fit.floats ++ fit.values.map c.viewNow ++ fit.parts o ++ #[h])
   let z := g.self.beta fit.params
   match pass with
   | none => after g c s fit o callee z
@@ -2074,7 +2012,7 @@ partial def after (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcomes) (c
         let eq ← mkAppOptM (if sign then ``ite_eq_left else ``ite_eq_right) #[some q, some inst, some h, none, some x, some y]
         let z' := if sign then x else y
         let P ← withLocalDeclD `z o.type fun z => do
-          mkLambdaFVars #[z] (← endsE g.world g.config g.around (startE g.world g.config c.heap fit.call g.around) (← o.post g.world c.heap z own))
+          mkLambdaFVars #[z] (← endsE g.world g.config g.around (startE g.world g.config c.heap fit.call (nansOf s) g.around) (← o.post g.world c.heap z own))
         after g c s fit o (← mkEqMP (← mkCongrArg P eq) callee) z'
       if b.expr.isConstOf ``True then return ← decided c true (mkConst ``True.intro)
       if b.expr.isConstOf ``False then return ← decided c false (mkConst ``not_false)
@@ -2089,10 +2027,14 @@ partial def after (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcomes) (c
   let E ← o.returned.relation g.world c.heap own
   let α := o.returned.type
   let H := o.leaves g.world c.heap own
+  withLocalDeclD `nans (mkConst ``Nat) fun nans => do
   let withHeap (heap control : Expr) (e : Option Expr := none) : Expr :=
-    let a := (a.set! 2 heap).set! 6 control
+    let a := ((a.set! 2 heap).set! 6 control).set! 7 (choicesE around nans)
     mkAppN s.getAppFn (match e with | none => a | some e => a.set! 4 (mkApp3 (mkConst ``List.cons [0]) (mkConst ``Val) e a[4]!))
   let returning (v : Expr) := mkApp (mkConst ``Control.returning) v
+  let forNans (out pf : Expr) : MetaM Expr := do
+    if out.containsFVar nans.fvarId! then throwError nanReason
+    mkLambdaFVars #[nans] pf
   -- `k c heap` proves the claim about the state after the call, for the heap it leaves.
   let onHeap (body : Expr → MetaM Expr) (k : Point → Expr → X (Expr × Expr)) : X (Expr × Expr) := do
     if let some (_, s) := own then
@@ -2186,19 +2128,19 @@ partial def after (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcomes) (c
   if let some S := loop then
     let r ← finish z fun _ => mkConst ``loop_ok
     let #[callee, pf] := r.proof.getAppArgs | throwError "proof"
-    return { r with proof := mkAppN (mkConst ``loop_ok) #[g.world, g.config, S, ← g.post r.out, α, H, E, z, callee, pf] }
+    return { r with proof := mkAppN (mkConst ``loop_ok) #[g.world, g.config, S, ← g.post r.out, α, H, E, z, callee, ← forNans r.out pf] }
   let #[f, args] := a[6]!.getAppArgs | throwError "not a call"
   let common (out : Expr) : MetaM (Array Expr) := do
-    return #[g.world, g.config, ← g.post out, α, H, E, c.heap, f, args, F, exceptions]
+    return #[g.world, g.config, ← g.post out, α, H, E, c.heap, nansOf s, f, args, F, exceptions]
   if !o.throws then
     let r ← finish z fun _ => mkConst ``call_ok
     let #[callee, pf] := r.proof.getAppArgs | throwError "proof"
-    return { r with proof := mkAppN (mkConst ``call_ok) ((← common r.out) ++ #[z, callee, pf]) }
+    return { r with proof := mkAppN (mkConst ``call_ok) ((← common r.out) ++ #[z, callee, ← forNans r.out pf]) }
   match z.getAppFnArgs with
   | (``Except.ok, #[_, _, x]) =>
     let r ← finish x fun _ => mkConst ``call_ok'
     let #[callee, pf] := r.proof.getAppArgs | throwError "proof"
-    return { r with proof := mkAppN (mkConst ``call_ok') ((← common r.out) ++ #[z, x, ← mkEqRefl z, callee, pf]) }
+    return { r with proof := mkAppN (mkConst ``call_ok') ((← common r.out) ++ #[z, x, ← mkEqRefl z, callee, ← forNans r.out pf]) }
   | (``Except.error, #[_, _, e]) =>
     let ex := mkConst ``Val
     let named (v : Expr) : MetaM Expr := do
@@ -2211,7 +2153,7 @@ partial def after (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcomes) (c
       withLocalDeclD `hv q fun hv => do
         let r ← go g { c with known := (q, true, hv) :: c.known } (withHeap heap (unwinding v) (some v))
         return (r.out, ← mkLambdaFVars #[v, hv] r.proof)
-    return { out, proof := mkAppN (mkConst ``call_error) ((← common out) ++ #[z, e, ← mkEqRefl z, callee, pf]) }
+    return { out, proof := mkAppN (mkConst ``call_error) ((← common out) ++ #[z, e, ← mkEqRefl z, callee, ← forNans out pf]) }
   | _ => throwError "a result that is neither a value nor an exception"
 
 /-- Go on after a call that gives `z`, for each way in which it can end. -/
@@ -2219,7 +2161,7 @@ partial def splitResult (g : Run) (c : Point) (s : Expr) (fit : Fit) (o : Outcom
   let (error, α) := (mkConst ``JuliaError, o.returned.type)
   let own := if o.returned.changes then fit.values[0]?.bind fun v => v.own.map fun (s, _) => (v.val, s) else none
   let claim (z : Expr) : MetaM Expr := do
-    endsE g.world g.config g.around (startE g.world g.config c.heap fit.call g.around) (← o.post g.world c.heap z own)
+    endsE g.world g.config g.around (startE g.world g.config c.heap fit.call (nansOf s) g.around) (← o.post g.world c.heap z own)
   let end_ (name : Name) (ty : Expr) (ctor : Name) : X Res := withLocalDeclD name ty fun x => do
     let z := mkApp3 (mkConst ctor [0, 0]) error α x
     withLocalDeclD `h (← claim z) fun h => do
@@ -2255,9 +2197,9 @@ partial def enter (g : Run) (c : Point) (s : Expr) : X Res := do
     let ts := ts.appArg!
     let idsTy := resultTy (listTy (mkConst ``Nat))
     resolve g c s idsTy (mkApp3 (mkConst ``candidateMethods) w heap f) fun c ids h₂ => do
-      unless ids.isAppOf ``Result.ok do refuse s "a method table is missing"
+      unless ids.isAppOf ``Result.ok do stop s "a method table is missing"
       let ids := ids.appArg!
-      let some (r, h₃) ← (mostSpecificLemma s ids ts : M _) | refuse s "no method matches the call"
+      let some (r, h₃) ← (mostSpecificLemma s ids ts : M _) | stop s "no method matches the call"
       let pair := r.getAppArgs
       let (id, params) := (pair[2]!, pair[3]!)
       if ← isReturnTypeMethod w id then return ← resolve g c s stateTy (runE 1 s) fun c t pf => next g c s t pf
@@ -2292,14 +2234,15 @@ partial def summarize? (world : Expr) (p : Pattern) : X (Except (Option MessageD
 partial def summarize (world : Expr) (p : Pattern) (name : Option Name) (expected : Option View := none) : X Summary :=
   withLCtx {} {} <| withLocalDeclsDND nanDecls fun choices => do
     let config := mkAppN (mkConst ``withNaNs) (#[world] ++ choices)
-    withTheReader Cfg (fun cfg => { cfg with config }) (summarizeWith world config choices p name expected)
+    try withTheReader Cfg (fun cfg => { cfg with config }) (summarizeWith world config choices p name expected)
+    catch e => throw (runError e)
 
 partial def summarizeWith (world config : Expr) (choices : Array Expr) (p : Pattern) (name : Option Name) (expected : Option View) : X Summary := do
   let n := (← get).tried + 1
   modify fun s => { s with active := p :: s.active, now := {}, tried := n }
   let run (o : Option Outcomes) (recursive : Bool) : X (Expr × Expr) := do
     let selfTy ← withLocalDeclsDND p.params fun ps => mkForallFVars ps (match o with | some o => o.type | none => mkConst ``Unit)
-    withLocalDeclD `self selfTy fun self => withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => do
+    withLocalDeclD `self selfTy fun self => withLocalDeclsDND p.params fun ps => withLocalDeclD `heap heapTy fun heap => withLocalDeclD `nans (mkConst ``Nat) fun nans => do
       withLocalDeclsDND (p.values.map fun _ => (`v, valTy)) fun vals => p.withFloats ps fun raw decoded => do
         withLocalDeclsDND ((p.values.zip vals).map fun ((v, tree), a) => (`h, mkApp3 (mkConst v.at_) heap a (tree.beta ps))) fun hs => do
           let views := (p.values.zip (vals.zip hs)).map fun ((view, tree), val, proof) =>
@@ -2308,13 +2251,10 @@ partial def summarizeWith (world config : Expr) (choices : Array Expr) (p : Patt
           let ihTy ← match (if recursive then o else none), m with
             | some o, some m => p.theorem_ world config o (fun ps => return mkAppN self ps) (less := some m)
             | _, _ => pure (mkConst ``True)
-          let more ← match (← get).now.memory with
-            | none => pure #[]
-            | some k => pure #[(`tidy, tidyE world heap), (`room, ← roomE heap k)]
           let changes := (← get).now.changes
           let withParts (k : Option (Expr × Expr) → X (Expr × Expr)) : X (Expr × Expr) :=
             if changes then p.withParts heap vals ps fun s h => k (some (s, h)) else k none
-          withLocalDeclsDND more fun more => withParts fun own => withLocalDeclD `ih ihTy fun ih => withLocalDeclsDND aroundDecls fun around => do
+          withParts fun own => withLocalDeclD `ih ihTy fun ih => withLocalDeclsDND aroundDecls fun around => do
             let views := match own with
               | some own => views.map fun v => { v with own := some own }
               | none => views
@@ -2325,33 +2265,34 @@ partial def summarizeWith (world config : Expr) (choices : Array Expr) (p : Patt
             let c : Point := {
               world, heap, views, changed
               older := #[(heap, mkApp2 (mkConst ``Heap.Grown.refl) world heap)]
-              params := ps, tidy := more[0]?, sizes := more[1:].toArray
+              params := ps
               ih := if recursive then some ih else none }
-            let s := p.state world config heap ps vals raw around
+            let s := p.state world config heap nans ps vals raw around
             let r ← decodedResult g s (← if p.loop.isSome then go g c s else enter g c s) decoded
             let used (x : Expr) := r.out.containsFVar x.fvarId!
-            if vals.any used then throwError identityReason
-            if raw.any used || choices.any used then throwError nanReason
+            if vals.any used then
+              if ((← inferType r.out).find? (·.isConstOf ``Bool)).isSome then dependsOnIdentity
+              throwError identityReason
+            if raw.any used || choices.any used || used nans then throwError nanReason
             let value ← mkLambdaFVars (#[self] ++ ps) r.out
             let parts := match own with
               | some (s, h) => #[s, h]
               | none => #[]
-            let proof ← mkLambdaFVars (#[self] ++ ps ++ #[heap] ++ vals ++ raw ++ decoded ++ hs ++ more ++ parts ++ #[ih]) r.proof
+            let proof ← mkLambdaFVars (#[self] ++ ps ++ #[heap, nans] ++ vals ++ raw ++ decoded ++ hs ++ parts ++ #[ih]) r.proof
             return (value, proof)
   let rec attempt (o : Option Outcomes) (n : Nat) : X (Outcomes × Expr × Expr) := do
     let state ← getThe St
     let recursive := (← get).now.recursive
-    let memory := (← get).now.memory
     let changes := ((← get).now.changes, (← get).now.grows)
     let loops := (← get).now.loops
     let r ← try some <$> run o recursive catch e => do
-      if (← get).now.loops == loops && (← get).now.wanted.isNone && (← get).now.recursive == recursive && (← get).now.memory == memory && ((← get).now.changes, (← get).now.grows) == changes then throw e
+      if (← get).now.loops == loops && (← get).now.wanted.isNone && (← get).now.recursive == recursive && ((← get).now.changes, (← get).now.grows) == changes then throw e
       pure none
-    if let (some o, some r) := (o, r) then return ({ o with memory := (← get).now.memory }, r)
+    if let (some o, some r) := (o, r) then return (o, r)
     if n > 0 && (← get).now.loops != loops then
       modify fun s => { s with now.recursion := false, now.steps := 0 }
       return ← attempt o (n - 1)
-    if n > 0 && (((← get).now.changes, (← get).now.grows) != changes || (← get).now.wanted.isNone && o.isNone && (← get).now.memory != memory) then
+    if n > 0 && ((← get).now.changes, (← get).now.grows) != changes then
       modify fun s => { s with now.recursion := false, now.steps := 0 }
       return ← attempt none (n - 1)
     let some o := (← get).now.wanted <|> o | throwError "it never returns"
@@ -2431,7 +2372,7 @@ partial def summarizeWith (world config : Expr) (choices : Array Expr) (p : Patt
           let out := value.beta (#[f] ++ ps)
           let P ← withLocalDeclD `z o.type fun z => do
             let around := claim.getAppArgs
-            let own := if o.returned.changes then some (ys[p.params.size + 1]!, ys[k - 2]!) else none
+            let own := if o.returned.changes then some (ys[p.params.size + 2]!, ys[k - 2]!) else none
             mkLambdaFVars #[z] (mkAppN claim.getAppFn (around.set! 3 (← o.post world ys[p.params.size]! z own)))
           let some unfold ← getUnfoldEqnFor? selfName (nonRec := true) | throwError "no equation for {selfName}"
           let eq := mkApp2 (mkConst ``id [0]) (← mkEq (f.beta ps) out) (mkAppN (mkConst unfold) (live.map (ps[·]!)))
@@ -2458,21 +2399,21 @@ syntax (name := juliaFunction) "julia_function " ident bracketedBinder* (&" retu
 
 /-- A call returns a value representing `x`, or unwinds with an exception of the given Julia type. -/
 def _root_.J2L.CallReturnsOrThrows {α : Type} [JuliaPrim α] (w : World) (f : Val) (args : List Val)
-    (heap : Heap) (z : Except JuliaError α) (heap' : Heap) (cfg : J2L.Config := J2L.Config.forWorld w) : Prop :=
+    (heap : Heap) (z : Except JuliaError α) (heap' : Heap) (nans : Nat := 0) (cfg : J2L.Config := J2L.Config.forWorld w) : Prop :=
   match z with
-  | .ok x => ∃ v, CallReturns w f args heap v heap' cfg ∧ JuliaPrim.represents w x v
-  | .error e => ∃ v, typeNameOf w v = some e.typeName ∧ ∀ k : Around, ∃ n, run n (k.calling w heap f args cfg) =
-      { k.returning w heap' v cfg with exceptions := v :: k.exceptions, control := .unwinding v }
+  | .ok x => ∃ v, CallReturns w f args heap v heap' nans cfg ∧ JuliaPrim.represents w x v
+  | .error e => ∃ v, typeNameOf w v = some e.typeName ∧ ∃ nans', ∀ k : Around, ∃ n, run n (k.calling w heap f args nans cfg) =
+      { k.returning w heap' v nans' cfg with exceptions := v :: k.exceptions, control := .unwinding v }
 
-theorem returns_or_throws_of {w : World} {cfg : J2L.Config} {f : Val} {args : List Val} {heap : Heap}
+theorem returns_or_throws_of {w : World} {cfg : J2L.Config} {f : Val} {args : List Val} {heap : Heap} {nans : Nat}
     {α : Type} [JuliaPrim α] {z : Except JuliaError α} {H : Heap → Prop}
-    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (GivesOrThrows w H (IsPrim w) z)) :
-    ∃ heap', CallReturnsOrThrows w f args heap z heap' cfg ∧ H heap' := by
-  obtain ⟨_, heap', ⟨hh, hv⟩, hr⟩ := h
+    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, ⟨d, nans⟩, e, g⟩) (GivesOrThrows w H (IsPrim w) z)) :
+    ∃ heap', CallReturnsOrThrows w f args heap z heap' nans cfg ∧ H heap' := by
+  obtain ⟨_, heap', nans', ⟨hh, hv⟩, hr⟩ := h
   refine ⟨heap', ?_, hh⟩
   cases z <;> obtain ⟨v, rfl, he⟩ := hv
-  · exact ⟨v, he, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩
-  · exact ⟨v, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings, he⟩
+  · exact ⟨v, he, nans', fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩
+  · exact ⟨v, ⟨nans', fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩, he⟩
 
 theorem _root_.J2L.CallReturnsOrThrows.closed {w : World} {f : Val} {args : List Val} {heap : Heap}
     {α : Type} [JuliaPrim α] {z : Except JuliaError α} {H : Heap → Prop}
@@ -2488,34 +2429,34 @@ theorem _root_.J2L.CallReturnsOrThrows.closed {w : World} {f : Val} {args : List
     rw [ho, he, observedReturn, JuliaPrim.concrete w x v hv]
     exact ⟨hv, hh⟩
   | error e =>
-    obtain ⟨v, hv, h⟩ := hr
+    obtain ⟨v, hv, nans, h⟩ := hr
     obtain ⟨n, hn⟩ := h (.none w)
     refine ⟨n + 1, fun fuel hf => ?_⟩
     obtain ⟨m, rfl⟩ := Nat.le.dest hf
     have h₁ : run (n + 1) ((Around.none w).calling w heap f args) =
-        { (Around.none w).returning w heap' v with exceptions := [v], control := .finished (.threw v) } := by
+        { (Around.none w).returning w heap' v nans with exceptions := [v], control := .finished (.threw v) } := by
       rw [run_add, hn]; rfl
     unfold runOn
     rw [run_add, h₁, run_finished m _ (.threw v) rfl]
-    exact ⟨⟨v, rfl, hv⟩, hh⟩
+    exact ⟨J2L.EndsIn.threw hv, hh⟩
 
 /-- A call returns a value that stands for `x` by `At`, or unwinds with an exception of the given Julia type. -/
 def _root_.J2L.CallGivesOrThrows {α : Type} (w : World) (At : Heap → Val → α → Prop) (f : Val) (args : List Val)
-    (heap : Heap) (z : Except JuliaError α) (heap' : Heap) (cfg : J2L.Config := J2L.Config.forWorld w) : Prop :=
+    (heap : Heap) (z : Except JuliaError α) (heap' : Heap) (nans : Nat := 0) (cfg : J2L.Config := J2L.Config.forWorld w) : Prop :=
   match z with
-  | .ok x => ∃ v, CallReturns w f args heap v heap' cfg ∧ At heap' v x
-  | .error e => ∃ v, typeNameOf w v = some e.typeName ∧ ∀ k : Around, ∃ n, run n (k.calling w heap f args cfg) =
-      { k.returning w heap' v cfg with exceptions := v :: k.exceptions, control := .unwinding v }
+  | .ok x => ∃ v, CallReturns w f args heap v heap' nans cfg ∧ At heap' v x
+  | .error e => ∃ v, typeNameOf w v = some e.typeName ∧ ∃ nans', ∀ k : Around, ∃ n, run n (k.calling w heap f args nans cfg) =
+      { k.returning w heap' v nans' cfg with exceptions := v :: k.exceptions, control := .unwinding v }
 
-theorem gives_or_throws_of {w : World} {cfg : J2L.Config} {f : Val} {args : List Val} {heap : Heap}
+theorem gives_or_throws_of {w : World} {cfg : J2L.Config} {f : Val} {args : List Val} {heap : Heap} {nans : Nat}
     {α : Type} {At : Heap → Val → α → Prop} {z : Except JuliaError α} {H : Heap → Prop}
-    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, d, e, g⟩) (GivesOrThrows w H At z)) :
-    ∃ heap', CallGivesOrThrows w At f args heap z heap' cfg ∧ H heap' := by
-  obtain ⟨_, heap', ⟨hh, hv⟩, hr⟩ := h
+    (h : Ends w cfg (fun a b c d e g => ⟨w, cfg, heap, a, b, c, .call f args, ⟨d, nans⟩, e, g⟩) (GivesOrThrows w H At z)) :
+    ∃ heap', CallGivesOrThrows w At f args heap z heap' nans cfg ∧ H heap' := by
+  obtain ⟨_, heap', nans', ⟨hh, hv⟩, hr⟩ := h
   refine ⟨heap', ?_, hh⟩
   cases z <;> obtain ⟨v, rfl, he⟩ := hv
-  · exact ⟨v, he, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩
-  · exact ⟨v, fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings, he⟩
+  · exact ⟨v, he, nans', fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩
+  · exact ⟨v, ⟨nans', fun k => hr k.rest k.exceptions k.scope k.muladds k.nextTVar k.bindings⟩, he⟩
 
 theorem _root_.J2L.CallGivesOrThrows.closed {w : World} {f : Val} {args : List Val} {heap : Heap}
     {α : Type} {At : Heap → Val → α → Prop} {z : Except JuliaError α} {H : Heap → Prop}
@@ -2533,12 +2474,12 @@ theorem _root_.J2L.CallGivesOrThrows.closed {w : World} {f : Val} {args : List V
     obtain ⟨ho, he⟩ := hn fuel hf
     exact ⟨⟨v, ho, he ▸ hv⟩, he ▸ hh⟩
   | error e =>
-    obtain ⟨v, hv, h⟩ := hr
+    obtain ⟨v, hv, nans, h⟩ := hr
     obtain ⟨n, hn⟩ := h (.none w)
     refine ⟨n + 1, fun fuel hf => ?_⟩
     obtain ⟨m, rfl⟩ := Nat.le.dest hf
     have h₁ : run (n + 1) ((Around.none w).calling w heap f args) =
-        { (Around.none w).returning w heap' v with exceptions := [v], control := .finished (.threw v) } := by
+        { (Around.none w).returning w heap' v nans with exceptions := [v], control := .finished (.threw v) } := by
       rw [run_add, hn]; rfl
     unfold runOn
     rw [run_add, h₁, run_finished m _ (.threw v) rfl]
@@ -2553,12 +2494,13 @@ def agreement (m : Summary) (world f : Expr) (args : Array Expr → Array Expr �
     let xs := all[nanDecls.size:].toArray
     let ps := xs[:m.pattern.params.size].toArray
     let heap := xs[ps.size]!
-    let start := ps.size + 1 + m.pattern.values.size
-    let vals := xs[ps.size + 1 : start].toArray
+    let nans := xs[ps.size + 1]!
+    let start := ps.size + 2 + m.pattern.values.size
+    let vals := xs[ps.size + 2 : start].toArray
     let floats := m.pattern.floats
     let raw := xs[start : start + floats.size].toArray
     let decoded := xs[start + floats.size : start + 2 * floats.size].toArray
-    let binders := choices ++ xs[:start].toArray ++ xs[start + 2 * floats.size:].toArray
+    let binders := choices ++ ps ++ #[heap] ++ vals ++ xs[start + 2 * floats.size:].toArray
     let ran := mkAppN (mkConst m.thm) all
     let x := m.value.beta ps
     let α := m.outcomes.returned.type
@@ -2580,20 +2522,22 @@ def agreement (m : Summary) (world f : Expr) (args : Array Expr → Array Expr �
       throwError "a method that can throw must return a value that a Lean type describes"
     let (binders, proof) ← if m.outcomes.throws && !(m.outcomes.returned matches .number _) then do
         let At ← m.outcomes.returned.relation world heap own
-        pure (binders, mkAppN (mkConst ``gives_or_throws_of) #[world, config, f, args, heap, α, At, x, H, ran])
+        pure (binders, mkAppN (mkConst ``gives_or_throws_of) #[world, config, f, args, heap, nans, α, At, x, H, ran])
       else match m.outcomes.returned, m.outcomes.allocates with
       | .number _, _ => do
         let inst ← synthInstance (mkApp (mkConst ``JuliaPrim) α)
         let thm := if m.outcomes.throws then ``returns_or_throws_of else ``returns_represented_of
-        pure (binders, mkAppN (mkConst thm) #[world, config, f, args, heap, α, inst, x, H, ran])
-      | .nothing, false => pure (binders, mkAppN (mkConst ``returns_nothing_of) #[world, config, f, args, heap, x, ran])
+        pure (binders, mkAppN (mkConst thm) #[world, config, f, args, heap, nans, α, inst, x, H, ran])
+      | .nothing, false => pure (binders, mkAppN (mkConst ``returns_nothing_of) #[world, config, f, args, heap, nans, x, ran])
       | .object _, _ | .change .., _ =>
         let At ← m.outcomes.returned.relation world heap own
-        pure (binders, mkAppN (mkConst ``returns_object_of) #[world, config, f, args, heap, α, At, x, H, ran])
+        pure (binders, mkAppN (mkConst ``returns_object_of) #[world, config, f, args, heap, nans, α, At, x, H, ran])
       | .update v, _ =>
-        pure (binders, mkAppN (mkConst ``returns_update_of) #[world, config, f, args, heap, α, mkConst v.owns, vals[0]!, xs[k - 2]!, x, H, ran])
+        pure (binders, mkAppN (mkConst ``returns_update_of) #[world, config, f, args, heap, nans, α, mkConst v.owns, vals[0]!, xs[k - 2]!, x, H, ran])
       | _, _ => throwError "a result of this kind has no readable statement yet"
-    let mut proof := proof
+    -- A user who leaves `nans` out gets the theorem for a run that starts with this call.
+    let first ← mkAppM ``optParam #[mkConst ``Nat, mkNatLit 0]
+    let mut proof := .lam `nans first (proof.abstract #[nans]) .default
     for ((e, i), (b, h)) in (floats.zip (raw.zip decoded)).reverse do
       let C ← withLocalDeclD `v (mkConst ``Val) fun v => do
         let p := (← inferType proof).replace fun t =>
@@ -2687,7 +2631,7 @@ where
         return ((← get).summaries.push m, type, value)
       let start : M (Array Summary × Expr × Expr) := do
         run.run' {}
-      let ((ms, type, value), _) ← (start.run { world, base := name, globals, maxSteps := stepsPerMethod, unknownParts := true }).run {}
+      let ((ms, type, value), _) ← (start.run { world, base := name, globals, unknownParts := true }).run {}
       let general := name ++ `agreesWithNaNs
       addDecl (.thmDecl { name := general, levelParams := [], type, value })
       let cfg := mkApp (mkConst ``Config.forWorld) world
@@ -2695,16 +2639,13 @@ where
       let type := (← instantiateForall type defaults).replace fun t =>
         if t.isAppOfArity ``withNaNs 3 then some cfg else none
       addDecl (.thmDecl { name := name ++ `agrees, levelParams := [], type, value := mkAppN (mkConst general) defaults })
-      let bound := match ms.back?.bind (·.outcomes.memory) with
-        | none => ""
-        | some k => s!"\n\n`heap.size + {k} < 2 ^ 21` leaves room for {k} more objects below the interpreter's limit of about \
-            two million objects. `heap.Tidy` requires each shared empty memory on the heap to have the form the runtime allocates."
       let action := if ms.back!.outcomes.throws then "returns the value or throws the type of exception" else "returns what"
       addDocStringCore (name ++ `agrees) s!"On any heap that holds the arguments, and whatever frames wait for it, the unmodified \
-        interpreter's call {action} `{name}` says.{bound}"
+        interpreter's call {action} `{name}` says."
       -- The same for a call that starts the machine.
       let (type, value) ← forallTelescope type fun xs claim => do
-        let h := mkAppN (mkConst (name ++ `agrees)) xs
+        let h := mkAppN (mkConst (name ++ `agrees)) (xs.pop.push (mkNatLit 0))
+        let xs := xs.pop
         let o := ms.back!.outcomes
         let pf ← match o.returned with
           | .number ty =>

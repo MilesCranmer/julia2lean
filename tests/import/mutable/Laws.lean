@@ -52,11 +52,12 @@ theorem swap_twice (x : Both) : swap! (swap! x) = x := rfl
 
 theorem win_keeps_level (g : Game) : (win! g).level = g.level := rfl
 
-/-- `value` changes nothing: after the call the object is still `c`. -/
-theorem value_changes_nothing (c : Counter) (v : Val) (memory : Heap) (h : JuliaType.placed session c (sessionHeap session) v memory) :
+/-- `value` changes nothing: if Julia has enough memory for the call, the object is still `c` after it. -/
+theorem value_changes_nothing (c : Counter) (v : Val) (memory : Heap) (h : JuliaType.placed session c (sessionHeap session) v memory)
+    (enoughMemory : ¬RunsOutOfMemoryIn session (Config.forWorld session) memory value.julia [v]) :
     ∃ enough, ∀ fuel, enough ≤ fuel →
       JuliaType.represents session (run fuel (startIn session (Config.forWorld session) memory value.julia [v])).heap c v := by
-  obtain ⟨enough, ends⟩ := value.agrees c v memory h
+  obtain ⟨enough, ends⟩ := value.agrees c v memory h none enoughMemory
   refine ⟨enough, fun fuel hf => ?_⟩
   obtain ⟨_, _, h⟩ := EndsIn.returned (ends fuel hf)
   exact h.2

@@ -10,16 +10,17 @@ call_target(src, st) = Meta.isexpr(st, :call) ? known_operand(src, st.args[1]) :
 """Can a value of type `T` be a float or have one in a field?"""
 holdsfloat(T) = typeintersect(T, AbstractFloat) !== Union{} || isbitstype(T) && any(holdsfloat, fieldtypes(T))
 
+const FLOAT_ARITHMETIC = (:add_float, :sub_float, :mul_float, :div_float, :neg_float,
+    :add_float_fast, :sub_float_fast, :mul_float_fast, :div_float_fast, :neg_float_fast,
+    :muladd_float, :fma_float, :min_float, :max_float, :sqrt_llvm, :sqrt_llvm_fast,
+    :ceil_llvm, :floor_llvm, :rint_llvm, :trunc_llvm)
 function floating_arithmetic(src, i)
     st = src.code[i]
     Meta.isexpr(st, :invoke) && return holdsfloat(operand_type(src, Core.SSAValue(i)))
     Meta.isexpr(st, :call) || return false
     f = call_target(src, st)
     f isa Core.IntrinsicFunction || return !(f isa Core.Builtin)  # unresolved call
-    nameof(f) in (:add_float, :sub_float, :mul_float, :div_float, :neg_float,
-                  :add_float_fast, :sub_float_fast, :mul_float_fast, :div_float_fast, :neg_float_fast,
-                  :muladd_float, :fma_float, :min_float, :max_float, :sqrt_llvm, :sqrt_llvm_fast,
-                  :ceil_llvm, :floor_llvm, :rint_llvm, :trunc_llvm)
+    nameof(f) in FLOAT_ARITHMETIC
 end
 
 """The statements of the body of each `@simd` loop in lowered code, without the loop's test."""
@@ -34,6 +35,11 @@ function simd_bodies(code)
     bodies
 end
 
+function simd_message(m, advice=true)
+    reason = "@simd in $(m.name) lets Julia change the order of floating-point operations and round differently"
+    advice ? "$reason. Write a plain loop without @simd instead" :
+        "$reason. To fix the order, use a plain loop instead of calling this method"
+end
 """Why a call of `mi` that runs the statements `ran` of its lowered code `src` can give different
 floating-point results in compiled Julia, or `nothing`."""
 function simd_reason(mi, interp, src, ran=eachindex(src.code))
@@ -42,7 +48,7 @@ function simd_reason(mi, interp, src, ran=eachindex(src.code))
     # Base.mapreduce_impl calls an operator parameter, which can be integer or float addition.
     opt = Core.Compiler.typeinf_code(interp, mi, true)
     opt !== nothing && !any(i -> floating_arithmetic(opt, i), eachindex(opt.code)) && return nothing
-    "@simd in $(mi.def.name) lets Julia change the order of floating-point operations and round differently. Write a plain loop without @simd instead"
+    simd_message(mi.def)
 end
 
 """The bits of the integer type `T` in LLVM, where a `Bool` has one."""

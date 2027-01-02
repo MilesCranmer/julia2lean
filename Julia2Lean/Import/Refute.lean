@@ -1,4 +1,5 @@
 import Lean.Elab.Tactic.BVDecide
+import Lean.Meta.Tactic.Cbv
 import Std.Tactic.BVDecide
 import Julia2Lean.Import.Files
 import Julia2Lean.Import.Method
@@ -13,7 +14,7 @@ A variable can be a number, a Boolean, a value of a type that `import_julia` wro
 
 It tries extreme and small values and the constants of the law, then asks the SAT solver
 behind `bv_decide`. The proof only uses the kernel's evaluation of `P` at the values found.
-Then real Julia runs the imported functions that the law mentions on these values.
+Then real Julia runs the calls for which Lean gives a defined result.
 -/
 
 namespace J2L.Refute
@@ -106,13 +107,14 @@ partial def hasPart (p : Import.DataTy → Bool) (t : Import.DataTy) : Bool := p
 /-- How the values of `ty` are made, if `refute` can make them. -/
 partial def made? (ty : Expr) : MetaM (Option Import.DataTy) := do
   let some t ← Import.DataTy.of? ty | return none
-  if hasPart (· matches .string | .symbol) t then return none
+  if hasPart (· matches .symbol) t then return none
   for e in elements t do unless (← made? e.E).isSome do return none
   return some t
 where
-  /-- The types of the elements of the vectors in a value. -/
+  /-- Element types that need their own samples. Memory reference slots have a separate sampler. -/
   elements : Import.DataTy → List Import.Ty
-    | .vector e => [e]
+    | .vector e | .matrix e => [e]
+    | .memory e => if e.memoryElem.isAppOf ``Option then [] else [e]
     | .tuple parts | .struct _ _ parts => parts.attach.flatMap fun ⟨t, _⟩ => elements t
     | .cases _ alternatives => alternatives.attach.flatMap fun ⟨(_, t), _⟩ => elements t
     | _ => []
@@ -141,11 +143,32 @@ private partial def madeSamples (t : Import.DataTy) (primitive : Expr → Nat �
   let mut groups := #[]
   for k in shapes.take count do
     let columns ← (← t.numberTypes `x k).toArray.mapM fun (_, part) => do
-      if let .vector e := part then
-        let elements ← if (width? e.E).isSome then primitive e.E (each / 2) else do
+      match part with
+      | .string => return #["", "a", " ", "ab", "é", "αβ", "A\x00B", "a\"b", "東京"].map mkStrLit
+      | .vector e | .matrix e | .memory e =>
+        let memory := part matches .memory _
+        let E := if memory then e.memoryElem else e.E
+        let elements ← if E.isAppOf ``Option then do
+          let present ← ["a", "b", "", "x", "é"].mapM fun s => do
+            let x := mkStrLit s
+            mkSome e.E (if e.E.isConstOf ``JuliaSymbol then mkApp (mkConst ``JuliaSymbol.mk) x else x)
+          pure ((← mkNone e.E) :: present)
+        else if (width? e.E).isSome then primitive e.E (each / 2) else do
           let some t ← made? e.E | throwError "refute: unsupported type {e.E}"
           madeSamples t primitive (each / 2) seed
-        return (← vectors e.E elements.toArray).toArray
+        if part matches .matrix _ then
+          let elements := elements.toArray
+          let shapes := [(0, 0), (0, 2), (2, 0), (1, 1), (2, 1), (1, 2), (2, 2), (2, 3), (3, 2)]
+          let mut matrices := #[]
+          for k in [:max 1 (each / shapes.length + 1)] do
+            for (rows, cols) in shapes do
+              let data ← mkArrayLit E ((List.range (rows * cols)).map fun i => elements[(k + i) % elements.size]!)
+              matrices := matrices.push (mkApp5 (mkConst ``JuliaMatrix.mk) E (mkNatLit rows) (mkNatLit cols) data (← mkEqRefl (mkNatLit (rows * cols))))
+          return matrices
+        let xs ← vectors E elements.toArray
+        if memory then return (xs.map (mkApp2 (mkConst ``JuliaMemory.mk) E)).toArray
+        return xs.toArray
+      | _ => pure ()
       let (ty, around) ← numberIn part
       let isChar := (around.bind (Import.dataTypes.getState (← getEnv)).find?).any (·.julia == "Char")
       let usual ← if isChar then usualCharacters.mapM (ofBits ty.E) else pure []
@@ -299,7 +322,8 @@ def importedCalls (e : Expr) (replay := false) : MetaM (Array (Expr × JuliaMeth
     | _ => found
   -- A function without all its arguments is not a call.
   (go e #[]).filterM fun (e, m) => do
-    if e.hasLooseBVars || e.hasFVar || (← whnf (← inferType e)).isForall then
+    let concrete ← if e.hasLooseBVars || e.hasFVar then pure false else return !(← whnf (← inferType e)).isForall
+    unless concrete do
       if replay then throwError "refute: could not run `{m.call}` in Julia: it is not applied to concrete arguments"
       return false
     return true
@@ -371,8 +395,29 @@ def unfoldImported (e : Expr) : MetaM Expr := do
     guard (!hasView info.type)
     info.value?
 
-/-- Compiled evaluation filters the Cartesian product. Only `disprove?` can certify a
-counterexample: in particular, compiled arithmetic may keep a different NaN payload. -/
+initialize registerTraceClass `julia.refute
+
+/-- A loop inside a helper may need its unfolding equations. Compute just the first
+counterexample that the kernel's direct evaluation could not certify. -/
+private def byCbv? (p : Expr) : MetaM (Option Expr) := do
+  let saved ← Meta.saveState
+  tryCatchRuntimeEx (withTheReader Core.Context ({ · with maxHeartbeats := 40000000 }) <| withCurrHeartbeats do
+    let goal ← mkFreshExprMVar (mkNot p)
+    let [decideGoal] ← goal.mvarId!.applyConst ``of_decide_eq_true | throwError "cannot decide the negated law"
+    Lean.Meta.Tactic.Cbv.cbvDecideGoal decideGoal
+    let proof ← instantiateMVars goal
+    checkWithKernel proof
+    for c in proof.getUsedConstants do
+      unless (← collectAxioms c).all (· ∈ [``propext, ``Classical.choice, ``Quot.sound]) do
+        throwError "counterexample depends on extra axioms through {c}"
+    return some proof) fun e => do
+      saved.restore
+      if e.isInterrupt then throw e
+      trace[julia.refute] "cbv failed: {e.toMessageData}"
+      return none
+
+/-- Compiled evaluation filters the Cartesian product. A proof is still needed:
+in particular, compiled arithmetic may keep a different NaN payload. -/
 unsafe def byCompiledSamples (values : List (List Expr)) (body : Expr) : MetaM (Option (Array Expr × Expr)) := do
   let columns := values.map List.toArray
   -- Every choice for `muladd` meets every sample of the numbers.
@@ -412,6 +457,7 @@ unsafe def byCompiledSamples (values : List (List Expr)) (body : Expr) : MetaM (
     if let some h ← disprove? body vs then return some (vs, h)
     unproved := unproved <|> some vs
   if let some vs := unproved then
+    if let some h ← byCbv? (body.instantiateRev vs) then return some (vs, h)
     throwError "refute: this law is false when Lean runs it at {vs}, but Lean could not prove that"
   return none
 
@@ -546,18 +592,42 @@ partial def juliaValue (t : Import.DataTy) (v : Expr) : MetaM (String × String)
     let fields ← (parts.zip xs.toList).mapM fun (t, x) => juliaValue t x
     return (fields.map (·.1), String.join (fields.map (·.2 ++ ", ")))
   match t with
+  | .string =>
+    let text := quoteJulia (← Import.evalString v)
+    return (text, text)
   | .prim p =>
     let some (made, _) ← juliaNumber p.E v | throwError "refute: expected a number, got {v}"
     return ((← treeText v).2, made)
+  | .symbol =>
+    let text := JuliaText.text (JuliaSymbol.mk (← Import.evalString (mkApp (mkConst ``JuliaSymbol.name) v)))
+    return (text, text)
+  | .memory e =>
+    let some ty ← Import.DataTy.of? e.E | throwError "refute: values of {julia} are not supported"
+    let E := e.memoryElem
+    let xs ← arrayItems (mkApp2 (mkConst ``JuliaMemory.data) E v)
+    let alloc := s!"{julia}(undef, {xs.length})"
+    let mut writes := ""
+    for x in xs, i in [:xs.length] do
+      let mut value := x
+      if E.isAppOf ``Option then
+        let slot ← Import.kw x
+        if slot.isAppOf ``Option.none then continue
+        let (``Option.some, #[_, y]) := slot.getAppFnArgs | throwError "refute: expected a reference slot, got {x}"
+        value := y
+      let (_, made) ← juliaValue ty value
+      writes := writes ++ s!"m[{i+1}] = {made}; "
+    let text := if writes.isEmpty then alloc else s!"(let m = {alloc}; {writes}m end)"
+    return (text, text)
+  | .matrix e =>
+    let (``JuliaMatrix.mk, #[_, rows, cols, data, _]) := (← Import.kw v).getAppFnArgs
+      | throwError "refute: expected a matrix, got {v}"
+    let some r ← getNatValue? rows | throwError "refute: unknown number of rows"
+    let some c ← getNatValue? cols | throwError "refute: unknown number of columns"
+    let (text, made) ← juliaValue (.vector e) data
+    return (s!"reshape({text}, {r}, {c})", s!"reshape({made}, {r}, {c})")
   | .vector e =>
-    let rec items (l : Expr) : MetaM (List Expr) := do
-      match (← Import.kw l).getAppFnArgs with
-      | (``List.cons, #[_, x, rest]) => return x :: (← items rest)
-      | (``List.nil, _) => return []
-      | _ => throwError "refute: expected the elements of a vector, got {l}"
-    let (``Array.mk, #[_, l]) := (← Import.kw v).getAppFnArgs | throwError "refute: expected a vector, got {v}"
     let some e ← Import.DataTy.of? e.E | throwError "refute: values of {julia} are not supported"
-    let items ← (← items l).mapM (juliaValue e)
+    let items ← (← arrayItems v).mapM (juliaValue e)
     let T := e.julia env
     let list (xs : List String) : String := s!"[{", ".intercalate xs}]"
     -- Without its type, Julia takes `[]` for a vector of anything and `[1]` for one of `Int64`.
@@ -597,6 +667,15 @@ partial def juliaValue (t : Import.DataTy) (v : Expr) : MetaM (String × String)
     | .nothing => return ("nothing", "nothing")
     | t => juliaValue t v.appArg!
   | _ => throwError "refute: values of {julia} are not supported"
+where
+  arrayItems (v : Expr) : MetaM (List Expr) := do
+    let rec items (l : Expr) : MetaM (List Expr) := do
+      match (← Import.kw l).getAppFnArgs with
+      | (``List.cons, #[_, x, rest]) => return x :: (← items rest)
+      | (``List.nil, _) => return []
+      | _ => throwError "refute: expected array elements, got {l}"
+    let (``Array.mk, #[_, l]) := (← Import.kw v).getAppFnArgs | throwError "refute: expected an array, got {v}"
+    items l
 
 /-- A result with its floats in decimals and its characters as Julia writes them. -/
 def readableResult (s : String) : String :=
@@ -667,19 +746,12 @@ unsafe def askJulia (p : Expr) (named : Array (Expr × Name) := #[]) : TermElabM
       if treeCall then return ← Import.resultText m actual.getAppArgs actual
       let some value := (← getConstInfo m.name).value? | throwError "`{m.name}` has no value"
       Import.resultText m (← args.filterM fun a => return !Import.isFused (← inferType a)) ((Import.limitLoops (← getEnv) (mkRawNatLit 1000000) value).beta args)
-    let inLean ← evalExpr String (mkConst ``String) (← result actual.getAppArgs)
+    let display := s!"{m.call}({", ".intercalate names.toList})"
+    let some inLean ← evalExpr (Option String) Import.resultTextType (← result actual.getAppArgs) |
+      lines := lines.push m!"{display} gives `undefined` in Lean. Julia does not define the result here.{m.undefinedSites}"
+      continue
     let folder := (← findOLean m.module).parent.getD "."
-    let original ← IO.FS.readFile (folder / "path")
-    let source := folder / "source" / (System.FilePath.mk original).fileName.getD "source.jl"
-    let (cmd, args) ← Import.juliaCommand (← IO.FS.readFile (folder / "project"))
-    let translator ← Import.translatorFolder
-    let args := args ++ #["--startup-file=no", (translator / "import.jl").toString]
-    let run (more : Array String) (seconds : Nat) := Import.runJobs #[{ name := `julia, needs := #[], start := Import.spawn cmd (args ++ more) }] 1 seconds IO.checkCanceled
-    -- Julia compiles the translator when it runs it for the first time, which takes longer than a call may.
-    if let some library := translator.parent then
-      unless ← (library / ".lake" / "build" / "julia").pathExists do discard <| run #["--compile"] 600
-    let done ← run #["--call", source.toString, original, call] patience
-    let some (some f) := done.find? `julia | throwError "Julia did not finish {call} within {patience} seconds"
+    let some f ← Import.callJulia folder "--call" #[call] patience | throwError "Julia did not finish {call} within {patience} seconds"
     -- After the result there can be a remark about the arguments.
     let line :: remarks := f.stdout.trimAscii.toString.splitOn "\n" | unreachable!
     if f.exitCode != 0 then throwError "Julia could not run {call} (exit {f.exitCode}): {f.stderr}"
@@ -688,14 +760,16 @@ unsafe def askJulia (p : Expr) (named : Array (Expr × Name) := #[]) : TermElabM
     let nan := Import.nanBits? (returned line) (returned inLean)
     let agrees ← if !treeCall then Import.compareText m.name (pure raws) line inLean (rounding.getD (0, 0))
       else pure (Import.withoutPayloads line == Import.withoutPayloads inLean && (nan.isSome || !["NaN", "NaN32"].contains (returned inLean)))
-    let display := s!"{m.call}({", ".intercalate names.toList})"
     if let (false, some r) := (agrees, rounding) then
       -- Julia may have rounded in another way than the counterexample says.
       let choice ← mkArrow (mkConst ``Nat) (mkConst ``Bool)
       let f ← withLocalDeclD `fused choice fun fused => do
         mkLambdaFVars #[fused] (← result (← actual.getAppArgs.mapM fun a => return if Import.isFused (← inferType a) then fused else a))
-      let f ← evalExpr ((Nat → Bool) → String) (← mkArrow choice (mkConst ``String)) f
-      if ← Import.roundings.anyM fun r => do return ← Import.compareText m.name (pure raws) line (f (Import.fusedBy r.1 r.2)) r then
+      let f ← evalExpr ((Nat → Bool) → Option String) (← mkArrow choice Import.resultTextType) f
+      if ← Import.roundings.anyM fun r => do
+        let some text := f (Import.fusedBy r.1 r.2) | return false
+        Import.compareText m.name (pure raws) line text r
+      then
         lines := lines.push m!"{said display inLean} if {roundingText r}. Julia may do that, although {said display line} here"
         continue
     unless agrees do
@@ -742,10 +816,10 @@ syntax (name := refute) "refute" : tactic
   let (vars, body) ← peel (← zetaReduce all) #[]
   if vars.isEmpty then throwError "refute: the goal is not a law about numbers, Booleans, values of imported types or registered views"
   let types ← vars.toList.mapM fun (_, ty) => do if (← Import.viewOf? ty).isSome then return none else made? ty
-  -- The solver knows integers and Booleans, but no vectors of any length.
+  -- The solver knows integers and Booleans, but no arrays of arbitrary length.
   let sampleOnly := types.any fun
     | none => true
-    | some t => hasPart (· matches .prim .float64 | .prim .float32 | .vector _) t
+    | some t => hasPart (· matches .prim .float64 | .prim .float32 | .vector _ | .matrix _ | .memory _ | .string) t
   let compiled := sampleOnly || types.any fun
     | some (.prim _) => false
     | _ => true
@@ -759,7 +833,12 @@ syntax (name := refute) "refute" : tactic
   let numerals := constants unfolded
   let literals ← if sampleOnly then floatLiterals unfolded else pure []
   let values ← vars.toList.mapIdxM fun i (_, ty) => inputSamples ty numerals literals count i
-  let found ← match ← if compiled then byCompiledSamples values body else bySamples values body #[] with
+  -- The kernel cannot run a loop inside a helper.
+  let loops := unfolded.getUsedConstants.any (Import.usesAny (← getEnv) [``whileLoop, ``whileLoop?, ``recursion])
+  let sampled ← if compiled then byCompiledSamples values body else do
+    let found ← bySamples values body #[]
+    if found.isNone && loops then byCompiledSamples values body else pure found
+  let found ← match sampled with
     | some r => pure (some r)
     | none => do
       if sampleOnly then throwError "refute: the sampled inputs give no counterexample"

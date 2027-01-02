@@ -248,7 +248,7 @@ done
 echo 'ok    no warning about views that cover every object'
 # refused FUNCTION REASON
 refused() { grep -Eq "$1\(.*not imported: .*$2" "$log" || fail "the reason why $1 is refused"; echo "ok    $(grep -Eo "$1\(.*not imported.*" "$log")"; }
-refused ring_walk_self 'object identity'
+refused ring_walk_self '(object identity|goes along a .* in a loop)'
 ! grep -q 'ends quickly in Julia' "$log" || fail 'samples of a view with open places'
 
 cat > Impossible.lean <<'EOF2'

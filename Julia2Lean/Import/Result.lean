@@ -1,4 +1,6 @@
 import Julia2Lean.Import.Data
+import Julia2Lean.Import.PlaceData
+import Julia2Lean.Import.PlaceLocalMemory
 import Julia2Lean.Import.Does
 import Julia2Lean.Import.WhileLoop
 
@@ -6,23 +8,25 @@ import Julia2Lean.Import.WhileLoop
 # What `f.agrees` says
 
 An imported function returns a plain value (`JuliaType`), `Except JuliaError α` when the Julia method can
-throw, and `Option` of either when it may never return. `Agrees` ties such a result to the
-interpreter.
+throw or a result is undefined, and `Option` of either when it may never return. `Agrees` ties each
+defined result to the interpreter.
 -/
 
-/-- An exception, by its Julia type. -/
+/-- An exception by its Julia type, or an undefined result. -/
 inductive JuliaError where
   | ArgumentError | AssertionError | BoundsError | DimensionMismatch | DivideError | DomainError
   | ErrorException | InexactError | KeyError | MethodError | OverflowError | TypeError
   | UndefRefError | UndefVarError
   /-- Any other exception type, by its full name, such as `"Main.MyError"`. -/
   | other (name : String)
+  /-- The agreement theorem makes no claim about this input. -/
+  | undefined
   deriving DecidableEq, Repr, Inhabited
 
 /-! `refute` and `decide` compare results. -/
 deriving instance DecidableEq for Except
 
-/-- The full name of the Julia type. -/
+/-- The full name of the Julia exception type, or `"undefined"` for an undefined result. -/
 def JuliaError.typeName : JuliaError → String
   | .ArgumentError => "Core.ArgumentError"
   | .AssertionError => "Core.AssertionError"
@@ -39,6 +43,7 @@ def JuliaError.typeName : JuliaError → String
   | .UndefRefError => "Core.UndefRefError"
   | .UndefVarError => "Core.UndefVarError"
   | .other name => name
+  | .undefined => "undefined"
 
 namespace J2L
 
@@ -47,38 +52,67 @@ def typeNameOf (w : World) : Val → Option String
   | .bits (.dt n _) _ _ | .struct_ (.dt n _) _ => (w.typenames[n]?).map (·.name)
   | _ => none
 
-/-- A run with this outcome, which leaves `heap` in memory, threw the exception that `r` names, or, for `r = .ok x`, returned a
-value `v` such that `means x v heap`. -/
+/-- A run threw the exception that `r` names, or, for `r = .ok x`, returned a value `v` such that
+`means x v heap`. For `.error .undefined` there is no condition on the outcome or heap. -/
 def EndsIn {R : Type} (w : World) (means : R → Val → Heap → Prop) (r : Except JuliaError R) (outcome : Outcome) (heap : Heap) : Prop :=
   match r with
   | .ok x => match outcome with
     | .returned v => means x v heap
     | _ => False
+  | .error .undefined => True
   | .error error => ∃ x, outcome = .threw x ∧ typeNameOf w x = some error.typeName
+
+theorem EndsIn.threw {R : Type} {w : World} {means : R → Val → Heap → Prop} {e : JuliaError} {v : Val} {heap : Heap}
+    (h : typeNameOf w v = some e.typeName) : EndsIn w means (.error e) (.threw v) heap := by
+  cases e <;> first | exact True.intro | exact ⟨v, rfl, h⟩
 
 /-- What `f.agrees` says about a run of a function that returned `x`. -/
 theorem EndsIn.returned {R : Type} {w : World} {means : R → Val → Heap → Prop} {x : R} {outcome : Outcome} {heap : Heap}
     (h : EndsIn w means (.ok x) outcome heap) : ∃ v, outcome = .returned v ∧ means x v heap := by
   cases outcome <;> first | exact ⟨_, rfl, h⟩ | cases h
 
-/-- The interpreter ended with the value or the exception that `r` names. -/
+/-- If `r` is defined, the interpreter ended with the value or the exception that `r` names. -/
 def Ends {R : Type} (w : World) [JuliaType w R] (r : Except JuliaError R) (e : Import.End) : Prop :=
   EndsIn w (fun x v heap => JuliaType.represents w heap x v) r e.outcome e.heap
 
-/-- For `some r`, the interpreter ends with `r` once it has enough fuel. `heap` has the objects in memory then.
-For `none`, no amount of fuel is enough. -/
-def AgreesOn {R : Type} (w : World) [JuliaType w R] (run : Nat → Outcome) (heap : Nat → Heap)
+/-- Imports assume that Julia has enough memory. If the interpreter asks for more
+than 2 TiB in one allocation, the agreement theorem makes no claim about the call.
+Otherwise `some r` describes the outcome once enough steps have run, unless `r`
+is `.error .undefined`. For `none`, no number of steps is enough. -/
+def AgreesOn {R : Type} (w : World) (means : R → Val → Heap → Prop) (run : Nat → Outcome) (heap : Nat → Heap)
     (r : Option (Except JuliaError R)) : Prop :=
   match r with
-  | some r => ∃ enough, ∀ fuel, enough ≤ fuel → EndsIn w (fun x v heap => JuliaType.represents w heap x v) r (run fuel) (heap fuel)
+  | some r => ∃ enough, ∀ fuel, enough ≤ fuel → EndsIn w means r (run fuel) (heap fuel)
   | none => ∀ fuel, run fuel = .outOfFuel
 
-def Agrees {R : Type} (w : World) [JuliaType w R] (f : Val) (args : List Val) (r : Option (Except JuliaError R)) : Prop :=
-  AgreesOn w (fun fuel => callIn w fuel f args) (fun fuel => (runCall w (Config.forWorld w) fuel f args).heap) r
+def Config.forImport (cfg : Config) : Config := { cfg with assumeMemory := true }
 
+def Config.ordinary (cfg : Config) : Config := { cfg with assumeMemory := false }
+
+/-- The call asks for more memory at once than the interpreter has, 2 TiB. -/
+def RunsOutOfMemory (w : World) (cfg : Config) (f : Val) (args : List Val) : Prop :=
+  ∃ fuel, callInWith w cfg.forImport fuel f args = .gap outOfMemoryGap
+
+def AgreesFor {R : Type} (w : World) [JuliaType w R] (cfg : Config) (f : Val) (args : List Val)
+    (r : Option (Except JuliaError R)) : Prop :=
+  ¬RunsOutOfMemory w cfg f args →
+    AgreesOn w (fun x v heap => JuliaType.represents w heap x v)
+      (fun fuel => callInWith w cfg fuel f args) (fun fuel => (runCall w cfg fuel f args).heap) r
+
+/-- Agreement holds for every magnitude the C library may return on each `memcmp` call. -/
 def AgreesWith {R : Type} (w : World) [JuliaType w R] (cfg : Config) (f : Val) (args : List Val)
     (r : Option (Except JuliaError R)) : Prop :=
-  AgreesOn w (fun fuel => callInWith w cfg fuel f args) (fun fuel => (runCall w cfg fuel f args).heap) r
+  ∀ sizes : MemcmpSizes, AgreesFor w { cfg with memcmpSizes := sizes } f args r
+
+def Agrees {R : Type} (w : World) [JuliaType w R] (f : Val) (args : List Val) (r : Option (Except JuliaError R)) : Prop :=
+  AgreesWith w (Config.forWorld w) f args r
+
+/-- The result of the interpreter with the choices used for replay. -/
+theorem Agrees.callIn {R : Type} {w : World} [JuliaType w R] {f : Val} {args : List Val} {r : Option (Except JuliaError R)}
+    (h : Agrees w f args r) (enough : ¬RunsOutOfMemory w (Config.forWorld w) f args) :
+    AgreesOn w (fun x v heap => JuliaType.represents w heap x v)
+      (fun fuel => J2L.callIn w fuel f args) (fun fuel => (runCall w (Config.forWorld w) fuel f args).heap) r :=
+  h none enough
 
 /-! ### Calls whose arguments have objects
 
@@ -107,17 +141,34 @@ theorem startIn_session {w : World} {heap : Heap} (h : initialHeap w = .ok heap)
   have session : sessionHeap w = heap := by simp [sessionHeap, h]
   simp [run, startIn, startState, h, session, startWith]
 
-/-- For `some r`, the call `f args` with `heap` in memory ends as `r` says once the interpreter has enough fuel: it throws
+/-- The call starting with these objects asks for more than 2 TiB in a single allocation. -/
+def RunsOutOfMemoryIn (w : World) (cfg : Config) (heap : Heap) (f : Val) (args : List Val) : Prop :=
+  ∃ fuel, (run fuel (startIn w cfg.forImport heap f args)).outcome = .gap outOfMemoryGap
+
+/-- For `some r` with `r` defined, the call `f args` with `heap` in memory ends as `r` says once the interpreter has enough fuel: it throws
 that exception, or returns a value `v` and leaves a memory `after` such that `means x v after`, where `r = .ok x`.
 For `none`, no amount of fuel is enough. -/
-def AgreesIn {R : Type} (w : World) (cfg : Config) (heap : Heap) (f : Val) (args : List Val)
+def AgreesInFor {R : Type} (w : World) (cfg : Config) (heap : Heap) (f : Val) (args : List Val)
     (r : Option (Except JuliaError R)) (means : R → Val → Heap → Prop) : Prop :=
   let last (fuel : Nat) := run fuel (startIn w cfg heap f args)
-  match r with
-  | some r => ∃ enough, ∀ fuel, enough ≤ fuel → EndsIn w means r (last fuel).outcome (last fuel).heap
-  | none => ∀ fuel, (last fuel).outcome = .outOfFuel
+  ¬RunsOutOfMemoryIn w cfg heap f args →
+    AgreesOn w means (fun fuel => (last fuel).outcome) (fun fuel => (last fuel).heap) r
 
-/-- The interpreter, where the `n`-th `muladd` of a run rounds once if `fused n`, and otherwise twice. -/
+/-- `AgreesInFor` for every magnitude of every `memcmp` result. -/
+def AgreesIn {R : Type} (w : World) (cfg : Config) (heap : Heap) (f : Val) (args : List Val)
+    (r : Option (Except JuliaError R)) (means : R → Val → Heap → Prop) : Prop :=
+  ∀ sizes : MemcmpSizes, AgreesInFor w { cfg with memcmpSizes := sizes } heap f args r means
+
+/-- The result and heap with the choices used for replay, starting with the objects of the arguments. -/
+theorem AgreesIn.startIn {R : Type} {w : World} {heap : Heap} {f : Val} {args : List Val}
+    {r : Option (Except JuliaError R)} {means : R → Val → Heap → Prop}
+    (h : AgreesIn w (Config.forWorld w) heap f args r means)
+    (enough : ¬RunsOutOfMemoryIn w (Config.forWorld w) heap f args) :
+    let last (fuel : Nat) := run fuel (J2L.startIn w (Config.forWorld w) heap f args)
+    AgreesOn w means (fun fuel => (last fuel).outcome) (fun fuel => (last fuel).heap) r :=
+  h none enough
+
+/-- A `muladd` at choice number `n` rounds once if `fused n`, and otherwise twice. -/
 def Config.fusing (w : World) (fused : Nat → Bool) : Config :=
   { Config.forWorld w with fusedMuladd := some fun n _ => fused n }
 
@@ -133,17 +184,21 @@ def Config.printing (cfg : Config) (text : Nat → List Val → List UInt8) : Co
 
 namespace Import
 
-abbrev NaNChoice := Option (Builtin → Nat → Nat → Bool × Nat)
+abbrev NaNChoice := Option (Nat → Bool × Nat)
 
 def withNaNs (w : World) (choice : NaNChoice) (negative : Bool) : Config :=
   { Config.forWorld w with nanChoice := choice, negativeDefaultNaN := negative }
 
-/-- `withNaNs`, where the `n`-th `muladd` of a run rounds once if `fused n`, and `same` compares pointers into
+/-- `withNaNs`, where `fused` and `sizes` use the same call counter and `same` compares pointers into
 different allocations. Without `same`, a run stops at such a comparison. Without `text`, it runs the code that turns values
 into text. -/
 def withChoices (w : World) (choice : NaNChoice) (negative : Bool) (fused : Nat → Bool)
-    (same : Option (Location → Location → Bool)) (text : Option (Nat → List Val → List UInt8)) : Config :=
-  { withNaNs w choice negative with fusedMuladd := some fun n _ => fused n, addressEquality := same, text }
+    (same : Option (Location → Location → Bool)) (text : Option (Nat → List Val → List UInt8)) (sizes : MemcmpSizes) : Config :=
+  { withNaNs w choice negative with
+    fusedMuladd := some fun n _ => fused n
+    memcmpSizes := sizes
+    addressEquality := same
+    text, assumeMemory := true }
 
 def neverSame (_ _ : Location) : Bool := false
 
@@ -328,60 +383,141 @@ def LeavesIn {R : Type} (w : World) (means : R → Val → Heap → Prop) (r : E
 /-- `LeavesIn` for a call that cannot throw. -/
 def ReturnsIn {R : Type} (w : World) (means : R → Val → Heap → Prop) (x : R) : End → Prop := LeavesIn w means (.ok x)
 
+/-- Moving a final heap may change addresses. Its values must still say the same
+thing about the readable result and the arguments the caller can recognize. -/
+def Preserved (w : World) (E : Array Nat) (P : Val → Heap → Prop) : Prop :=
+  ∀ {p : Placement} {h : Heap} {v : Val}, p.Good w → p.Fixes E → p.n ≤ h.size →
+    P v h → P (v.move p.addr) (p.heap h)
+
+namespace Preserved
+variable {w : World} {E : Array Nat}
+
+theorem both {P Q : Val → Heap → Prop} (a : Preserved w E P) (b : Preserved w E Q) :
+    Preserved w E (fun v h => P v h ∧ Q v h) :=
+  fun hp hf hn h => ⟨a hp hf hn h.1, b hp hf hn h.2⟩
+
+theorem same {v : Val} (fix : ∀ p : Placement, p.Fixes E → v.move p.addr = v) :
+    Preserved w E (fun u _ => u = v) := by
+  intro p h u _ hf _ he
+  subst u
+  exact fix p hf
+
+theorem result {α : Type} [JuliaType w α] [Movable w α] (x : α) :
+    Preserved w E (fun v h => JuliaType.represents w h x v) :=
+  fun hp _ hn hv => Movable.represents hp hn hv
+
+theorem contents {α : Type} [JuliaType w α] [Movable w α] (x : α) {v : Val}
+    (fix : ∀ p : Placement, p.Fixes E → v.move p.addr = v) :
+    Preserved w E (fun _ h => JuliaType.represents w h x v) := by
+  intro p h _ hp hf hn hv
+  simpa only [fix p hf] using Movable.represents hp hn hv
+
+end Preserved
+
+private theorem start_world (w : World) (cfg : Config) (f : Val) (args : List Val) : (startState w cfg f args).world = w := by
+  unfold startState
+  cases initialHeap w <;> rfl
+
 section
 variable {R : Type} {w : World} {f : Val} {args : List Val} {r : Option (Empty ⊕ End)} {cfg : Config}
-  {means : R → Val → Heap → Prop} {heap : Heap}
+  {means : R → Val → Heap → Prop} {heap : Heap} {E : Array Nat}
 
-theorem not_ends_undef {v : Except JuliaError R} {heap : Heap} : ¬EndsIn w means v (.gap undef) heap := by
+private theorem move_end {p : Placement} {o : Outcome} {v : Except JuliaError R}
+    (stable : ∀ x, Preserved w E (means x)) (hp : p.Good w) (hf : p.Fixes E) (hn : p.n ≤ heap.size)
+    (h : EndsIn w means v o heap) : EndsIn w means v (o.move p.addr) (p.heap heap) := by
   cases v with
-  | ok v => exact nofun
-  | error e => rintro ⟨_, h, _⟩; cases h
+  | ok x =>
+    obtain ⟨v, rfl, hv⟩ := EndsIn.returned h
+    exact stable x hp hf hn hv
+  | error e =>
+    have name (v : Val) : typeNameOf w (v.move p.addr) = typeNameOf w v := by
+      cases v <;> try rfl
+      rename_i ty _
+      cases ty <;> rfl
+    cases e <;> first | exact True.intro | (obtain ⟨v, rfl, hv⟩ := h; exact ⟨v.move p.addr, rfl, (name v).trans hv⟩)
+
+theorem ends_undef {v : Except JuliaError R} (h : EndsIn w means v (.gap undef) heap) : v = .error .undefined := by
+  cases v with
+  | ok _ => cases h
+  | error e => cases e <;> first | rfl | (obtain ⟨_, ho, _⟩ := h; cases ho)
 
 /-- A run from `s` that never ends. -/
-theorem never_ends {s : State} (h : Runs noHeads s none) (fuel : Nat) : (run fuel s).outcome = .outOfFuel := by
-  rcases h (some fuel) with ⟨_, _, _, h⟩ | h
-  · cases h
-  · exact outcome_running (h fuel rfl)
+theorem never_ends {s : State} (h : Runs E noHeads s none)
+    (enough : ∀ k, (run k s).outcome ≠ .gap outOfMemoryGap) (fuel : Nat) : (run fuel s).outcome = .outOfFuel :=
+  outcome_running (h.never (fun k he => enough k (outcome_finished he)) fuel)
 
-/-- A run from `s` that ends as `v` says. -/
-theorem ends_in {s : State} {v : Except JuliaError R} (h : Runs noHeads s r) (hr : Same (AtEnd (LeavesIn w means)) r (some v)) :
+/-- A run from `s` ends as `v` says whenever `v` is defined. -/
+theorem ends_in {s : State} {v : Except JuliaError R} (hw : s.world = w) (stable : ∀ x, Preserved w E (means x))
+    (h : Runs E noHeads s r) (hr : Same (AtEnd (LeavesIn w means)) r (some v))
+    (enough : ∀ k, (run k s).outcome ≠ .gap outOfMemoryGap) :
     ∃ enough, ∀ fuel, enough ≤ fuel → EndsIn w means v (run fuel s).outcome (run fuel s).heap := by
   obtain ⟨_ | o, rfl, he⟩ := hr
   · contradiction
-  rcases h none with ⟨heap, _, hc, h⟩ | ⟨n, h, hh, hc⟩
-  · cases h; exact (not_ends_undef (means := means) (heap := heap) (he hc)).elim
-  · refine ⟨n, fun fuel hf => ?_⟩
-    obtain ⟨k, rfl⟩ := Nat.le.dest hf
+  rcases h.finished (fun k he => enough k (outcome_finished he)) with ⟨gap, hc⟩ | ⟨n, p, hp, hf, hn, hh, h, hc⟩
+  · have result : EndsIn w means v o.outcome o.heap := he hc
+    rw [gap] at result
+    cases ends_undef result
+    exact ⟨0, fun _ _ => True.intro⟩
+  · refine ⟨n, fun fuel enough => ?_⟩
+    obtain ⟨k, rfl⟩ := Nat.le.dest enough
     have ends : run (n + k) s = run n s := by rw [run_add]; exact run_finished k _ _ h
-    rw [ends, outcome_finished h, hh]; exact he hc
+    rw [ends, outcome_finished h, hh]
+    exact move_end stable (hw ▸ hp) hf hn (he hc)
+
+private theorem memory_start (w : World) (cfg : Config) (f : Val) (args : List Val) :
+    startState w cfg.forImport f args =
+      { startState w cfg f args with config := (startState w cfg f args).config.forImport } := by
+  unfold startState
+  cases initialHeap w <;> rfl
+
+private theorem agreement {v : Option (Except JuliaError R)} {s t : State} (hw : t.world = w)
+    (ht : t = { s with config := s.config.forImport }) (stable : ∀ x, Preserved w E (means x))
+    (h : Runs E noHeads t r) (hr : Same (AtEnd (LeavesIn w means)) r v)
+    (fits : ¬∃ k, (run k t).outcome = .gap outOfMemoryGap) :
+    AgreesOn w means (fun k => (run k s).outcome) (fun k => (run k s).heap) v := by
+  have enough (k) : (run k t).outcome ≠ .gap outOfMemoryGap := fun he => fits ⟨k, he⟩
+  have same (k) : run k s = { run k t with config := s.config } := by
+    rw [ht]
+    rcases run_memory k s with ⟨j, _, hj⟩ | hj
+    · apply False.elim
+      apply enough j
+      rw [ht]
+      exact outcome_finished hj
+    · exact hj
+  have outcome (k) : (run k s).outcome = (run k t).outcome := by rw [same]; rfl
+  have heap (k) : (run k s).heap = (run k t).heap := by rw [same]
+  rw [funext outcome, funext heap]
+  match v, r, hr with
+  | none, _, rfl => exact never_ends h enough
+  | some v, _, hr => exact ends_in hw stable h hr enough
 
 /-- A call that may never end and may throw. -/
-theorem agreesIn {v : Option (Except JuliaError R)} (h : Runs noHeads (startIn w cfg heap f args) r)
-    (hr : Same (AtEnd (LeavesIn w means)) r v) : AgreesIn w cfg heap f args v means := by
-  match v, r, hr with
-  | none, _, rfl => exact never_ends h
-  | some v, _, hr => exact ends_in h hr
+theorem agreesIn {v : Option (Except JuliaError R)} (stable : ∀ x, Preserved w E (means x)) (h : Runs E noHeads (startIn w cfg.forImport heap f args) r)
+    (hr : Same (AtEnd (LeavesIn w means)) r v) : AgreesInFor w cfg heap f args v means := by
+  refine agreement (s := startIn w cfg heap f args) (t := startIn w cfg.forImport heap f args)
+    (start_world w cfg.forImport f args) ?_ stable h hr
+  unfold startIn
+  rw [memory_start]
 
 /-- A call that may never end and never throws. -/
-theorem agreesIn_ok {v : Option R} (h : Runs noHeads (startIn w cfg heap f args) r)
-    (hr : Same (AtEnd (ReturnsIn w means)) r v) : AgreesIn w cfg heap f args (v.map .ok) means :=
-  agreesIn h (by cases v <;> exact hr)
+theorem agreesIn_ok {v : Option R} (stable : ∀ x, Preserved w E (means x)) (h : Runs E noHeads (startIn w cfg.forImport heap f args) r)
+    (hr : Same (AtEnd (ReturnsIn w means)) r v) : AgreesInFor w cfg heap f args (v.map .ok) means :=
+  agreesIn stable h (by cases v <;> exact hr)
 
 end
 
 section
-variable {R : Type} {w : World} [JuliaType w R] {f : Val} {args : List Val} {r : Option (Empty ⊕ End)}
+variable {R : Type} {w : World} [JuliaType w R] [Movable w R] {f : Val} {args : List Val} {r : Option (Empty ⊕ End)} {E : Array Nat}
 
 /-- A call that may never end and may throw. -/
-theorem agrees {cfg : Config} {v : Option (Except JuliaError R)} (h : Runs noHeads (startState w cfg f args) r)
-    (hr : Same (AtEnd (Ends w)) r v) : AgreesWith w cfg f args v := by
-  match v, r, hr with
-  | none, _, rfl => exact never_ends h
-  | some v, _, hr => exact ends_in h hr
+theorem agrees {cfg : Config} {v : Option (Except JuliaError R)} (h : Runs E noHeads (startState w cfg.forImport f args) r)
+    (hr : Same (AtEnd (Ends w)) r v) : AgreesFor w cfg f args v := by
+  exact agreement (s := startState w cfg f args) (start_world w cfg.forImport f args) (memory_start w cfg f args)
+    (means := fun x v heap => JuliaType.represents w heap x v) Preserved.result h hr
 
 /-- A call that may never end and never throws. -/
-theorem agrees_ok {cfg : Config} {v : Option R} (h : Runs noHeads (startState w cfg f args) r)
-    (hr : Same (AtEnd (Returns w)) r v) : AgreesWith w cfg f args (v.map .ok) :=
+theorem agrees_ok {cfg : Config} {v : Option R} (h : Runs E noHeads (startState w cfg.forImport f args) r)
+    (hr : Same (AtEnd (Returns w)) r v) : AgreesFor w cfg f args (v.map .ok) :=
   agrees h (by cases v <;> exact hr)
 
 end

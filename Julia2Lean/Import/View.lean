@@ -79,7 +79,7 @@ structure View.Layout (T : Type) where
   predicate : Heap → Val → T → Prop
   heapSize : T → Nat
   mono : ∀ h h', Heap.Extends h h' → ∀ v t, predicate h v t → predicate h' v t
-  exists_tidy : ∀ t, ∃ h v, predicate h v t ∧ Heap.Tidy world h ∧ Array.size h = heapSize t
+  exists_sized : ∀ t, ∃ h v, predicate h v t ∧ Array.size h = heapSize t
 
 open Lean in
 initialize juliaViews : SimplePersistentEnvExtension View (Std.HashMap Expr View) ←
@@ -407,7 +407,7 @@ def setFact (facts : Array Expr) (goal : Expr) : MetaM Expr := do
 /-- Closed data in normal form. -/
 def closedNf (e : Expr) : MetaM Expr := do
   let ty ← whnfR (← inferType e)
-  (((nf ty e).run' none).run { world := mkConst ``World, base := .anonymous, globals := 0, maxSteps := 0, unknownParts := true }).run' {}
+  (((nf ty e).run' none).run { world := mkConst ``World, base := .anonymous, globals := 0, unknownParts := true }).run' {}
 
 /-- `h ⊑ h'` -/
 def extendsE (h h' : Expr) : Expr := mkApp2 (mkConst ``Heap.Extends) h h'

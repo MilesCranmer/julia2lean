@@ -11,7 +11,7 @@ end
 width(s::Span) = s.hi - s.lo
 @enum Color red green
 closure(x::Int) = (f = y -> y + x; f(2))
-total(v::Matrix{Int}) = sum(v)
+total(v::Array{Int,3}) = sum(v)
 double(x) = 2x
 bytes(x::AbstractString) = ncodeunits(x)
 big_sum(x::Int) = Int(big(x) + 1)

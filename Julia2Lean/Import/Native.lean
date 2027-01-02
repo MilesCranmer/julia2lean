@@ -95,7 +95,14 @@ partial def readVal (e : Expr) : ReadM Val := do
   | (``Val.svec, #[vs]) => .svec <$> readList readVal vs
   | (``Val.module_, #[i]) => .module_ <$> readNat i
   | (``Val.typeName, #[i]) => .typeName <$> readNat i
-  | (``Val.address, #[t, p]) => .address <$> readType t <*> readNat p
+  | (``Val.pointer, #[t, p, x]) =>
+    let place ← match ← constructor p with
+      | (``Allocation.object, #[i]) => Allocation.object <$> readNat i
+      | (``Allocation.layout, #[i]) => Allocation.layout <$> readNat i
+      | (``Allocation.session, #[i]) => Allocation.session <$> readNat i
+      | _ => throwError "no allocation:{indentExpr p}"
+    let (``Offset.mk, #[stride, index]) ← constructor x | throwError "no offset:{indentExpr x}"
+    return .pointer (← readType t) place ⟨← readNat stride, ← readNat index⟩
   | (``Val.str, #[bytes]) => .str <$> readList (fun b => return .ofNat (← readNat (b.getArg! 1))) bytes
   | (``Val.builtin, #[b]) => .builtin <$> readBuiltin b
   | _ => throwError "no value:{indentExpr e}"
@@ -177,6 +184,8 @@ def NativeWorld.withMethods (w : NativeWorld) (ids : List Nat) : ReadM World := 
   return { w.world with methods }
 
 deriving instance ToExpr for Builtin
+deriving instance ToExpr for Allocation
+deriving instance ToExpr for Offset
 deriving instance ToExpr for JType, TParam, TVar, Val
 
 end J2L.Import

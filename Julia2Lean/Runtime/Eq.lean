@@ -69,11 +69,11 @@ mutual
 
   def decVal (a b : Val) : Decidable (a = b) := by
     cases a with
-    | address t p =>
+    | pointer t p x =>
       cases b with
-      | address s q =>
+      | pointer s q y =>
         letI := decJType t s
-        exact decidable_of_iff (t = s ∧ p = q) (by simp)
+        exact decidable_of_iff (t = s ∧ p = q ∧ x = y) (by simp)
       | _ => exact isFalse (by intro h; cases h)
     | bits t n x =>
       cases b with
@@ -275,6 +275,7 @@ mutual
   def egal (a b : Val) : Bool :=
     match a, b with
     | .bits t n x, .bits s m y => n == m && typeEgal [] t s true && x.toNat == y.toNat
+    | .pointer t p x, .pointer s q y => p == q && typeEgal [] t s true && (x == y || x.bytes == y.bytes)
     | .struct_ t fs, .struct_ s gs => typeEgal [] t s true && valsEgal fs gs
     | .obj i, .obj j => i == j
     | .type_ t, .type_ s => typeEgal [] t s true

@@ -108,6 +108,20 @@ function jtype(e, t)
     ref
 end
 
+"""The identity hash of `t`, or `nothing` if each Julia session has another one. It contains the build id of the module of
+each type in `t` (src/datatype.c:jl_new_typename_in), which is a clock and a random number for a new module
+(src/module.c:jl_new_module__). `Main` is not new: it comes with Julia."""
+identityhash(t) = hasnewtype(t) ? nothing : "$(UInt64(objectid(t)))"
+
+isnewmodule(m) = m !== Main && Base.moduleroot(m) === Main
+hasnewtype(x::Core.TypeName) = isnewmodule(x.module)
+hasnewtype(x::TypeVar) = hasnewtype(x.lb) || hasnewtype(x.ub)
+hasnewtype(x::UnionAll) = hasnewtype(x.var) || hasnewtype(x.body)
+hasnewtype(x::Union) = any(hasnewtype, Base.uniontypes(x))
+hasnewtype(x::Core.TypeofVararg) = any(i -> isdefined(x, i) && hasnewtype(getfield(x, i)), 1:2)
+hasnewtype(x::DataType) = hasnewtype(x.name) || any(hasnewtype, x.parameters)
+hasnewtype(x) = hasnewtype(typeof(x)) || any(i -> isdefined(x, i) && hasnewtype(getfield(x, i)), 1:nfields(x))
+
 """The `World.dataTypes` entry of `t`: its `flags` field, the `Base.DataTypeLayout`
 its `layout` pointer points to, the field descriptors stored right after that struct
 (`jl_fielddesc8/16/32_t`, chosen by the layout's `fielddesc_type` bits), and whether
@@ -128,7 +142,7 @@ function datatypedef(e, t::DataType)
             push!(fields, "{ isptr := $(boolean(isodd(word))), size := $(Int(word >> 1)), offset := $(Int(offset)) }")
         end
     end
-    "($(jtype(e, t)), { flags := $(value(e, t.flags)), layout := $(option(layout)), fields := $(list(fields)), hasInstance := $(boolean(isdefined(t, :instance))), storedInline := $(boolean(Base.allocatedinline(t))), objectId := some $(UInt64(objectid(t))) })"
+    "($(jtype(e, t)), { flags := $(value(e, t.flags)), layout := $(option(layout)), fields := $(list(fields)), hasInstance := $(boolean(isdefined(t, :instance))), storedInline := $(boolean(Base.allocatedinline(t))), objectId := $(option(identityhash(t))) })"
 end
 
 """Request the dispatch bucket that calling `x` uses: its constructor bucket if `x` is a
@@ -217,6 +231,9 @@ function heapdef(e, x)
     if x isa GenericMemory
         length(x) > e.largest && throw(UnexportableConstant("$t with $(length(x)) elements"))
         instance = isdefined(t, :instance) && t.instance === x
+        # src/genericmemory.c:jl_ptr_to_genericmemory can wrap an empty foreign
+        # buffer in a distinct object, even though ordinary empty memories share one.
+        isempty(x) && !instance && throw(UnexportableConstant("$t with a distinct empty buffer"))
         # src/staticdata.c copies each image memory's bytes into the image.
         # For other memories, follow src/julia.h:jl_genericmemory_how. Inline
         # data starts at JL_SMALL_BYTE_ALIGNMENT and has no owner slot.
@@ -230,7 +247,7 @@ function heapdef(e, x)
         end
         eltype(t) isa DataType && push!(e.stored, eltype(t))
         elems = [isassigned(x, i) ? "(some $(value(e, x[i])))" : "none" for i in 1:length(x)]
-        return "(.memory $(jtype(e, t)) $(boolean(instance)) $(list(elems)))"
+        return "(.memory $(jtype(e, t)) $(list(elems)))"
     end
     fs = map(1:fieldcount(t)) do i
         isdefined(x, i) || return "none"
@@ -241,19 +258,13 @@ function heapdef(e, x)
     "(.struct_ $(jtype(e, t)) $(list(fs)))"
 end
 
-function globalid(e, g)
-    owner = Base.binding_module(g.mod, g.name)
-    binding = GlobalRef(owner, g.name)
-    intern!(e.globals, e.globalids, binding)
-end
-
 function arg(e, x)
     if x isa Core.SSAValue
         "(.ssa $(x.id))"
     elseif x isa Core.SlotNumber || x isa Core.Argument
         "(.slot $(getfield(x, 1)))"
     elseif x isa GlobalRef
-        "(.global_ $(globalid(e, x)))"
+        "(.global_ $(intern!(e.globals, e.globalids, owningref(x))))"
     elseif x isa Expr
         "(.untranslated $(leanstr("nested operand expression: $x")))"
     else
@@ -290,7 +301,7 @@ function rhs(e, x)
     elseif h === :isdefined && a[1] isa Core.SlotNumber
         "(.isdefinedSlot $(a[1].id))"
     elseif h === :isdefined && a[1] isa GlobalRef
-        "(.isdefinedGlobal $(globalid(e, a[1])))"
+        "(.isdefinedGlobal $(intern!(e.globals, e.globalids, owningref(a[1]))))"
     elseif h === :isdefined && a[1] isa Expr && a[1].head === :static_parameter
         "(.isdefinedStaticParam $(a[1].args[1]))"
     elseif h === :boundscheck
@@ -346,7 +357,7 @@ end
 
 function discover!(e, x)
     if x isa GlobalRef
-        globalid(e, x)
+        intern!(e.globals, e.globalids, owningref(x))
     elseif x isa Expr
         foreach(y -> discover!(e, y), x.args)
     elseif x isa QuoteNode
@@ -405,12 +416,6 @@ function discover_qualified_reads!(e, code)
     end
 end
 
-function body(e, m)
-    ci = Base.uncompressed_ir(m)
-    ci isa Core.CodeInfo || error("no lowered CodeInfo for $m")
-    codeinfo(e, ci)
-end
-
 function codeinfo(e, ci::Core.CodeInfo)
     foreach(x -> discover!(e, x), ci.code)
     discover_qualified_reads!(e, ci.code)
@@ -443,7 +448,7 @@ function typename(e, tn)
     atomicfields = [i for i in eachindex(fieldnames) if Base.isfieldatomic(wrapper, i)]
     "{ name := $(leanstr("$(tn.module).$(tn.name)")), params := $(list(params)), super := $(jtype(e, wrapper.super)), kind := $kind, fieldNames := $(list(sym(e, s) for s in fieldnames)), fieldTypes := $(list(jtype(e, t) for t in fields)), constFields := $(list(constfields)), atomicFields := $(list(atomicfields)), nInitialized := $(max(0, length(fields) - Int(tn.n_uninitialized))), " *
     "metadata := some { symbol := $(sym(e, tn.name)), singletonName := $(sym(e, tn.singletonname)), module_ := $(modid(e, tn.module)), " *
-    "flags := $(Int(tn.flags)), maxMethods := $(Int(tn.max_methods)), constpropHeuristic := $(Int(tn.constprop_heuristic)), concreteOnly := $(boolean(tn.concrete_only)), objectId := some $(UInt64(objectid(tn))) } }"
+    "flags := $(Int(tn.flags)), maxMethods := $(Int(tn.max_methods)), constpropHeuristic := $(Int(tn.constprop_heuristic)), concreteOnly := $(boolean(tn.concrete_only)), objectId := $(option(identityhash(tn))) } }"
 end
 
 """The value of `x`, with every mutable object it reaches joining `World.heap` at its
@@ -508,7 +513,7 @@ function bindingdef(e, g)
 end
 
 """The `restriction` of a binding partition: a binding (an import) as the global id of
-that binding's own `globalref`, interned without `globalid`'s owner canonicalization so
+that binding's own `globalref`, interned without following imports with `owningref` so
 the id names that binding object; any other value as a snapshot, so a mutable constant
 shares its heap address with the global's value."""
 function restriction(e, bpart)

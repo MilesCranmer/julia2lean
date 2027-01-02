@@ -107,6 +107,7 @@ example (n : Int64) (h : n < 0) : strict n = some (.error .DomainError) := by rw
 example : fact 5 = some 120 := recursion_eq 5 rfl
 example : fib 10 = some 55 := recursion_eq 10 rfl
 example : power 3 4 = some 81 := recursion_eq 5 rfl
+example : grows 3 = some 9 := recursion_eq 4 rfl
 
 /-! ## Short arrays -/
 
@@ -116,9 +117,11 @@ theorem pick_values (i r : Int64) (h : pick i = .ok r) : r = 10 ∨ r = 20 ∨ r
   all_goals first | (cases h; simp) | cases h
 
 example (x : Int64) : greeting x = x + 5 := rfl
-theorem among_iff (x : Int64) : among x = true ↔ x = 1 ∨ x = 2 ∨ x = 3 := by unfold among; grind
+theorem among_iff (x : Int64) : among x = some true ↔ x = 1 ∨ x = 2 ∨ x = 3 := by unfold among; grind
 
-example : median 1 3 2 = some 2 := by decide
+example : median 1 3 2 = 2 := by decide
+example (a b c : Int64) : median a b c = a ∨ median a b c = b ∨ median a b c = c := by
+  unfold median; grind
 example (a : Int64) : appended a = a + 3 := rfl
 example (a b : Int64) : running a b = a + b + 1 := rfl
 example : lookup 1 = 10 ∧ lookup 2 = 20 ∧ lookup 7 = 0 := by decide

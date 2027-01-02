@@ -6,7 +6,7 @@ ornothing(x::Int) = x > 0 ? x : nothing
 contents(x::Ref) = x[]
 
 printed(x::Int) = length(string(x))
-total(v::Matrix{Int}) = sum(v)
+total(v::Array{Int,3}) = sum(v)
 entries(x::AbstractDict) = length(x)
 either(x::Int) = x > 0 ? x : sin
 exact(a::Int, b::Int) = big(a) + big(b) > 0

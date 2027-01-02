@@ -29,6 +29,9 @@ def prims : List Prim := [
 
 def prim (width : Nat) (signed : Bool) : Option Prim := prims.find? fun p => p.width == width && p.signed == signed
 
+/-- The type of a variable for the bits of an array whose elements are numbers of type `p`. -/
+def withWords (p : Prim) (type : Expr) : Expr := .mdata (.empty |>.setName `words p.type) type
+
 def Prim.E (p : Prim) : Expr := mkConst p.type
 def Prim.toBV (p : Prim) (x : Expr) : Expr := mkApp (mkConst (p.type ++ `toBitVec)) x
 def Prim.ofBV (p : Prim) (x : Expr) : Expr := mkApp (mkConst (p.type ++ `ofBitVec)) x
@@ -44,15 +47,21 @@ inductive Ty where
   | float64
   | float32
   | bool
-  /-- The number of `muladd`s so far. -/
+  /-- The number of choices so far. -/
   | count
   /-- The elements of a vector. -/
   | array (t : Ty)
   | string
   | symbol (world : Expr)
   | unit
+  | enumeration (name : Name)
+  | choice (left right : Ty)
   /-- A structure, or a flat tuple if it has no name. The names of the parts are those of the projections. -/
   | struct (name : Option Name) (parts : List (Name × Ty))
+  /-- A mutable struct that is an element, or a part of one. -/
+  | object (name : Name) (parts : List (Name × Ty))
+  /-- A vector that is an element, or a part of one. -/
+  | vector (t : Ty)
   deriving Inhabited
 
 partial def Ty.E : Ty → Expr
@@ -61,11 +70,13 @@ partial def Ty.E : Ty → Expr
   | .float32 => mkConst ``Float32
   | .bool => mkConst ``Bool
   | .count => mkConst ``Nat
-  | .array t => mkApp (mkConst ``Array [0]) t.E
+  | .array t | .vector t => mkApp (mkConst ``Array [0]) t.E
   | .string => mkConst ``String
   | .symbol _ => mkConst ``JuliaSymbol
   | .unit => mkConst ``Unit
-  | .struct (some name) _ => mkConst name
+  | .choice .unit b => mkApp (mkConst ``Maybe) b.E
+  | .choice a b => mkApp2 (mkConst ``Sum [0,0]) a.E b.E
+  | .struct (some name) _ | .object name _ | .enumeration name => mkConst name
   | .struct none parts => prodTy (parts.map (·.2.E))
 
 mutual
@@ -80,7 +91,11 @@ partial def Ty.machine : Ty → Expr
   | .string => mkConst ``SomeString
   | .symbol world => mkApp (mkConst ``SomeSymbol) world
   | .unit => mkConst ``Unit
+  | .enumeration name => mkConst name
+  | .choice a b => mkApp2 (mkConst ``Sum [0,0]) a.machine b.machine
   | .struct _ parts => prodTy (parts.map (·.2.machine))
+  | .object _ parts => mkApp (mkConst ``RawObject) (prodTy (parts.map (·.2.machine)))
+  | .vector t => mkApp (mkConst ``RawArray) t.element
 
 /-- The machine's type for an element of a vector. -/
 partial def Ty.element (t : Ty) : Expr :=
@@ -103,6 +118,14 @@ def Ty.make (name : Option Name) (parts : List (Name × Ty)) (xs : List Expr) : 
   | some name => mkAppN (mkConst (name ++ `mk)) xs.toArray
   | none => tupleE ((parts.map (·.2.E)).zip xs)
 
+/-- The function that constructs a readable element from its fields, for congruence proofs. -/
+def Ty.constructor (name : Option Name) (parts : List (Name × Ty)) : Expr :=
+  match name with
+  | some name => mkConst (name ++ `mk)
+  | none =>
+    let xs := (List.range parts.length).reverse.map mkBVar
+    parts.foldr (fun (_, t) body => .lam `x t.E body .default) (Ty.make none parts xs)
+
 /-- The parts of the readable value `x`. -/
 def Ty.parts (name : Option Name) (parts : List (Name × Ty)) (x : Expr) : List Expr :=
   if name.isSome then parts.map fun (field, _) => mkApp (mkConst field) x else projections (parts.map (·.2.E)) x
@@ -115,8 +138,8 @@ partial def Ty.loader? (t : Ty) : Option Expr :=
   | .float64 => mkConst ``read64
   | .float32 => mkConst ``read32
   | .string => mkConst ``SomeString.text
-  | .symbol _ | .unit | .struct .. => some (.lam `x t.element (t.load (.bvar 0)) .default)
-  | .bool | .count | .array _ => none
+  | .symbol _ | .unit | .struct .. | .choice .. | .object .. | .vector _ => some (.lam `x t.element (t.load (.bvar 0)) .default)
+  | .bool | .enumeration _ | .count | .array _ => none
 
 /-- What the variable `x` of the machine holds: a payload, a `Bool`, a text, the elements of a vector or one of them. -/
 partial def Ty.load (t : Ty) (x : Expr) : Expr := match t with
@@ -126,7 +149,13 @@ partial def Ty.load (t : Ty) (x : Expr) : Expr := match t with
   | .string => if x.isAppOfArity ``SomeString.mk 3 then x.getArg! 1 else mkApp (mkConst ``SomeString.text) x
   | .symbol world => mkApp (mkConst ``JuliaSymbol.mk) (if x.isAppOfArity ``SomeSymbol.mk 4 then x.getArg! 2 else mkApp2 (mkConst ``SomeSymbol.name) world x)
   | .unit => mkConst ``Unit.unit
+  | .choice a b =>
+    let load (t : Ty) := Expr.lam `x t.machine (t.load (.bvar 0)) .default
+    if a matches .unit then mkApp4 (mkConst ``readMaybe) b.machine b.E (load b) x
+    else mkAppN (mkConst ``readSum) #[a.machine, b.machine, a.E, b.E, load a, load b, x]
   | .struct name parts => Ty.make name parts ((parts.zip (partsOf (parts.map (·.2.machine)) x)).map fun ((_, t), x) => t.load x)
+  | .object name parts => (Ty.struct (some name) parts).load (mkApp2 (mkConst ``RawObject.fields) (prodTy (parts.map (·.2.machine))) x)
+  | .vector e => (Ty.array e).load (mkApp2 (mkConst ``RawArray.elems) e.element x)
   | t => match t.loader? with
     | some f => mkApp f x
     | none => x
@@ -134,7 +163,7 @@ end
 
 /-- Does the machine have several encodings of one value? -/
 partial def Ty.encoded : Ty → Bool
-  | .float64 | .float32 | .string | .symbol _ => true
+  | .float64 | .float32 | .string | .symbol _ | .choice .. | .object .. | .vector _ => true
   | .struct _ parts => parts.any (·.2.encoded)
   -- Reading each element and storing it again does not give the same term.
   | .array t => t.loader?.isSome
@@ -160,7 +189,7 @@ partial def Ty.stored (t : Ty) (x : Expr) : Expr :=
     | none => x
   | .unit => mkConst ``Unit.unit
   | .struct name parts => tupleE ((parts.zip (Ty.parts name parts x)).map fun ((_, t), x) => (t.machine, if t matches .bool then x else t.stored x))
-  | .count | .string | .symbol _ => x
+  | .count | .string | .symbol _ | .enumeration _ | .choice .. | .object .. | .vector _ => x
 end
 
 /-- How the elements of a vector of the Lean type `type` are made, or `none` if they are not supported. -/
@@ -173,18 +202,25 @@ partial def Ty.of? (world type : Expr) : MetaM (Option Ty) := do
   if type.isConstOf ``JuliaSymbol then return some (.symbol world)
   if type.isConstOf ``Unit then return some .unit
   match type.getAppFnArgs with
+  | (``Maybe, #[b]) => return (← of? world b).map (.choice .unit)
+  | (``Sum, #[a, b]) =>
+    let some a ← of? world a | return none
+    return (← of? world b).map (.choice a)
+  | (``Array, #[a]) => return (← of? world a).map .vector
   | (``Prod, #[a, b]) =>
     let some a ← of? world a | return none
     let some b ← of? world b | return none
     return some (.struct none (match b with | .struct none parts => (.anonymous, a) :: parts | b => [(.anonymous, a), (.anonymous, b)]))
   | (name, #[]) =>
     let env ← getEnv
+    if (← synthInstance? (mkApp (mkConst ``JuliaEnum) type)).isSome then return some (.enumeration name)
     unless isStructure env name do return none
     let parts ← (getStructureFields env name).toList.mapM fun field => do
       let some projection := getProjFnForField? env name field | return none
       let .forallE _ _ type _ := (← getConstInfo projection).type | return none
       return (← of? world type).map (projection, ·)
-    return (parts.mapM id).map (.struct (some name))
+    let isObject := (← synthInstance? (mkApp (mkConst ``JuliaObject) type)).isSome
+    return (parts.mapM id).map (if isObject then .object name else .struct (some name))
   | _ => return none
 
 /-- The Lean type for a Julia type `JType.dt k []`, for the number of `muladd`s, whose tag is `Nat`, or for the elements of a
@@ -194,12 +230,16 @@ partial def tyFor? (w tag : Expr) : MetaM (Option Ty) := do
   if tag.isConstOf ``SomeString then return some .string
   if tag.isConstOf ``SomeSymbol then return some (.symbol w)
   if let (``As, #[α, _]) := tag.getAppFnArgs then return (← Ty.of? w α).map .array
+  -- An object of an element: `Head.learn` names its Lean type.
+  if let (``RawObject, #[type]) := tag.getAppFnArgs then
+    let (``As, #[α, _]) := type.getAppFnArgs | return none
+    return ← Ty.of? w α
   if let (``ElementStorage.inline, #[_, layout]) := tag.getAppFnArgs then
     let (``Layout.bits, #[t, _]) := layout.getAppFnArgs | return none
     return (← tyFor? w t).map .array
   let (``JType.dt, #[k, _]) := tag.getAppFnArgs | return none
   let is (field : Name) : MetaM Bool := do
-    return (Kernel.isDefEq (← getEnv) (← getLCtx) k (mkApp (mkConst field) (mkApp (mkConst ``World.wk) w))) matches .ok true
+    return (Kernel.isDefEq (← evaluationEnv) (← getLCtx) k (mkApp (mkConst field) (mkApp (mkConst ``World.wk) w))) matches .ok true
   if ← is ``WellKnown.bool then return some .bool
   if ← is ``WellKnown.float64 then return some .float64
   if ← is ``WellKnown.float32 then return some .float32
@@ -248,10 +288,11 @@ def floatLiteral (wide : Bool) (k : Nat) (original : Expr) : MetaM Expr := do
   if (Kernel.isDefEq (← getEnv) (← getLCtx) original value) matches .ok true then return value
   return mkApp (mkConst (ty ++ `ofBits)) (← mkNumeral (mkConst u) k)
 
-/-- `e` without the metadata that Lean's own definitions carry, such as `@&`. -/
+/-- Remove Lean's metadata and the marker for an unknown memory length. -/
 partial def dropAnnotations (e : Expr) : Expr :=
   e.replace fun
     | .mdata _ e => some (dropAnnotations e)
+    | .app (.const ``count _) n => some (dropAnnotations n)
     | _ => none
 
 /-! ## Shifts by a variable amount -/
@@ -329,6 +370,14 @@ def iteE (ty q a b : Expr) : MetaM Expr := do
 /-- Facts of the current path, about payloads. -/
 abbrev Facts := List Expr
 
+/-- A literal element at Julia's one-based index. -/
+def literalElement? (xs k : Expr) : Option Expr := do
+  guard (xs.isAppOf ``List.toArray || xs.isAppOf ``Array.mk)
+  let (``OfNat.ofNat, #[_, n, _]) := k.getAppFnArgs | none
+  let some (i + 1) := n.rawNatLit? | none
+  let (_, items) ← xs.appArg!.listLit?
+  items[i]?
+
 /-- That each number of bits in `e` is not more than the width. -/
 partial def bitCounts (e : Expr) : List Expr :=
   let inside := e.getAppArgs.toList.flatMap bitCounts
@@ -344,9 +393,13 @@ def byArith? (facts : Facts) (goal : Expr) : MetaM (Option Expr) := do
   let g ← mkFreshExprMVar goal
   try
     let some g' ← g.mvarId!.falseOrByContra | return ← instantiateMVars g
-    g'.withContext do Lean.Elab.Tactic.Omega.omega (facts ++ (← getLocalHyps).toList) g' {}
+    g'.withContext do omegaWithin (facts ++ (← getLocalHyps).toList) g'
     return some (← instantiateMVars g)
   catch _ => return none
+
+/-- The string whose bytes are the vector `v`. -/
+def textBytes? (v : Expr) : Option Expr :=
+  if v.isAppOf ``ByteArray.data && v.appArg!.isAppOf ``String.toUTF8 then some v.appArg!.appArg! else none
 
 /-- The unknown string or symbol whose machine side is `e`. -/
 def unknown? (kind : Name) : Expr → Option Expr
@@ -358,10 +411,22 @@ def textSize? (e : Expr) : Option Expr := match e.getAppFnArgs with
   | (``List.length, #[_, bytes]) => unknown? ``SomeString bytes
   | _ => none
 
-/-- The number `k` of bytes of an unknown string, if `e` is `k % 2 ^ 64`. -/
-def sizeModulo? (e : Expr) : MetaM (Option Expr) := do
+/-- The array whose length `k` counts, also when it is the length field of a `Memory`. -/
+def countedArray? (k : Expr) : Option Expr := do
+  let length := if k.isAppOf ``count then k.appArg! else k
+  let (``Array.size, #[_, xs]) := length.getAppFnArgs | none
+  return xs
+
+/-- Recover the word whose `toNat` was reduced to `k % 2^n`, for a length or a sign-cleared float. -/
+def wordModulo? (e : Expr) : MetaM (Option (Nat × Expr)) := do
   let (``HMod.hMod, #[_, _, _, _, k, m]) := e.getAppFnArgs | return none
-  return if (textSize? k).isSome && (← getNatValue? m) == some (2 ^ 64) then some k else none
+  let some modulus ← getNatValue? m | return none
+  if modulus == 2 ^ 64 && ((textSize? k).isSome || (countedArray? k).isSome) then return some (64, k)
+  let (``HMod.hMod, #[_, _, _, _, a, mask]) := k.getAppFnArgs | return none
+  let (``BitVec.toNat, #[width, _]) := a.getAppFnArgs | return none
+  let some n ← getNatValue? width | return none
+  unless (n == 64 || n == 32) && modulus == 2 ^ n && (← getNatValue? mask) == some (2 ^ (n - 1)) do return none
+  return some (n, k)
 
 /-- `a = b`, for the machine's side of a string or a symbol that is not known, as a comparison of texts or names, and a
 proof that this is the same. -/
@@ -373,7 +438,7 @@ def unknownEq? (a b : Expr) : MetaM (Option (Expr × Expr)) := do
     return ← done (mkApp4 (mkConst ``SomeString.eq_iff) s b (mkStrLit text) (← mkEqRefl b))
   let some s := unknown? ``SomeSymbol a | return none
   let some id ← getNatValue? b | return none
-  let (``SomeSymbol, #[world]) := (← inferType s).getAppFnArgs | return none
+  let (``SomeSymbol, #[world]) := (← whnf (← inferType s)).getAppFnArgs | return none
   let symbols := mkApp (mkConst ``World.symbols) world
   let some name ← evalString? (← mkAppM ``GetElem?.getElem? #[symbols, mkNatLit id]) | return none
   let name := mkStrLit name
@@ -386,6 +451,112 @@ def unknownEq? (a b : Expr) : MetaM (Option (Expr × Expr)) := do
 theorem imp_or {a b : Prop} : (a → b) ↔ (¬a ∨ b) :=
   ⟨fun h => (Classical.em a).elim (fun x => .inr (h x)) .inl, fun | .inl n, x => (n x).elim | .inr y, _ => y⟩
 
+
+-- Removing the sign leaves every NaN above the high word of every finite magnitude.
+private theorem nan_high (b : BitVec 64) (h : isNaNBits 64 b.toNat = true) :
+    (0x7ff00000 : UInt32) ≤ (UInt64.ofBitVec b >>> 32).toUInt32 &&& 0x7fffffff := by
+  rw [UInt32.le_iff_toNat_le, UInt32.toNat_and, UInt64.toNat_toUInt32, UInt64.toNat_shiftRight]
+  change 2146435072 ≤ (b.toNat >>> 32) % 2^32 &&& (2^31 - 1)
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+  simp [isNaNBits, fractionBits, exponentBits] at h
+  omega
+
+private theorem high_compare (b : BitVec 64) (k : UInt32) (h : k < 0x7ff00000) :
+    let a := (UInt64.ofBitVec b >>> 32).toUInt32 &&& 0x7fffffff
+    let c := ((read64 b).toBits >>> 32).toUInt32 &&& 0x7fffffff
+    (a ≤ k ↔ c ≤ k) ∧ (a < k ↔ c < k) := by
+  by_cases hn : isNaNBits 64 b.toNat = true
+  · have ha := nan_high b hn
+    rw [show read64 b = Float.nan from float_nan_of_bits _ hn]
+    have hc : (0x7ff00000 : UInt32) ≤ (Float.nan.toBits >>> 32).toUInt32 &&& 0x7fffffff := by decide
+    simp only [UInt32.le_iff_toNat_le, UInt32.lt_iff_toNat_lt] at ha hc h ⊢
+    omega
+  · rw [show (read64 b).toBits = UInt64.ofBitVec b from congrArg UInt64.ofBitVec (read64_bits b hn)]
+    exact ⟨Iff.rfl, Iff.rfl⟩
+
+-- The default end index of `Array.extract` depends on the array.
+private theorem extract_eq {α : Type} {xs v : Array α} (i : Nat) {j j' : Nat}
+    (h : xs = v) (hj : j = j') : xs.extract i j = v.extract i j' := by
+  subst h hj; rfl
+
+/-- Around the readable value of a loop variable that stands for an object of an element. The loop's function has a variable there. -/
+def objectValue {α : Type} (x : α) : α := x
+
+/-- The projections around an element, or around a variable that can stand for one, from the inside to the outside. -/
+partial def elementPath (x : Expr) (steps : List Bool) : Option (List Bool × Expr) :=
+  match x.getAppFnArgs with
+  | (``Prod.fst, #[_, _, x]) => elementPath x (false :: steps)
+  | (``Prod.snd, #[_, _, x]) => elementPath x (true :: steps)
+  | (``RawObject.fields, #[_, x]) => elementPath x steps
+  | (``elem, #[E, _, _, _]) => if E.isAppOf ``As then some (steps, x) else none
+  | _ => if x.isFVar then some (steps, x) else none
+
+/-- The part at the end of these projections, and the function that gives it for a readable value. -/
+partial def elementPart (t : Ty) (steps : List Bool) : Option (Ty × (Expr → Expr)) :=
+  let fields : Ty := match t with | .object name parts => .struct (some name) parts | t => t
+  match fields with
+  | .struct name parts =>
+    let rec go (i : Nat) (left : List (Name × Ty)) (steps : List Bool) : Option (Ty × (Expr → Expr)) :=
+      let here (t : Ty) (steps : List Bool) := (elementPart t steps).map fun (leaf, field) => (leaf, fun y => field ((Ty.parts name parts y)[i]!))
+      match left, steps with
+      | [(_, t)], steps => here t steps
+      | (_, t) :: _, false :: steps => here t steps
+      | _ :: left, true :: steps => go (i + 1) left steps
+      | _, _ => none
+    go 0 parts steps
+  | t => if steps.isEmpty then some (t, id) else none
+
+/-- The session of the symbols in an element. -/
+def elementWorld (element : Expr) : MetaM Expr := do
+  return (((← instantiateMVars (← inferType element)).find? (·.isAppOfArity ``SomeSymbol 1)).map (·.appArg!)).getD default
+
+/-- The 128-bit number `e` as a 64-bit number `x`, with a proof of `e = x.setWidth 128`. -/
+partial def narrow? (e : Expr) : MetaM (Option (Expr × Expr)) := do
+  let done (h : Expr) : MetaM (Option (Expr × Expr)) := do
+    let some (_, _, r) := (← inferType h).eq? | return none
+    return some (r.appArg!, h)
+  if let some ⟨_, v⟩ ← getBitVecValue? e then
+    unless v.toNat < 2 ^ 64 do return none
+    let x := toExpr (BitVec.ofNat 64 v.toNat)
+    return some (x, ← castEq e (mkApp3 (mkConst ``BitVec.setWidth) (mkNatLit 64) (mkNatLit 128) x) (← mkEqRefl e))
+  let both (lem : Name) (a b : Expr) : MetaM (Option (Expr × Expr)) := do
+    let some (_, ha) ← narrow? a | return none
+    let some (_, hb) ← narrow? b | return none
+    done (← mkAppM lem #[ha, hb])
+  match e.getAppFnArgs with
+  | (``BitVec.setWidth, #[n, _, x]) =>
+    let some n ← getNatValue? n | return none
+    if n == 64 then return some (x, ← mkEqRefl e)
+    unless n < 64 do return none
+    done (mkApp3 (mkConst ``narrow_wider) (mkNatLit n) x (← mkDecideProof (← mkAppM ``LE.le #[mkNatLit n, mkNatLit 64])))
+  | (``HXor.hXor, #[_, _, _, _, a, b]) => both ``narrow_xor a b
+  | (``HOr.hOr, #[_, _, _, _, a, b]) => both ``narrow_or a b
+  | (``HAnd.hAnd, #[_, _, _, _, a, b]) => both ``narrow_and a b
+  | _ => return none
+
+/-- If `e` is one half of the 128-bit product of two 64-bit numbers: this half without wider numbers, and a proof. -/
+def product? (e : Expr) : MetaM (Option (Expr × Expr)) := do
+  let (``BitVec.setWidth, #[n, m, a]) := e.getAppFnArgs | return none
+  unless (← getNatValue? n) == some 128 && (← getNatValue? m) == some 64 do return none
+  let (high, product) ← match a.getAppFnArgs with
+    | (``HShiftRight.hShiftRight, #[_, _, _, _, product, k]) =>
+      unless (← getNatValue? k) == some 64 do return none
+      pure (true, product)
+    | _ => pure (false, a)
+  let (``HMul.hMul, #[_, _, _, _, a, b]) := product.getAppFnArgs | return none
+  let some (_, ha) ← narrow? a | return none
+  let some (_, hb) ← narrow? b | return none
+  let h ← mkAppM (if high then ``mulHigh_eq else ``mulLow_eq) #[ha, hb]
+  return some ((← inferType h).appArg!, h)
+
+/-- How an element, or a variable that stands for one, is made. -/
+def elementTy? (element : Expr) : MetaM (Option Ty) := do
+  let (``As, #[α, _]) := (← inferType element).getAppFnArgs | return none
+  Ty.of? (← elementWorld element) α
+
+/-- `e` with `f` of its parts, outside of `objectValue`. -/
+def replaceUnread (e : Expr) (f : Expr → Option Expr) : Expr :=
+  e.replace fun t => if t.isAppOfArity ``objectValue 2 then some t else f t
 
 mutual
 
@@ -414,11 +585,26 @@ partial def floatTerms (e : Expr) : MetaM Expr := do
       if (Kernel.isDefEq (← getEnv) (← getLCtx) t out) matches .ok true then return .done out
     return .continue)
 
+/-- A word loaded from an array keeps the signedness of its elements, also after changes of the array. -/
+private partial def wordElement? (e : Expr) : MetaM (Option Prim) := do
+  let (``elem, #[_, _, xs, _]) := e.getAppFnArgs | return none
+  let rec typed (xs : Expr) : MetaM (Option Prim) := do
+    if let .fvar x := xs then
+      let .mdata d _ ← x.getType | return none
+      return prims.find? (·.type == d.getName `words)
+    match xs.getAppFnArgs with
+    | (``Array.map, #[_, _, f, _]) => return prims.find? fun p => f.isConstOf (p.type ++ `toBitVec)
+    | (``Array.setIfInBounds, #[_, xs, _, _]) | (``Array.push, #[_, xs, _]) | (``Array.pop, #[_, xs])
+    | (``Array.extract, #[_, xs, _, _]) => typed xs
+    | _ => return none
+  typed xs
+
 /-- `a = b`, for the payload `a` of a float and a known payload `b` that is not a NaN, as an equation of floats, and a proof
 that this is the same. -/
 partial def knownFloatEq? (a b : Expr) : MetaM (Option (Expr × Expr)) := do
   let some ⟨n, v⟩ ← getBitVecValue? b | return none
   unless (n == 64 || n == 32) && !isNaNBits n v.toNat do return none
+  if (← wordElement? a).isSome then return none
   let read := if n == 64 then ``read64 else ``read32
   -- A variable of the type `BitVec` holds a float: other numbers have typed variables.
   let isPayload (e : Expr) : Bool := e.isFVar
@@ -465,7 +651,12 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
     let (``BitVec.toNat, #[m, j]) := k.getAppFnArgs | return ← raw
     let some m ← getNatValue? m | return ← raw
     let n := mkNatLit p.width
-    let some lt ← byArith? facts (← mkAppM ``LT.lt #[k, n]) | return ← raw
+    let bound ← mkAppM ``LT.lt #[k, n]
+    -- The run can know the bound from a test with a product, which needs its rules for machine numbers.
+    let proof? ← match ← byArith? facts bound with
+      | some h => pure (some h)
+      | none => arithmetic? (bitCounts bound ++ facts) bound
+    let some lt := proof? | return ← raw
     let small ← mkDecideProof (← mkAppM ``LT.lt #[mkNatLit (2 * p.width), ← mkAppM ``HPow.hPow #[mkNatLit 2, n]])
     let (j', hj) ← if m == p.width then pure (j, ← mkEqRefl k)
       else if p.signed then do
@@ -476,7 +667,38 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
     let (y, hy) ← liftInt p facts j'
     done (← mkAppM op #[x, y]) (← mkAppM lem #[hx, hy, hj, lt, small])
   match e.getAppFnArgs with
+  | (``memcmpResult, #[sizes, n, diff]) =>
+    if !p.signed then return ← via signed
+    let (x, hx) ← liftInt p facts diff
+    done (mkApp3 (mkConst ``withMagnitude) sizes n x) (← mkCongrArg e.appFn! hx)
+  | (``loadWord, #[xs, i, k, n]) =>
+    if p.signed then return ← via unsigned
+    let (x, h) ← liftArray (.int (prim 8 false).get!) facts xs
+    let h ← mkAppM ``readWord #[i, k, n, h]
+    let int64 := (prim 64 true).get!
+    let (i', hi) ← if let some i ← getNatValue? i then pure (← numeral int64 (i + 1), ← mkEqRefl e) else do
+      let (``index, #[b]) := i.getAppFnArgs | return ← raw
+      let (i', hb) ← liftInt int64 facts b
+      pure (i', ← mkCongrArg (← withLocalDeclD `b (← inferType b) fun b => mkLambdaFVars #[b]
+        (mkApp2 (mkConst ``BitVec.ofNat) n (mkApp3 (mkConst ``Array.littleEndian) x (mkApp (mkConst ``index) b) k))) hb)
+    let h ← mkEqTrans h hi
+    if p.width == 8 then
+      let byte := if let some s := textBytes? x then mkApp2 (mkConst ``String.byteAt) s i'
+        else mkAppN (mkConst ``Array.getAt) #[p.E, ← synthInstance (mkApp (mkConst ``Inhabited [1]) p.E), x, i']
+      return ← done byte (← mkEqTrans h (mkApp2 (mkConst ``readWord_byte) x i'))
+    let word := Name.mkSimple s!"word{p.width}"
+    done (if let some s := textBytes? x then mkApp2 (mkConst (``String ++ word)) s i' else mkApp2 (mkConst (``Array ++ word)) x i') h
+  | (``compareBytes, #[xs, i, ys, j, k]) =>
+    if !p.signed then return ← via signed
+    let byteTy := Ty.int (prim 8 false).get!
+    let (x, hx) ← liftArray byteTy facts xs
+    let (y, hy) ← liftArray byteTy facts ys
+    let h ← mkAppM ``readCompareBytes #[i, j, k, hx, hy]
+    let (v, hv) ← bytePosition facts (mkApp5 (mkConst ``compareByteRanges) x i y j k)
+    done v (← mkEqTrans h (← mkCongrArg (mkConst ``Int32.toBitVec) hv))
   | (``elem, #[_, _, xs, i]) =>
+    if let some q ← wordElement? e then
+      if q != p then return ← via q
     let (v, h) ← liftArray (.int p) facts xs
     let inst ← synthInstance (mkApp (mkConst ``Inhabited [1]) p.E)
     let back ← withLocalDeclD `e (Ty.int p).machine fun e => do
@@ -487,9 +709,17 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
     done x (← mkEqTrans h (← mkCongrArg (mkConst (p.type ++ `toBitVec)) hx))
   | (``sizeBits, #[_, xs]) =>
     if p.name != "Int64" then return ← via other
-    let (v, h) ← sizeOf xs
+    let (v, h) ← liftSize facts xs
     done (mkApp (mkConst ``Nat.toInt64) v) (← mkCongrArg (mkApp (mkConst ``BitVec.ofNat) (mkNatLit 64)) h)
   | (``BitVec.ofNat, #[_, k]) =>
+    if p.width == 64 then
+      if k.isAppOf ``String.utf8ByteSize || k.isAppOf ``JuliaMatrix.rows || k.isAppOf ``JuliaMatrix.cols ||
+          k.isAppOfArity ``Option.getD 3 && (k.getArg! 1).isAppOf ``searchByteRange then
+        return ← rfl' (mkApp (mkConst (if p.signed then ``Nat.toInt64 else ``Nat.toUInt64)) k)
+      if let some xs := countedArray? k then
+        let (size, h) ← liftSize facts xs
+        let toWord := mkConst (if p.signed then ``Nat.toInt64 else ``Nat.toUInt64)
+        return ← done (mkApp toWord size) (← mkCongrArg e.appFn! h)
     let some s := textSize? k | raw
     if p.width != 64 then return ← raw
     let (text, h) ← liftParts facts (mkApp (mkConst ``SomeString.text) s)
@@ -530,6 +760,7 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
   | (``HXor.hXor, #[_, _, _, _, a, b]) => bin p ``HXor.hXor a b
   | (``Neg.neg, #[_, _, a]) => un ``Neg.neg a
   | (``Complement.complement, #[_, _, a]) => un ``Complement.complement a
+  | (``mulHigh, #[a, b]) => bin unsigned ``UInt64.mulHigh a b
   | (``BitVec.cpop, #[_, a]) => un (p.type ++ `countOnes) a
   | (``BitVec.clz, #[_, a]) => un (p.type ++ `leadingZeros) a
   | (``BitVec.ctz, #[_, a]) => un (p.type ++ `trailingZeros) a
@@ -550,6 +781,9 @@ partial def liftInt (p : Prim) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
     done (q.to p x) (← mkCongrArg e.appFn! h)
   | (``BitVec.setWidth, #[n, _, a]) =>
     if p.signed then return ← via unsigned
+    if let some (e', h) ← product? e then
+      let (x, hx) ← liftInt p facts e'
+      return ← done x (← mkEqTrans h hx)
     let some n ← getNatValue? n | raw
     let some q := prim n false | raw
     let (x, h) ← liftInt q facts a
@@ -571,35 +805,89 @@ where
   raw : MetaM (Expr × Expr) := do
     let x := p.ofBV e
     return (x, ← castEq e (p.toBV x) (← mkEqRefl e))
-  /-- `Array.size xs` without a map around the vector, with a proof. -/
-  sizeOf (xs : Expr) : MetaM (Expr × Expr) := do
-    let size ← mkAppM ``Array.size #[xs]
-    -- A map that reads the machine's elements belongs to the readable vector.
-    if let (``Array.map, #[_, β, f, v]) := xs.getAppFnArgs then if β.isAppOf ``BitVec then
-      return (← mkAppM ``Array.size #[v], ← mkAppOptM ``Array.size_map #[none, none, some f, some v])
-    return (size, ← mkEqRefl size)
 
 /-- `e` with the parts of unknown elements as parts of readable elements, and a proof. Numbers in them become the bits of a
 readable number. -/
 partial def liftParts (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
-  if (e.find? (·.isAppOfArity ``As 2)).isNone then return (e, ← mkEqRefl e)
+  let boxed (x : Expr) := x.isAppOfArity ``elem 4 && (x.getArg! 0).isAppOf ``Option
+  if (e.find? fun x => x.isAppOfArity ``As 2 || x.isAppOfArity ``RawObject.fields 2 || boxed x).isNone then return (e, ← mkEqRefl e)
   let mut e' := e
   let mut pf ← mkEqRefl e
+  -- A conversion to float can use the byte count before its integer ever
+  -- appears as a separate result. Keep the proof of the conversion's input.
+  repeat
+    let some bits := e'.find? (fun a => a.isAppOfArity ``BitVec.ofNat 2 &&
+      a.getArg! 0 == mkNatLit 64 && (textSize? a.appArg!).isSome) | break
+    let p := (prim 64 true).get!
+    let (x, h) ← liftInt p facts bits
+    let F ← withLocalDeclD `b (Ty.int p).machine fun b => mkLambdaFVars #[b] (e'.replace fun a => if a == bits then some b else none)
+    pf ← mkEqTrans pf (← mkCongrArg F h)
+    e' := F.beta #[p.toBV x]
+  repeat
+    let some slot := e'.find? boxed | break
+    let (``elem, #[α, inst, xs, i]) := slot.getAppFnArgs | break
+    let (y, hy) ← liftElement facts α inst xs i
+    if y == slot then break
+    let F ← withLocalDeclD `slot α fun x => mkLambdaFVars #[x] (e'.replace fun t => if t == slot then some x else none)
+    pf ← mkEqTrans pf (← mkCongrArg F hy)
+    e' := F.beta #[y]
+  repeat
+    let some part := e'.find? fun v =>
+      v.isApp && (v.isAppOf ``choiceTag || v.isAppOf ``choiceLeft || v.isAppOf ``choiceRight) &&
+        (elementPath v.appArg! []).any (·.2.isAppOf ``elem)
+      | break
+    let some (steps, element) := elementPath part.appArg! [] | break
+    let (``elem, #[E, inst, xs, i]) := element.getAppFnArgs | break
+    let (``As, #[_, _]) := E.getAppFnArgs | break
+    let some t ← Ty.of? (← elementWorld element) (E.getArg! 0) | break
+    let some (.choice a b, field) := elementPart t steps | break
+    let (whole, hwhole) ← liftWhole t facts inst xs i element
+    let view ← withLocalDeclD `x t.E fun x => mkLambdaFVars #[x] (field x)
+    let y := view.beta #[whole]
+    let hy ← mkCongrArg view hwhole
+    let maybe := a matches .unit
+    let left := part.isAppOf ``choiceLeft
+    let tag := part.isAppOf ``choiceTag
+    let (theorem_, projection) := match maybe, tag, left with
+      | true, true, _ => (``readMaybe_tag, ``maybeEmpty)
+      | true, false, _ => (``readMaybe_right, ``maybeValue)
+      | false, true, _ => (``readSum_tag, ``choiceTag)
+      | false, false, true => (``readSum_left, ``leftValue)
+      | false, false, false => (``readSum_right, ``rightValue)
+    let load (t : Ty) := Expr.lam `x t.machine (t.load (.bvar 0)) .default
+    let args := if maybe then #[load b, part.appArg!] else #[load a, load b, part.appArg!]
+    let leaf := if left then a else b
+    let h ← mkAppM theorem_ args
+    let G ← withLocalDeclD `y (Ty.choice a b).E fun v => do
+      if tag then return ← mkLambdaFVars #[v] (← mkAppM projection #[v])
+      let other ← match leaf with
+        | .float64 | .float32 => floatLiteral (leaf matches .float64) 0 (leaf.load (← mkDefault leaf.machine))
+        | _ => mkDefault leaf.E
+      mkLambdaFVars #[v] (← mkAppM projection #[other, v])
+    let h ← mkEqTrans h (← mkCongrArg G hy)
+    let (x, next, hx) ← if tag then pure (part, G.beta #[y], h) else
+      match leaf with
+      | .int p => do
+        let F := mkConst (p.type ++ `toBitVec)
+        pure (part, mkApp F (G.beta #[y]), ← mkCongrArg F h)
+      | _ => pure (leaf.load part, G.beta #[y], h)
+    unless e'.find? (· == x) |>.isSome do break
+    let F ← withLocalDeclD `member (← inferType x) fun z => mkLambdaFVars #[z] (e'.replace fun v => if v == x then some z else none)
+    pf ← mkEqTrans pf (← mkCongrArg F (← castEq x next hx))
+    e' := F.beta #[next]
   repeat
     let some (x, t, element, leafTy, field) ← part? e' | break
-    let (``elem, #[E, inst, xs, i]) := element.getAppFnArgs | break
-    let (``As, #[α, _]) := E.getAppFnArgs | break
-    let (y, hy) ← liftWhole t facts inst xs i element
+    let (y, hy) ← liftElementWhole t facts element
     -- `x` in terms of the readable element.
     let ty ← inferType x
-    let F ← withLocalDeclD `y α fun y => do
+    let F ← withLocalDeclD `y t.E fun y => do
       let z := field y
       mkLambdaFVars #[y] (match leafTy with
         | .int p => p.toBV z
         | _ => z)
     let (now, next) := (F.beta #[t.load element], F.beta #[y])
     let hx ← mkEqTrans (← castEq x now (← mkEqRefl x)) (← castEq now next (← mkCongrArg F hy))
-    let G ← withLocalDeclD `x ty fun z => mkLambdaFVars #[z] (e'.replace fun t => if t == x then some z else none)
+    let G ← withLocalDeclD `x ty fun z => mkLambdaFVars #[z] (replaceUnread e' fun t => if t == x then some z else none)
     pf ← mkEqTrans pf (← mkCongrArg G hx)
     e' := G.beta #[next]
   return (e', pf)
@@ -609,52 +897,74 @@ where
   part? (e : Expr) : MetaM (Option (Expr × Ty × Expr × Ty × (Expr → Expr))) := do
     let found ← IO.mkRef none
     e.forEach' fun e => do
-      if (← found.get).isSome || e.isLambda || e.isForall then return false
+      if (← found.get).isSome || e.isLambda || e.isForall || e.isAppOf ``objectValue then return false
       let (x, read) := match e.getAppFnArgs with
         | (``read64, #[x]) | (``read32, #[x]) | (``SomeString.text, #[x]) => (x, true)
         | (``JuliaSymbol.mk, #[name]) => match name.getAppFnArgs with
           | (``SomeSymbol.name, #[_, x]) => (x, true)
           | _ => (e, false)
         | _ => (e, false)
-      let some (steps, element) := path x [] | return true
-      let some t ← Ty.of? (← worldOf element) ((element.getArg! 0).getArg! 0) | return true
-      let some (leaf, field) := select t steps | return true
+      let some (steps, element) := elementPath x [] | return true
+      let some t ← elementTy? element | return true
+      let some (leaf, field) := elementPart t steps | return true
+      if leaf matches .vector _ then return true
       -- The bits of a float, a string or a symbol are readable only together with what reads them.
-      if read || leaf matches .int _ | .bool then found.set (some (e, t, element, leaf, field))
+      if read || leaf matches .int _ | .bool | .enumeration _ then found.set (some (e, t, element, leaf, field))
       return false
     found.get
-  /-- The projections around an element, from the inside to the outside. -/
-  path (x : Expr) (steps : List Bool) : Option (List Bool × Expr) :=
-    match x.getAppFnArgs with
-    | (``Prod.fst, #[_, _, x]) => path x (false :: steps)
-    | (``Prod.snd, #[_, _, x]) => path x (true :: steps)
-    | (``elem, #[E, _, _, _]) => if E.isAppOf ``As then some (steps, x) else none
-    | _ => none
-  /-- The part at the end of these projections, and the function that gives it for a readable value. -/
-  select (t : Ty) (steps : List Bool) : Option (Ty × (Expr → Expr)) :=
-    match t with
-    | .struct name parts =>
-      let rec go (i : Nat) (left : List (Name × Ty)) (steps : List Bool) : Option (Ty × (Expr → Expr)) :=
-        let here (t : Ty) (steps : List Bool) := (select t steps).map fun (leaf, field) => (leaf, fun y => field ((Ty.parts name parts y)[i]!))
-        match left, steps with
-        | [(_, t)], steps => here t steps
-        | (_, t) :: _, false :: steps => here t steps
-        | _ :: left, true :: steps => go (i + 1) left steps
-        | _, _ => none
-      go 0 parts steps
-    | t => if steps.isEmpty then some (t, id) else none
-  /-- The session of the symbols in an element. -/
-  worldOf (element : Expr) : MetaM Expr := do
-    return (((← instantiateMVars (← inferType element)).find? (·.isAppOfArity ``SomeSymbol 1)).map (·.appArg!)).getD default
+
+/-- `liftWhole` for an element or a variable that stands for one. -/
+partial def liftElementWhole (t : Ty) (facts : Facts) (element : Expr) : MetaM (Expr × Expr) := do
+  if let (``elem, #[_, inst, xs, i]) := element.getAppFnArgs then return ← liftWhole t facts inst xs i element
+  let load := t.load element
+  let y := mkApp2 (mkConst ``objectValue) t.E load
+  return (y, ← castEq load y (← mkEqRefl load))
+
+/-- The elements `xs` of a vector that is an element itself, or a part of one: how the elements are made, and the readable
+vector with a proof of `(Ty.array t).load xs = v`. -/
+partial def liftInner? (facts : Facts) (xs : Expr) : MetaM (Option (Ty × Expr × Expr)) := do
+  let (``RawArray.elems, #[_, r]) := xs.getAppFnArgs | return none
+  let some (steps, element) := elementPath r [] | return none
+  let some t ← elementTy? element | return none
+  let some (.vector leaf, field) := elementPart t steps | return none
+  let (y, hy) ← liftElementWhole t facts element
+  let F ← withLocalDeclD `y t.E fun y => mkLambdaFVars #[y] (field y)
+  let load := (Ty.array leaf).load xs
+  return some (leaf, field y, ← castEq load (field y) (← mkEqTrans (← castEq load (F.beta #[t.load element]) (← mkEqRefl load)) (← mkCongrArg F hy)))
+
+/-- Read the search once, whether its consumer asks for `isSome` or for the offset with `getD`. -/
+partial def liftSearches (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
+  let mut value := e
+  let mut proof ← mkEqRefl e
+  repeat
+    let some search := value.find? (·.isAppOfArity ``searchBytes 5) | break
+    let (_, #[xs, i, k, m, byte]) := search.getAppFnArgs | break
+    let (_, hx) ← liftArray (.int (prim 8 false).get!) facts xs
+    let (_, hb) ← liftInt (prim 8 false).get! facts (mkApp3 (mkConst ``BitVec.setWidth) m (mkNatLit 8) byte)
+    let countEq (n : Expr) : MetaM Expr := do
+      if (← getNatValue? n).isSome then return ← mkEqRefl n
+      let some (word, hw) ← payloadOfNat? 64 n | return ← mkEqRefl n
+      let (v, hv) ← liftInt (prim 64 false).get! facts word
+      let h ← mkCongrArg (mkApp (mkConst ``BitVec.toNat) (mkNatLit 64)) hv
+      castEq n (mkApp (mkConst ``byteCount) v) (← mkEqTrans hw h)
+    let h ← mkAppM ``readSearchBytes #[hx, ← countEq i, ← countEq k, hb]
+    let F ← withLocalDeclD `hit (← inferType search) fun x =>
+      mkLambdaFVars #[x] (value.replace fun t => if t == search then some x else none)
+    proof ← mkEqTrans proof (← mkCongrArg F h)
+    value := F.beta #[(← inferType h).appArg!]
+  return (value, proof)
 
 /-- `e` simplified, with the parts of unknown elements as parts of readable elements, and a proof. -/
 partial def simplified (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
   let r ← simpWith [] (dropAnnotations e)
   let h ← r.getProof' e
   let (e₁, h₁) ← liftParts facts r.expr
-  if e₁ == r.expr then return (r.expr, h)
-  let r ← simpWith [] (dropAnnotations e₁)
-  return (r.expr, ← mkEqTrans h (← mkEqTrans h₁ (← r.getProof' e₁)))
+  let (e₂, h₂) ← if e₁ == r.expr then pure (r.expr, h) else do
+    let r ← simpWith [] (dropAnnotations e₁)
+    pure (r.expr, ← mkEqTrans h (← mkEqTrans h₁ (← r.getProof' e₁)))
+  unless (e₂.find? (·.isAppOf ``searchBytes)).isSome do return (e₂, h₂)
+  let (value, h₃) ← liftSearches facts e₂
+  return (value, ← mkEqTrans h₂ h₃)
 
 /-- The element `i` of `xs` as the element of a readable vector, with a proof of `t.load element = y`. -/
 partial def liftWhole (t : Ty) (facts : Facts) (inst xs i element : Expr) : MetaM (Expr × Expr) := do
@@ -675,7 +985,10 @@ partial def liftWhole (t : Ty) (facts : Facts) (inst xs i element : Expr) : Meta
 `elem v i = v.getAt k`. -/
 partial def liftElement (facts : Facts) (α inst v i : Expr) : MetaM (Expr × Expr) := do
   let element := mkApp4 (mkConst ``elem) α inst v i
-  let at_ (k : Expr) := mkApp4 (mkConst ``Array.getAt) α inst v k
+  let at_ (k : Expr) := Id.run do
+    if let some s := textBytes? v then return mkApp2 (mkConst ``String.byteAt) s k
+    if let some x := literalElement? v k then return x
+    return mkApp4 (mkConst ``Array.getAt) α inst v k
   let int64 := (prim 64 true).get!
   if let some n ← getNatValue? i then
     let k ← numeral int64 (n + 1)
@@ -686,18 +999,52 @@ partial def liftElement (facts : Facts) (α inst v i : Expr) : MetaM (Expr × Ex
   return (at_ k, ← castEq element (at_ k) (← mkCongrArg F h))
 
 /-- A number of elements in terms of the sizes of vectors, with a proof. -/
-partial def liftCount (e : Expr) : MetaM (Expr × Expr) := do
+partial def liftCount (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
   let mut lemmas : SimpTheorems := {}
-  for n in [``Array.size_map, ``Array.size_push, ``Array.size_pop, ``Array.size_setIfInBounds] do lemmas ← lemmas.addConst n
+  lemmas ← lemmas.addDeclToUnfold ``index
+  for n in [``Array.size_map, ``Array.size_push, ``Array.size_pop, ``Array.size_setIfInBounds,
+      ``Array.size_append, ``Array.size_extract, ``Array.empty_append, ``Nat.zero_add, ``Nat.add_zero] do
+    lemmas ← lemmas.addConst n
   let ctx ← Simp.mkContext (simpTheorems := #[lemmas]) (congrTheorems := ← getSimpCongrTheorems)
   let (r, _) ← simp e ctx
-  if (r.expr.find? (·.isAppOf ``BitVec.toNat)).isSome then throwError "a number of elements has no readable form"
-  return (r.expr, ← r.getProof' e)
+  let (v, h) ← liftIntExpr facts r.expr
+  return (v, ← mkEqTrans (← r.getProof' e) h)
+
+/-- A length can refer to a vector before the enclosing loop's last write.
+Remove the updates before a nested helper captures their machine operands. -/
+partial def liftSize (facts : Facts) (xs : Expr) : MetaM (Expr × Expr) := do
+  let size ← mkAppM ``Array.size #[xs]
+  if let some (t, v, h) ← liftInner? facts xs then
+    let sizes := mkApp (mkConst ``Array.size [0]) t.E
+    let loaded ← match t.loader? with
+      | some f => mkEqSymm (← mkAppOptM ``Array.size_map #[some t.element, some t.E, some f, some xs])
+      | none => mkEqRefl size
+    return (mkApp sizes v, ← mkEqTrans loaded (← mkCongrArg sizes h))
+  -- Keep a map that reads the machine's elements as part of the readable vector.
+  if let (``Array.map, #[_, β, f, v]) := xs.getAppFnArgs then if β.isAppOf ``BitVec || β.isAppOf ``As then
+    return (← mkAppM ``Array.size #[v], ← mkAppOptM ``Array.size_map #[none, none, some f, some v])
+  if xs.isAppOf ``Array.setIfInBounds || xs.isAppOf ``Array.push || xs.isAppOf ``Array.pop ||
+      xs.isAppOf ``Array.append || xs.isAppOf ``Array.extract then
+    return ← liftCount facts size
+  return (size, ← mkEqRefl size)
 
 /-- The machine's elements `e` of type `t` as a readable vector `v`, with a proof of `(Ty.array t).load e = v`. -/
 partial def liftArray (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
   let load := (Ty.array t).load
   let done (v h : Expr) : MetaM (Expr × Expr) := return (v, ← castEq (load e) v h)
+  if let some (_, v, h) ← liftInner? facts e then return ← done v h
+  if t.E.isConstOf ``UInt8 then
+    let bytes? := match e.getAppFnArgs with
+      | (``Array.map, #[_, _, f, v]) => if f.isConstOf ``UInt8.toBitVec && v.isAppOf ``List.toArray then some v.appArg! else none
+      | (``List.toArray, #[_, items]) => match items.getAppFnArgs with
+        | (``List.map, #[_, _, f, xs]) => if f.isConstOf ``UInt8.toBitVec then some xs else none
+        | _ => none
+      | _ => none
+    if let some s := bytes?.bind (unknown? ``SomeString) then
+      let (text, ht) ← liftParts facts (mkApp (mkConst ``SomeString.text) s)
+      let data := Expr.lam `s (mkConst ``String) (mkApp (mkConst ``ByteArray.data) (mkApp (mkConst ``String.toUTF8) (.bvar 0))) .default
+      let h := mkApp (mkConst (if e.isAppOf ``Array.map then ``SomeString.data else ``SomeString.listData)) s
+      return ← done (data.beta #[text]) (← mkEqTrans h (← mkCongrArg data ht))
   match e.getAppFnArgs with
   | (``List.toArray, #[_, xs]) =>
     if let some (_, items) := xs.listLit? then
@@ -714,19 +1061,26 @@ partial def liftArray (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Expr)
   | (``Array.push, #[_, xs, y]) =>
     let (v, h) ← liftArray t facts xs
     let (y', hy) ← readElement t facts y
-    if t.loader?.isNone then return ← done (← mkAppM ``Array.push #[v, y']) (← mkCongr (← mkCongrArg (mkApp (mkConst ``Array.push [0]) t.E) h) hy)
-    return ← done (← mkAppM ``Array.push #[v, y']) (← mkAppM ``map_push_eq #[h, hy])
+    let pushed ← match v.getAppFnArgs with
+      | (``List.toArray, #[_, items]) | (``Array.mk, #[_, items]) =>
+        if let some (_, vs) := items.listLit? then mkArrayLit t.E (vs ++ [y']) else mkAppM ``Array.push #[v, y']
+      | _ => mkAppM ``Array.push #[v, y']
+    let proof ← if t.loader?.isNone then mkCongr (← mkCongrArg (mkApp (mkConst ``Array.push [0]) t.E) h) hy
+      else mkAppM ``map_push_eq #[h, hy]
+    return ← done pushed proof
   | (``Array.pop, #[_, xs]) =>
     let (v, h) ← liftArray t facts xs
     let pop ← mkAppM ``Array.pop #[v]
     return ← done pop (← if t.loader?.isSome then mkAppM ``map_pop_eq #[h] else mkCongrArg (mkApp (mkConst ``Array.pop [0]) t.E) h)
   | (``Array.extract, #[_, xs, i, j]) =>
     let (v, h) ← liftArray t facts xs
-    let (j', hj) ← liftCount j
-    unless closed i do discard <| liftCount i
-    let part ← mkAppM ``Array.extract #[v, i, j']
-    return ← done part (← if t.loader?.isSome then mkAppOptM ``map_extract_eq #[none, none, none, none, none, some i, none, none, some h, some hj] else do
-      mkCongr (← mkCongrFun (← mkCongrArg (mkApp (mkConst ``Array.extract [0]) t.E) h) i) hj)
+    let (j', hj) ← liftCount facts j
+    let proof ← if t.loader?.isSome then mkAppOptM ``map_extract_eq #[none, none, none, none, none, some i, none, none, some h, some hj]
+      else mkAppM ``extract_eq #[i, h, hj]
+    let part := mkApp2 (mkConst ``Array.extract [0]) t.E v
+    if closed i then return ← done (mkApp2 part i j') proof
+    let (i', hi) ← liftCount facts i
+    return ← done (mkApp2 part i' j') (← mkEqTrans proof (← mkCongrFun (← mkCongrArg part hi) j'))
   | (``HAppend.hAppend, #[_, _, _, _, xs, ys]) =>
     let (v, h) ← liftArray t facts xs
     let (u, h') ← liftArray t facts ys
@@ -767,13 +1121,28 @@ partial def readVariable (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Ex
   | .array t => liftArray t facts e
   | .count => return (e, ← mkEqRefl e)
   | .unit => done (t.load e) (← mkEqRefl (t.load e))
+  | .choice a b =>
+    if let (``elem, #[_, inst, xs, i]) := e.getAppFnArgs then return ← liftWhole t facts inst xs i e
+    let left := e.isAppOf ``Sum.inl
+    unless left || e.isAppOf ``Sum.inr do throwError "the member of a union is unknown"
+    if left && a matches .unit then
+      let v := mkApp (mkConst ``Maybe.nothing) b.E
+      return ← done v (← mkEqRefl v)
+    let ctor := if a matches .unit then mkApp (mkConst ``Maybe.some) b.E
+      else mkApp2 (mkConst (if left then ``Sum.inl else ``Sum.inr) [0,0]) a.E b.E
+    let (x, hx) ← readVariable (if left then a else b) facts e.appArg!
+    done (mkApp ctor x) (← mkCongrArg ctor hx)
+  | .vector t => liftArray t facts (mkApp2 (mkConst ``RawArray.elems) t.element e)
+  | .object name parts =>
+    if let (``elem, #[_, inst, xs, i]) := e.getAppFnArgs then return ← liftWhole t facts inst xs i e
+    if e.isFVar then return ← liftElementWhole t facts e
+    readVariable (.struct (some name) parts) facts (mkApp2 (mkConst ``RawObject.fields) (prodTy (parts.map (·.2.machine))) e)
   | .struct name parts =>
     if let (``elem, #[_, inst, xs, i]) := e.getAppFnArgs then return ← liftWhole t facts inst xs i e
     let read ← (parts.zip (partsOf (parts.map (·.2.machine)) e)).mapM fun ((_, t), x) => readVariable t facts x
     let y := Ty.make name parts (read.map (·.1))
-    let some name := name | throwError "a new tuple in a vector is not supported yet"
-    done y (← read.foldlM (init := ← mkEqRefl (mkConst (name ++ `mk))) fun h (_, hx) => mkCongr h hx)
-  | .string | .symbol _ =>
+    done y (← read.foldlM (init := ← mkEqRefl (Ty.constructor name parts)) fun h (_, hx) => mkCongr h hx)
+  | .string | .symbol _ | .enumeration _ =>
     let (x, h) ← liftParts facts (t.load e)
     return (x, h)
   | .float64 | .float32 =>
@@ -787,7 +1156,9 @@ partial def readVariable (t : Ty) (facts : Facts) (e : Expr) : MetaM (Expr × Ex
     done y (← mkCongrArg (mkConst (p.type ++ `ofBitVec)) h)
   | .bool =>
     if let (``elem, #[.const ``Bool _, inst, xs, i]) := e.getAppFnArgs then return ← liftWhole t facts inst xs i e
-    let (e', h) ← liftParts facts e
+    let (e₁, h) ← liftParts facts e
+    let e' ← floatTerms e₁
+    let h ← castEq e e' h
     let (``Decidable.decide, #[q, inst]) := e'.getAppFnArgs | return ← done e' h
     let (q', hq) ← liftCond facts q
     let inst' ← synthInstance (mkApp (mkConst ``Decidable) q')
@@ -810,12 +1181,12 @@ partial def liftToInt? (p : Prim) (facts : Facts) (e : Expr) : MetaM (Option (Ex
 
 /-- An integer expression over payloads, as one over typed numbers: `e'`, with a proof of `e = e'`. -/
 partial def liftIntExpr (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
-  let some s := e.find? (·.isAppOfArity ``BitVec.toInt 2) | return (e, ← mkEqRefl e)
+  let some s := e.find? (fun t => t.isAppOfArity ``BitVec.toInt 2 || t.isAppOfArity ``BitVec.toNat 2) | return (e, ← mkEqRefl e)
   let some n ← getNatValue? s.appFn!.appArg! | return (e, ← mkEqRefl e)
-  let some p := prim n true | return (e, ← mkEqRefl e)
+  let some p := prim n (s.isAppOf ``BitVec.toInt) | return (e, ← mkEqRefl e)
   let (x, h) ← liftInt p facts s.appArg!
-  let f ← withLocalDeclD `i (mkConst ``Int) fun i => mkLambdaFVars #[i] (e.replace fun t => if t == s then some i else none)
-  let t := mkApp (mkConst (p.type ++ `toInt)) x
+  let f ← withLocalDeclD `i (← inferType s) fun i => mkLambdaFVars #[i] (e.replace fun t => if t == s then some i else none)
+  let t := mkApp (mkConst (p.type ++ (if p.signed then `toInt else `toNat))) x
   let h ← mkCongrArg f (← castEq s t (← mkCongrArg s.appFn! h))
   let (e', h') ← liftIntExpr facts (f.beta #[t])
   return (e', ← mkEqTrans h h')
@@ -827,12 +1198,29 @@ partial def payloadOfNat? (n : Nat) (e : Expr) : MetaM (Option (Expr × Expr)) :
   if let some k ← getNatValue? e then
     if k ≥ 2 ^ n then return none
     return ← done (mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit n) (mkNatLit k))
-  if let some k ← sizeModulo? e then return ← done (mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit n) k)
+  if let some (width, k) ← wordModulo? e then
+    if width == n then return ← done (mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit n) k)
   let (``BitVec.toNat, #[m, b]) := e.getAppFnArgs | return none
   let some width ← getNatValue? m | return none
   if width == n then return some (b, ← mkEqRefl e)
   if width > n then return none
   done (mkApp3 (mkConst ``BitVec.setWidth) m (mkNatLit n) b)
+
+/-- Byte counts in slice bounds can mix natural arithmetic and wrapping machine words. -/
+partial def bytePosition (facts : Facts) (e : Expr) : MetaM (Expr × Expr) := do
+  let some s := e.find? (fun t => (textSize? t).isSome ||
+      t.isAppOfArity ``BitVec.toNat 2 && (t.getArg! 0) == mkNatLit 64) | return (e, ← mkEqRefl e)
+  let (t, h) ← if let some str := textSize? s then do
+      let (x, hx) ← liftParts facts (mkApp (mkConst ``SomeString.text) str)
+      let size := mkConst ``String.utf8ByteSize
+      pure (mkApp size x, ← mkEqTrans (mkApp (mkConst ``SomeString.size) str) (← mkCongrArg size hx))
+    else do
+      let (x, hx) ← liftInt (prim 64 false).get! facts s.appArg!
+      pure (mkApp (mkConst ``byteCount) x, ← mkCongrArg s.appFn! hx)
+  let f ← withLocalDeclD `i (mkConst ``Nat) fun i => mkLambdaFVars #[i] (e.replace fun v => if v == s then some i else none)
+  let h ← mkCongrArg f (← castEq s t h)
+  let (e', h') ← bytePosition facts (f.beta #[t])
+  return (e', ← mkEqTrans h h')
 
 /-- A comparison of typed numbers, and the proof that it is equivalent to `q`. -/
 partial def liftProp (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
@@ -855,18 +1243,38 @@ partial def liftProp (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
     let h ← mkCongr (← mkCongrArg q.appFn!.appFn! hx) hy
     let l ← mkAppOptM (p.type ++ lem) #[some x, some y]
     result h (← mkAppM op #[x, y]) (← if op == ``Eq then pure l else mkAppM ``Iff.symm #[l])
+  let counts : MetaM (Expr × Expr) := do
+    let (q', h) ← if (q.find? fun t => (textSize? t).isSome).isSome then bytePosition facts q else liftIntExpr facts q
+    if q == q' then return same
+    return (q', ← mkAppM ``Iff.of_eq #[h])
   let nats (a b : Expr) (op lem : Name) : MetaM (Expr × Expr) := do
-    let some n := max (← natWidth? a) (← natWidth? b) | return same
+    let some n := max (← natWidth? a) (← natWidth? b) | counts
     let some p := prim n false | return same
-    let some (a', ha) ← payloadOfNat? n a | return same
-    let some (b', hb) ← payloadOfNat? n b | return same
+    let some (a', ha) ← payloadOfNat? n a | counts
+    let some (b', hb) ← payloadOfNat? n b | counts
     let (x, hx) ← liftInt p facts a'
     let (y, hy) ← liftInt p facts b'
     let toNat := mkApp (mkConst ``BitVec.toNat) (mkNatLit n)
     let h ← mkCongr (← mkCongrArg q.appFn!.appFn! (← mkEqTrans ha (← mkCongrArg toNat hx))) (← mkEqTrans hb (← mkCongrArg toNat hy))
-    result h (← mkAppM op #[x, y]) (← mkAppM ``Iff.symm #[← mkAppOptM (p.type ++ lem) #[some x, some y]])
+    let (q', h') ← result h (← mkAppM op #[x, y]) (← mkAppM ``Iff.symm #[← mkAppOptM (p.type ++ lem) #[some x, some y]])
+    if n == 32 && x.isAppOf ``HAnd.hAnd then
+      if let some raw := x.find? (·.isAppOf ``UInt64.ofBitVec) then
+        if let some ⟨_, k⟩ ← getBitVecValue? b' then
+          if raw.appArg!.isFVar && k.toNat < 0x7ff00000 then
+            let lt ← mkDecideProof (← mkAppM ``LT.lt #[y, ← mkNumeral p.E 0x7ff00000])
+            let both := mkApp3 (mkConst ``high_compare) raw.appArg! y lt
+            let proof ← mkAppM (if op == ``LE.le then ``And.left else ``And.right) #[both]
+            let iff ← inferType proof
+            if ← isDefEq q' iff.appFn!.appArg! then return (iff.appArg!, ← mkAppM ``Iff.trans #[h', proof])
+    return (q', h')
   let payloads (n : Nat) (a b h : Expr) : MetaM (Expr × Expr) := do
     -- `h : q ↔ a = b`
+    for (x, y, swapped) in [(a, b, false), (b, a, true)] do
+      if let (``enumBits, #[α, _, u]) := x.getAppFnArgs then
+        if let some v ← enumValue? x.appFn! y then
+          let h ← if swapped then mkAppM ``Iff.trans #[h, ← mkAppOptM ``eq_comm #[none, some a, some b]] else pure h
+          let inj := mkApp2 (mkConst (α.constName! ++ `enumBits_inj)) u v
+          return (← mkEq u v, ← mkAppM ``Iff.trans #[h, inj])
     if let some (q', h') ← knownFloatEq? a b then return (q', ← mkAppM ``Iff.trans #[h, h'])
     if let some (q', h') ← knownFloatEq? b a then
       return (q', ← mkAppM ``Iff.trans #[h, ← mkAppM ``Iff.trans #[← mkAppOptM ``eq_comm #[none, some a, some b], h']])
@@ -891,9 +1299,9 @@ partial def liftProp (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
   | (``LT.lt, #[.const ``Nat _, _, a, b]) => nats a b ``LT.lt `lt_iff_toNat_lt
   | (``LE.le, #[.const ``Nat _, _, a, b]) => nats a b ``LE.le `le_iff_toNat_le
   | (``Eq, #[.const ``Nat _, a, b]) =>
-    let some n := max (← natWidth? a) (← natWidth? b) | return same
-    let some (a', ha) ← payloadOfNat? n a | return same
-    let some (b', hb) ← payloadOfNat? n b | return same
+    let some n := max (← natWidth? a) (← natWidth? b) | counts
+    let some (a', ha) ← payloadOfNat? n a | counts
+    let some (b', hb) ← payloadOfNat? n b | counts
     let h ← mkAppM ``Iff.of_eq #[← mkCongr (← mkCongrArg q.appFn!.appFn! ha) hb]
     payloads n a' b' (← mkAppM ``Iff.trans #[h, ← mkAppOptM ``BitVec.toNat_inj #[some (mkNatLit n), some a', some b']])
   | (``Eq, #[ty, a, b]) =>
@@ -919,6 +1327,19 @@ partial def liftProp (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
     return (q', ← mkAppM ``Iff.trans #[← mkAppM ``Iff.of_eq #[mkApp3 (mkConst ``or_imp') p b inst], h])
 where
   both (lem op : Name) (a b : Expr) : MetaM (Expr × Expr) := do
+    -- Comparing values may test both their types and their contents. A test
+    -- settled by the types alone disappears from either branch of the comparison.
+    if op == ``And || op == ``Or then
+      let (right, left, decided) := if op == ``And then (``and_iff_right, ``and_iff_left, ``Decidable.isTrue)
+        else (``or_iff_right, ``or_iff_left, ``Decidable.isFalse)
+      for (p, rest, lemma_) in [(a, b, right), (b, a, left)] do
+        unless closed p do continue
+        let some inst ← synthInstance? (mkApp (mkConst ``Decidable) p) | continue
+        let (result, #[_, hp]) := (← kw inst).getAppFnArgs | continue
+        unless result == decided do continue
+        let (q', h) ← liftProp facts rest
+        let step := mkApp3 (mkConst lemma_) p rest hp
+        return (q', ← mkAppM ``Iff.trans #[step, h])
     let (a', h) ← liftProp facts a
     let (b', h') ← liftProp facts b
     return (mkApp2 (mkConst op) a' b', ← mkAppM lem #[h, h'])
@@ -929,13 +1350,21 @@ where
     | _ => return none
   natWidth? (e : Expr) : MetaM (Option Nat) := match e.getAppFnArgs with
     | (``BitVec.toNat, #[n, _]) => getNatValue? n
-    | _ => return if (← sizeModulo? e).isSome then some 64 else none
+    | _ => return (← wordModulo? e).map (·.1)
   /-- The type whose payloads occur in `es`; the signed one if there is none. -/
   typeIn? (n : Nat) (es : List Expr) : Option Prim :=
     (prims.find? fun p => p.width == n && es.any fun e => (e.find? (·.isConstOf (p.type ++ `toBitVec))).isSome) <|> prim n true
 
 /-- `q` simplified and typed, with `q ↔ q'`. -/
 partial def liftCond (facts : Facts) (q : Expr) : MetaM (Expr × Expr) := do
+  -- A size test only needs the number of elements. Simplifying it to `xs = #[]`
+  -- would compare the machine encodings and need equality on the element type.
+  if let some (_, size, _) := q.eq? then
+    if size.isAppOf ``Array.size then
+      let (n, h) ← liftSize facts size.appArg!
+      if n == size then return (q, iffRefl q)
+      let same ← mkCongrFun (← mkCongrArg q.appFn!.appFn! h) q.appArg!
+      return (mkNatEq n q.appArg!, ← mkAppM ``Iff.of_eq #[same])
   let (q₁, h₁) ← simplified facts q
   let (q', h) ← liftProp facts (← floatTerms q₁)
   return (q', ← mkAppM ``Iff.trans #[← mkAppM ``Iff.of_eq #[h₁], h])

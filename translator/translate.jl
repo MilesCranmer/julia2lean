@@ -320,6 +320,13 @@ function export_world(target, allmethods, closure, world, recorded; objects=true
         union!(e.wanted, method_buckets(m))
     end
     bodyterms = Dict{Method, String}()
+    simd = Tuple{Method, Int, UnitRange{Int}}[]
+    function lowered(m, stage, src)
+        for range in simd_bodies(src.code)
+            push!(simd, (m, stage, range))
+        end
+        codeinfo(e, src)
+    end
     # Per generated method: (specialization types, lowered code) for each specialization
     # in the closure, as compiled Julia retrieves it.
     stagedterms = Dict{Method, Vector{Tuple{String, String}}}()
@@ -331,13 +338,16 @@ function export_world(target, allmethods, closure, world, recorded; objects=true
                 mi.def === m || continue
                 src = Core.Compiler.retrieve_code_info(mi, world)
                 if src isa Core.CodeInfo
-                    push!(get!(stagedterms, m, Tuple{String, String}[]), (jtype(e, mi.specTypes), codeinfo(e, src)))
+                    stages = get!(stagedterms, m, Tuple{String, String}[])
+                    push!(stages, (jtype(e, mi.specTypes), lowered(m, length(stages)+1, src)))
                 else
                     push!(generated, string(mi))
                 end
             end
         else
-            bodyterms[m] = body(e, m)
+            src = Base.uncompressed_ir(m)
+            src isa Core.CodeInfo || error("no lowered CodeInfo for $m")
+            bodyterms[m] = lowered(m, 0, src)
         end
     end
     # What `Compiler.return_type` answers for each signature the inferred bodies ask about:
@@ -494,7 +504,7 @@ function export_world(target, allmethods, closure, world, recorded; objects=true
     have_fma_64 = boolean(Core.Intrinsics.have_fma(Float64))
     push!(declarations, "def world : World := { julia := $(leanstr(info)), age := $world, arch := $(leanstr(Sys.ARCH)), haveFma := some ($have_fma_32, $have_fma_64), symbols := exportedSymbols, symbolObjectIds := exportedSymbolObjectIds, modules := exportedModules, typenames := exportedNames, globals := exportedGlobals, methods := exportedMethods, table := exportedTable, builtinTypes := exportedBuiltins, dataTypes := exportedDataTypes, wk := $wk, nextTVar := $(length(e.variables)), heap := exportedHeap, literalBindings := $(list(bindings)), cGlobals := $(list(cglobals)), returnTypeMethod := $(option(returnmethod)), textMethods := $(list(sort!([ids[m] for m in textmethods() if haskey(ids, m)]))), returnTypes := exportedReturnTypes }")
     emitfile(target, "World", unique(imports), declarations)
-    (; e, info, generated, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
+    (; e, info, generated, ids, simd, nbodies=length(bodies), nspecializations=length(work), nmethods=length(selected),
      nbodyterms=length(bodyterms), nbuckets=length(table), nreturns=length(returnterms),
      nstaged=sum(length, values(stagedterms); init=0))
 end

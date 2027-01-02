@@ -20,9 +20,7 @@ refused sametext 'message of an error'
 for f in message_length has_message outer_message; do refused $f 'message of an error'; done
 refused complain 'turns a value into text'
 refused twice 'takes a function as an argument'
-refused initial '.'
 refused same_tag 'Only a comparison with a fixed symbol'
-refused codepoint_ 'single bits of a number'
 if grep -q NaN "$work/build.log"; then echo "FAIL: a refusal of a method without floats blames a NaN"; exit 1; fi
 if grep -Eq 'BitVec|toBitVec|\.bits' "$work/build.log"; then echo "FAIL: a message shows a term of the interpreter"; exit 1; fi
 # `drawn` throws in Julia. It may be refused, or imported with that exception.
@@ -35,9 +33,9 @@ if grep -E 'scaled\(.*not imported' "$work/build.log"; then echo "FAIL: scaled i
 
 methods='zero Line_call unwrap.«Box{Int64}» unwrap.«Box{Float64}» largest.Int64_Int64 largest.Int64_Int64_Int64 single swap taxed rename
   is_called sign_of next_card days odd_only doubled digit scaled_with caught tilt tilt! tilt_with tilt_with! kind.«Sized{Int32(1)}» kind.«Sized{1}» kind.«Sized{-1}»
-  cheaper flip_card suit_of nameless bytes_left'
+  cheaper flip_card suit_of nameless bytes_left initial codepoint_'
 laws='zero_eq line_at_zero unwrap_eq largest_ge single_eq swap_eq no_tax_on_food tax_on_books taxed_rename is_called_name next_card_ok
-  no_card_after_ace days_throws odd_only_throws caught_seven doubled_eq tilt_by kinds taxed_cheaper flip_card_twice suit_of_card absent_symbol nameless_empty bytes_left_eq'
+  no_card_after_ace days_throws odd_only_throws caught_seven doubled_eq tilt_by kinds taxed_cheaper flip_card_twice suit_of_card absent_symbol nameless_empty bytes_left_eq initial_bytes codepoint_values'
 {
   echo 'import TypeLaws'
   for f in $methods; do echo "#print $f"; echo "#print axioms $f.agrees"; done

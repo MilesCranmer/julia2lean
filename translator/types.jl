@@ -12,23 +12,47 @@ end
 """The definitions so far, each after the ones it uses."""
 const DEFINITIONS = Pair{Type, Definition}[]
 const LEAN_TYPES = Dict{Type, Union{Nothing, String}}()
-"""The vectors that have a Lean type so far. Each is a Lean `Array`."""
-const VECTORS = Type[]
+"""Each element type needs one `JuliaVector` instance, whether used by a vector, a memory or both."""
+const VECTOR_ELEMENTS = Type[]
 
-"""Can a vector have elements of the type `t`? These are values without objects, unions or tuples in them."""
+"""Can `t` be stored without objects of its own? Reference fields can hold strings or symbols.
+For an enum, only the bit patterns of its declared instances are covered, as for enum arguments."""
 function iselement(t)
+    if t isa Union
+        ts = Base.uniontypes(t)
+        return length(ts) == 2 && all(iselement, ts)
+    end
     (t in SUPPORTED || t in (String, Symbol)) && return true
-    t isa DataType && isconcretetype(t) && !ismutabletype(t) && !(t <: Union{Tuple, NamedTuple, Enum, Ptr}) && !Base.isType(t) || return false
+    t isa DataType && isconcretetype(t) && !ismutabletype(t) && !(t <: Ptr) && !Base.isType(t) || return false
     isprimitivetype(t) ? sizeof(t) in (1, 2, 4, 8) : all(iselement, fieldtypes(t))
 end
 
-isvector(t) = t isa DataType && isconcretetype(t) && t <: Vector && iselement(eltype(t)) && !Base.issingletontype(eltype(t))
+"""Is an element of type `t` a reference to an object that a method can change, or a struct with such a reference?
+`outer` are the types that contain it."""
+function isinner(t, outer=())
+    t isa DataType && isconcretetype(t) && !(t in outer) || return false
+    within(F) = iselement(F) || isinner(F, (outer..., t))
+    t <: Vector && return within(eltype(t)) && !Base.issingletontype(eltype(t))
+    !isprimitivetype(t) && isplainstruct(t) && fieldcount(t) > 0 && !islinked(t) && all(within, fieldtypes(t)) &&
+        (ismutabletype(t) || any(F -> isinner(F, (outer..., t)), fieldtypes(t)))
+end
+isvector(t) = t isa DataType && isconcretetype(t) && t <: Vector && (iselement(eltype(t)) || isinner(eltype(t))) && !Base.issingletontype(eltype(t))
+ismatrix(t) = t isa DataType && isconcretetype(t) && t <: Matrix && iselement(eltype(t)) && !Base.issingletontype(eltype(t))
+isrefmemory(t) = t <: Memory && eltype(t) in (String, Symbol)
+function ismemory(t)
+    t isa DataType && isconcretetype(t) && t <: Memory || return false
+    T = eltype(t)
+    isrefmemory(t) || T === Nothing || T isa Union && iselement(T) || (Base.allocatedinline(T) && !Base.issingletontype(T) && iselement(T))
+end
 
 function vectortype(t)
-    element = leantype(eltype(t))
+    T = eltype(t)
+    element = leantype(T)
     element === nothing && return nothing
-    push!(VECTORS, t)
-    "(Array $element)"
+    T in VECTOR_ELEMENTS || push!(VECTOR_ELEMENTS, T)
+    t <: Vector && return "(Array $element)"
+    t <: Matrix && return "(JuliaMatrix $element)"
+    isrefmemory(t) ? "(JuliaMemory (Option $element))" : "(JuliaMemory $element)"
 end
 
 """The names at the top level of the Lean file that imports, and the text of the types in earlier imports by their
@@ -143,7 +167,7 @@ function leantype(t)
     t isa Union ? uniontype(members(t)) :
     !(t isa DataType) ? nothing :
     Base.isType(t) ? (Base.has_free_typevars(t) ? nothing : define(t, :type, Tuple{String, Type}[])) :
-    isvector(t) ? vectortype(t) :
+    isvector(t) || ismatrix(t) || ismemory(t) ? vectortype(t) :
     isabstracttype(t) ? abstracttype(t) :
     !isconcretetype(t) ? nothing :
     t <: Tuple ? tupletype(t) : definedtype(t)
@@ -219,7 +243,7 @@ end
 
 """Does a Lean structure with its fields say what a value of the struct type `t` is?"""
 isplainstruct(t) = isstructtype(t) &&
-    (t <: Union{AbstractRange, Base.RefValue} || !(t <: Union{AbstractArray, AbstractString, AbstractDict, AbstractSet, Function, Type, Module, IO, Task, Ref, BigInt, BigFloat})) &&
+    (t <: Union{AbstractRange, Base.RefValue} || !(t <: Union{AbstractArray, AbstractString, Function, Type, Module, IO, Task, Ref, BigInt, BigFloat})) &&
     !(parentmodule(t) === Core && fieldcount(t) > 0 && !(t <: Union{NamedTuple, Pair}))
 
 """Can a method with an argument of type `t` be imported?"""
@@ -227,9 +251,12 @@ function isargument(t)
     (t in SUPPORTED || t in (String, Symbol)) && return true
     (haskey(VIEWS, t) || islinked(t)) && return valueview(t) !== nothing
     leantype(t) === nothing && return false
-    (Base.isType(t) || isvector(t)) && return true
+    (Base.isType(t) || isvector(t) || ismatrix(t) || ismemory(t)) && return true
     ts = alternatives(t)
     ts === nothing || return all(isargument, ts)
+    if t <: Union{AbstractDict, AbstractSet}
+        applicable(t) && hasmethod(push!, Tuple{t, eltype(t)}) && iselement(eltype(t)) || return false
+    end
     isprimitivetype(t) || all(isargument, fieldtypes(t))
 end
 
@@ -238,7 +265,7 @@ function hasobjects(t)
     (t in SUPPORTED || t in (Nothing, String, Symbol) || Base.isType(t)) && return false
     ts = alternatives(t)
     ts === nothing || return any(hasobjects, ts)
-    isvector(t) && return true
+    (isvector(t) || ismatrix(t) || ismemory(t)) && return true
     !isprimitivetype(t) && (ismutabletype(t) || any(hasobjects, fieldtypes(t)))
 end
 
@@ -415,6 +442,7 @@ function sharedlines(t, d)
     say("  deriving DecidableEq, Repr, Inhabited\n")
     numbers = d.kind === :enum ? join((" $(BigInt(Integer(x)))" for x in instances(t))) : ""
     say("julia_type ", T, " ", text, " ", d.kind, numbers)
+    d.kind === :object && say("instance : J2L.JuliaObject ", T, " := ⟨⟩")
     if d.kind === :enum || d.kind === :union
         branch(F) = d.kind === :union ? "$(leantype(F)) → R" : "R"
         say("@[reducible] def ", T, ".cases {R : Type} (x : ", T, ") ", join(("($(quoted(n)) : $(branch(F)))" for (n, F) in d.parts), " "), " : R :=")
@@ -426,6 +454,12 @@ function sharedlines(t, d)
         say("  width := ", 8sizeof(t))
         say("  number x := match x with")
         foreach(((n, _), x) -> say("    | .", quoted(n), " => ", BigInt(Integer(x))), d.parts, instances(t))
+        say("theorem ", T, ".enumBits_inj (x y : ", T, ") : J2L.enumBits x = J2L.enumBits y ↔ x = y := by")
+        say("  let read (b : BitVec ", 8sizeof(t), ") : ", T, " := match b.toNat with")
+        foreach(((n, _), x) -> say("    | ", reinterpret(unsignedtype(t), x), " => .", quoted(n)), d.parts, instances(t))
+        say("    | _ => default")
+        say("  have h (a : ", T, ") : read (J2L.enumBits a) = a := by cases a <;> rfl")
+        say("  exact ⟨fun e => (h x).symm.trans ((congrArg read e).trans (h y)), congrArg _⟩")
     end
     say("instance : J2L.JuliaText ", T, " where")
     if d.kind === :union
@@ -467,6 +501,16 @@ function instancelines(t, d, world, tag)
         say("  represents heap x := ", d.kind === :object ? "J2L.ObjectOf heap " : "J2L.StructOf ", tag, " [", fields("represents $world heap"), "]")
         say("  placed x := ", d.kind === :object ? "J2L.PlacedObject " : "J2L.PlacedStruct ", tag, " [", fields("placed $world"), "]")
     end
+    say("instance : J2L.Movable ", world, " _root_.", quoted(d.name), d.kind === :union ? " where" : " :=")
+    if d.kind === :union
+        say("  represents {_ _ x _} hp hn hv := by")
+        say("    cases x <;> rename_i y <;> exact J2L.Movable.represents (x := y) hp hn hv")
+    elseif d.kind in (:type, :bits, :enum)
+        say("  J2L.Movable.literal (by intros; rfl)")
+    else
+        proof = foldr(((n, _), tail) -> "(.cons x.$(quoted(n)) $tail)", d.parts; init=".nil")
+        say("  J2L.Movable.", d.kind === :object ? "objectOf" : "structOf", " (fun x => ", proof, ")")
+    end
     push!(lines, "")
 end
 
@@ -475,28 +519,58 @@ vectorlines(elements, world, tag) = ["""
     noncomputable instance : J2L.JuliaVector $world $(leantype(T)) where
       vector := $(tag(Vector{T}))
       parameters := J2L.typeParameters $(tag(Memory{T}))
-      element := $(tag(T))
+      element := $(tag(T))$(isinner(T) ? "\n  inner := some fun lo home x => $(innertext(T, world, tag, "x"))" : "")
     """ for T in elements]
 
+"""Which values can stand for the element `x` of type `t`, whose objects are in `home`."""
+function innertext(t, world, tag, x)
+    isinner(t) || return "J2L.JuliaType.represents $world home $x"
+    t <: Vector && return "J2L.ArrayIn $world lo home $x"
+    fields = join((innertext(F, world, tag, "$x.$(quoted(n))") for (n, F) in DEFINITIONS[findfirst(d -> d[1] === t, DEFINITIONS)][2].parts), ", ")
+    ismutabletype(t) ? "J2L.ObjectIn lo home $(tag(t)) [$fields]" : "J2L.StructOf $(tag(t)) [$fields]"
+end
+
+"""The types with a definition that the description of an element of type `t` mentions."""
+innertypes(t) = isinner(t) ? (t <: Vector ? innertypes(eltype(t)) : Type[t; reduce(vcat, map(innertypes, fieldtypes(t)); init=Type[])]) : Type[t]
+
 """The types that the Lean definitions mention. `write_definitions` gets the Lean term for each, in this order."""
-taggedtypes() = Type[map(first, DEFINITIONS); (u for t in VECTORS for u in (t, Memory{eltype(t)}, eltype(t)))...]
+taggedtypes() = unique!(Type[map(first, DEFINITIONS); (u for T in VECTOR_ELEMENTS for u in (Vector{T}, Memory{T}, T))...])
 
 function write_definitions(dir, modules, tags)
     found = [earlier(t, d) for (t, d) in DEFINITIONS]
-    tag(t) = "$modules.tag$(findfirst(==(t), taggedtypes()))"
-    elements = map(eltype, VECTORS)
+    types = taggedtypes()
+    tag(t) = "$modules.tag$(findfirst(==(t), types))"
     open(joinpath(dir, "Structs.lean"), "w") do io
-        println(io, "import Julia2Lean.Import.Values\nimport $modules.World")
+        println(io, "import Julia2Lean.Import.Values\nimport Julia2Lean.Import.PlaceVector\nimport $modules.World")
         foreach(m -> println(io, "import $m"), unique(filter(!isnothing, found)))
         println(io, "\nset_option maxRecDepth 100000\nset_option linter.all false\n")
         println(io, "namespace $modules\nopen J2L")
         foreach(((i, tag),) -> println(io, "noncomputable abbrev tag$i : JType := $tag"), enumerate(tags))
         println(io, "end $modules\n\nnamespace $modules\n")
-        foreach(text -> println(io, text), vectorlines(filter(in((SUPPORTED..., String, Symbol)), elements), "$modules.world", tag))
         for (i, (t, d)) in enumerate(DEFINITIONS)
             found[i] === nothing && foreach(line -> println(io, line), sharedlines(t, d))
+        end
+        # Products and sums need no type declaration of their own. Emit all element instances once their types exist,
+        # before a containing struct needs them to describe an array field. One that describes objects needs the instances
+        # of their fields.
+        emit(elements) = foreach(text -> println(io, text), vectorlines(elements, "$modules.world", tag))
+        emit(filter(!isinner, VECTOR_ELEMENTS))
+        waiting = filter(isinner, VECTOR_ELEMENTS)
+        pending = Set{Type}(map(first, DEFINITIONS))
+        function emitready()
+            ready = filter(T -> !any(in(pending), innertypes(T)), waiting)
+            filter!(T -> !(T in ready), waiting)
+            emit(ready)
+        end
+        emitready()
+        for (t, d) in DEFINITIONS
             foreach(line -> println(io, line), instancelines(t, d, "$modules.world", tag(t)))
-            foreach(text -> println(io, text), vectorlines(filter(==(t), elements), "$modules.world", tag))
+            delete!(pending, t)
+            emitready()
+        end
+        for T in VECTOR_ELEMENTS
+            Base.isbitsunion(T) || continue
+            println(io, "noncomputable instance : J2L.PackedElement $modules.world $(leantype(T)) := packed_element")
         end
         println(io, "end $modules")
     end
@@ -508,12 +582,23 @@ end
 const WORDS = Union{String, Symbol}["", "a", "é, \"x\"", :a, :b]
 function collectwords(x)
     x isa QuoteNode && (x = x.value)
-    x isa Union{String, Symbol} && !(x in WORDS) && push!(WORDS, x)
+    # Lean's strings are valid UTF-8.
+    x isa Union{String, Symbol} && isvalid(String(x)) && !(x in WORDS) && push!(WORDS, x)
     x isa Expr && foreach(a -> a isa Symbol || collectwords(a), x.args)
 end
 
 """A value of the struct type `t` with these fields, made without a constructor."""
 madestruct(t, xs) = Base.issingletontype(t) ? t.instance : ccall(:jl_new_structv, Any, (Any, Ptr{Any}, UInt32), t, collect(Any, xs), length(xs))
+
+# `deepcopy` can reinsert entries into a fresh table, changing the slots that Lean sees.
+function copysample(x)
+    t = typeof(x)
+    isbits(x) && return x
+    x isa Memory && return copy(x)
+    table(u) = u <: Union{AbstractDict, AbstractSet}
+    table(t) || any(table, reach(t)) || return deepcopy(x)
+    madestruct(t, (copysample(getfield(x, i)) for i in 1:fieldcount(t)))
+end
 
 """A remark if a constructor of the program refuses or changes the fields of `x`, or else `nothing`."""
 function unmade(x)
@@ -544,8 +629,19 @@ function tokens(t, x)
     t in SUPPORTED && return String[argument(x)]
     # The bytes as the digits of one number, after a 1.
     t in (String, Symbol) && return String[string(foldl((n, b) -> 256n + b, codeunits(string(x)); init=big(1)))]
-    Base.isType(t) && return String[]
-    isvector(t) && return foldl((found, y) -> append!(found, tokens(eltype(t), y)), x; init=[string(length(x))])
+    (Base.isType(t) || t === Nothing) && return String[]
+    if isvector(t) || ismatrix(t) || ismemory(t)
+        found = [string(n) for n in size(x)]
+        for i in eachindex(x)
+            if isrefmemory(t)
+                assigned = isassigned(x, i)
+                push!(found, assigned ? "1" : "0")
+                assigned || continue
+            end
+            append!(found, tokens(eltype(t), x[i]))
+        end
+        return found
+    end
     ts = alternatives(t)
     if ts !== nothing
         i = findfirst(u -> x isa u, ts)
@@ -563,14 +659,69 @@ function tokens(t, x)
 end
 unsignedtype(t) = Dict(1 => UInt8, 2 => UInt16, 4 => UInt32, 8 => UInt64)[sizeof(t)]
 
+# A fresh table can leave inline slots unwritten. Give them the same contents in each sample process.
+function initializestorage!(x)
+    # A custom collection may also hold metadata, including nonempty tables.
+    builtin = parentmodule(typeof(x)) === Base
+    builtin && !isempty(x) && return
+    for i in 1:fieldcount(typeof(x))
+        m = getfield(x, i)
+        if m isa Union{AbstractDict, AbstractSet}
+            initializestorage!(m)
+        elseif builtin && m isa Memory && Base.allocatedinline(eltype(m))
+            fill!(m, made(eltype(m), zero, _ -> 1))
+        end
+    end
+end
+
+# Inserting an entry can call user code, such as `hash`. Only use values that their constructors accept.
+function tableitem(t, number, pick)
+    (isprimitivetype(t) || t in (String, Symbol, Nothing)) && return Some(made(t, number, pick))
+    fields = map(F -> tableitem(F, number, pick), fieldtypes(t))
+    any(isnothing, fields) && return nothing
+    x = try
+        t(map(something, fields)...)
+    catch e
+        e isa InterruptException && rethrow()
+        return nothing
+    end
+    x isa t ? Some(x) : nothing
+end
+
 """A value of type `t` with its numbers from `number(F)`. `pick(n)` chooses a constructor from `n`."""
 function made(t, number, pick)
     t in SUPPORTED && return number(t)
     t in (String, Symbol) && return (xs = filter(x -> x isa t, WORDS); xs[pick(length(xs))])
     Base.isType(t) && return t.parameters[1]
-    isvector(t) && return eltype(t)[made(eltype(t), number, pick) for _ in 1:(0, 1, 2, 3, 17, 40)[pick(6)]]
+    if isvector(t) || ismatrix(t) || ismemory(t)
+        x = ismatrix(t) ? t(undef, pick(5) - 1, pick(5) - 1) : t(undef, (0, 1, 2, 3, 17, 40)[pick(6)])
+        for i in eachindex(x)
+            isrefmemory(t) && pick(2) == 1 && continue
+            x[i] = made(eltype(t), number, pick)
+        end
+        return x
+    end
     ts = alternatives(t)
     ts === nothing || return made(ts[pick(length(ts))], number, pick)
+    if t <: Union{AbstractDict, AbstractSet}
+        n = pick(4) - 1
+        x = t()
+        sizehint!(x, n)
+        initializestorage!(x)
+        # Some sets allocate storage up to the largest key.
+        small(F) = F === Bool ? number(F) : F(pick(8) - 1)
+        for _ in 1:n
+            key = tableitem(t <: AbstractDict ? keytype(t) : eltype(t), small, pick)
+            key === nothing && continue
+            if t <: AbstractDict
+                value = tableitem(valtype(t), number, pick)
+                value === nothing || push!(x, something(key) => something(value))
+            else
+                push!(x, something(key))
+            end
+        end
+        return x
+    end
     t <: Enum && return instances(t)[pick(length(instances(t)))]
     isprimitivetype(t) && return reinterpret(t, number(unsignedtype(t)))
     madestruct(t, [made(F, number, pick) for F in fieldtypes(t)])

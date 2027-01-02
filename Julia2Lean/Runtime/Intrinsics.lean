@@ -249,14 +249,28 @@ def propagatedNaN (cfg : Config) (n : Nat) (ops : List Nat) : Option Nat :=
   | .aarch64 => (ops.find? fun b => isNaNBits n b && b / 2^(fractionBits n - 1) % 2 == 0).orElse fun _ => first
   | _ => first
 
-/-- The bits floating-point intrinsic `op` returns when the target's instruction gives
-`r`: a NaN `r` becomes a quiet NaN of the sign and payload `Config.nanChoice` picks;
+/-- The floating-point operations whose NaN results have a sign and payload that LLVM
+chooses: those that end in `chosenNaN`. -/
+def Builtin.choosesNaN : Builtin → Bool
+  | .add_float | .sub_float | .mul_float | .div_float | .fma_float | .muladd_float
+  | .sqrt_llvm | .min_float | .max_float | .floor_llvm | .ceil_llvm | .trunc_llvm | .rint_llvm
+  | .fpext | .fptrunc => true
+  | _ => false
+
+def Config.numbered (cfg : Config) (n : Nat) : Config := { cfg with nanNumber := n }
+
+/-- The configuration for a call of `op`, if `n` operations chose a NaN before. -/
+def Config.forCall (cfg : Config) (op : Builtin) (n : Nat) : Config :=
+  if op.choosesNaN then cfg.numbered n else cfg
+
+/-- The bits a floating-point intrinsic of width `n` returns when the target's instruction
+gives `r`: a NaN `r` becomes a quiet NaN of the sign and payload `Config.nanChoice` picks;
 other results pass through. -/
-def chosenNaN (cfg : Config) (op : Builtin) (n r : Nat) : Nat :=
+def chosenNaN (cfg : Config) (n r : Nat) : Nat :=
   match cfg.nanChoice with
   | some choose =>
     if isNaNBits n r then
-      let (neg, payload) := choose op n r
+      let (neg, payload) := choose cfg.nanNumber
       (if neg then 2^(n-1) else 0) +
         quietNaN n ((2^(exponentBits n) - 1) * 2^(fractionBits n) + payload % 2^(fractionBits n - 1))
     else r
@@ -273,16 +287,19 @@ precision, so this gives the correctly rounded result of native half instruction
 `muladd` (`Config.fusedMuladd`); other operations ignore it. -/
 def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (fuseMuladd : Bool) :
     Result Val := do
+  let unsupported := fun () => if args.any containsAddress then addressChoiceGap else "unsupported floating format"
   let (t,n,a) ← match args.head? with
     | some (.bits t n b) => pure (t,n,b.toNat)
+    | some (.pointer ..) => .gap (unsupported ())
     | _ => if args.any containsAddress then .gap addressChoiceGap
            else errorResult w "float intrinsic requires primitive arguments"
-  if !floatFormat w t n then
-    return ← .gap (if args.any containsAddress then addressChoiceGap else "unsupported floating format")
+  if !floatFormat w t n then return ← .gap (unsupported ())
+  let mismatch : Unit → Result Nat := fun () =>
+    if args.any containsAddress then .gap addressChoiceGap
+    else errorResult w "float intrinsic argument types must match"
   let bs ← args.mapM (fun v => match v with
-    | .bits s m b => if s == t && m == n then pure b.toNat
-                     else if args.any containsAddress then .gap addressChoiceGap
-                     else errorResult w "float intrinsic argument types must match"
+    | .bits s m b => if s == t && m == n then pure b.toNat else mismatch ()
+    | .pointer .. => mismatch ()
     | _ => if args.any containsAddress then .gap addressChoiceGap
            else errorResult w "float intrinsic requires primitive arguments")
   let b := (bs[1]?).getD 0
@@ -297,7 +314,7 @@ def floatIntrinsic (w : World) (cfg : Config) (op : Builtin) (args : List Val) (
     | _ => propagatedNaN cfg n bs
   let sign := 2^(n-1)
   let exact := fun r => Result.ok (floatBitsVal t n r)
-  let result := fun r => exact (chosenNaN cfg op n r)
+  let result := fun r => exact (chosenNaN cfg n r)
   if fused then
     -- Arm ARM FPMulAdd: `Inf * 0` with a quiet NaN addend gives the default NaN.
     if cfg.targetArch == .aarch64 && infTimesZero n a b && isNaNBits n c && c / 2^(fractionBits n - 1) % 2 == 1 then
@@ -433,69 +450,74 @@ def convertIntrinsic (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : 
       | .fpext =>
         if !floats || !floatFormat w t n then .gap "floating extension of an unmodelled format"
         else if n ≤ m then errorResult w "fpext: output bitsize must be > input bitsize"
-        else pure (floatBitsVal t n (chosenNaN cfg op n (convertFloatBits m n b.toNat)))
+        else pure (floatBitsVal t n (chosenNaN cfg n (convertFloatBits m n b.toNat)))
       | .fptrunc =>
         if !floats || !floatFormat w t n then .gap "floating truncation of an unmodelled format"
         else if n ≥ m then errorResult w "fptrunc: output bitsize must be < input bitsize"
-        else pure (floatBitsVal t n (chosenNaN cfg op n (convertFloatBits m n b.toNat)))
+        else pure (floatBitsVal t n (chosenNaN cfg n (convertFloatBits m n b.toNat)))
       | _ => .gap ("unmodelled conversion intrinsic: " ++ op.name)
   | _,_ => if containsAddress dest || containsAddress a then .gap addressChoiceGap
            else errorResult w "conversion intrinsic requires a type and a primitive value"
 
-private def isAddressOperand (w : World) (v : Val) : Bool :=
+def isAddressOperand (w : World) (v : Val) : Bool :=
   match v with
   | .bits t _ _ => isPointerType w t
-  | .address .. => true
+  | .pointer .. => true
   | _ => false
 
 /-- src/runtime_intrinsics.c computes on a `Ptr` operand's bits, its numeric address, and
 a `Ptr` result is again an address. `f` is the intrinsic on such operands. -/
 def onAddresses (w : World) (cfg : Config) (f : List Val → Result Val) (args : List Val) : Result Val := do
-  let convert : (Nat → Result Nat) → Val → Result Val := fun g v => match v with
-    | .bits t n b => if isPointerType w t then (g b.toNat).bind fun x => .ok (.bits t n (BitVec.ofNat n x)) else .ok v
-    | .struct_ .. => .gap (if containsAddress v then addressChoiceGap else "checked arithmetic on pointers")
-    | _ => if containsAddress v then .gap addressChoiceGap else .ok v
-  convert cfg.numberPointer (← f (← args.mapM (convert cfg.addressNumber)))
+  let number : Val → Result Val := fun v => match v with
+    | .pointer t p x => do
+      if !isPointerType w t then return ← .gap addressChoiceGap
+      return .bits t 64 (BitVec.ofNat 64 (← cfg.addressNumber (.addr p x)))
+    | _ => plain v
+  match ← f (← args.mapM number) with
+  | v@(.bits t _ b) =>
+    if isPointerType w t then return (← cfg.numberPointer b.toNat).val t
+    return v
+  | v => plain v
+where
+  plain (v : Val) : Result Val :=
+    if containsAddress v then .gap addressChoiceGap
+    else if let .struct_ .. := v then .gap "checked arithmetic on pointers"
+    else .ok v
 
 /-- src/runtime_intrinsics.c:1166; base/pointer.jl:310-315. Compare and
 subtract offsets only within one allocation. Addition moves a pointer. -/
-private def addressBinary (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (a b : Val) :
+def addressBinary (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (a b : Val) :
     Result Val := do
-  if cfg.addressChoice.isSome then return ← numeric
-  -- Only a Ptr can encode an allocation in ordinary bits. An integer literal
-  -- equal to an internal pointer word is still just a constant.
-  let operand : Val → Option (JType × Nat × Bool) := fun v => match v with
-    | .address t p => some (t, p, true)
-    | .bits t 64 x => some (t, x.toNat, isPointerType w t && isAddress x.toNat)
-    | _ => none
-  let some (t,p,symbolicP) := operand a | return ← numeric
-  let some (s,q,symbolicQ) := operand b | return ← numeric
-  if !symbolicP && !symbolicQ then return ← numeric
-  if t != s then return ← .gap addressChoiceGap
-  let both := symbolicP && symbolicQ
-  let (addr,k) := if symbolicP then (p,q) else (q,p)
-  if op == .eq_int || op == .ne_int then
-    let eq ← if both then addressEqual w heap cfg p q else equalToNumber w heap addr k
-    return boolVal w (if op == .eq_int then eq else !eq)
-  if both then
-    let some x := location p | return ← .gap addressChoiceGap
-    let some y := location q | return ← .gap addressChoiceGap
-    let d ← offsetDifference w heap x y
+  match a, b with
+  | .pointer t p x, .pointer s q y =>
+    if emptyAlias w heap (.addr p x) (.addr q y) then return ← .gap emptyAddressGap
+    if cfg.addressChoice.isSome then return ← numeric
+    if t != s then return ← .gap addressChoiceGap
+    if op == .eq_int || op == .ne_int then
+      let eq ← addressEqual w heap cfg (.addr p x) (.addr q y)
+      return boolVal w (if op == .eq_int then eq else !eq)
+    let d ← offsetDifference w heap (p, Int.ofNat x.bytes) (q, Int.ofNat y.bytes)
     match op with
     | .ult_int | .slt_int => return boolVal w (d < 0)
     | .ule_int | .sle_int => return boolVal w (d ≤ 0)
     | .sub_int =>
       let bits := BitVec.ofInt 64 d
-      if isPointerType w t then
-        return .bits t 64 (BitVec.ofNat 64 (← cfg.numberPointer bits.toNat))
+      if isPointerType w t then return (← cfg.numberPointer bits.toNat).val t
       return .bits t 64 bits
-    | _ => return ← .gap addressChoiceGap
-  if op == .add_int || (op == .sub_int && symbolicP) then
-    let r ← cfg.movePointer addr (if op == .add_int then Int.ofNat k else -Int.ofNat k)
-    if isPointerType w t then return .bits t 64 (BitVec.ofNat 64 r)
-    return .address t r
-  .gap addressChoiceGap
+    | _ => .gap addressChoiceGap
+  | .pointer t p x, .bits s 64 k => mixed t (.addr p x) s k.toNat true
+  | .bits s 64 k, .pointer t p x => mixed t (.addr p x) s k.toNat false
+  | _, _ => numeric
 where
+  mixed (t : JType) (p : Pointer) (s : JType) (k : Nat) (left : Bool) : Result Val := do
+    if cfg.addressChoice.isSome then return ← numeric
+    if t != s then return ← .gap addressChoiceGap
+    if op == .eq_int || op == .ne_int then
+      let eq ← equalToNumber w heap p k
+      return boolVal w (if op == .eq_int then eq else !eq)
+    if op == .add_int || (op == .sub_int && left) then
+      return (← cfg.movePointer p (if op == .add_int then Int.ofNat k else -Int.ofNat k)).val t
+    .gap addressChoiceGap
   numeric : Result Val :=
     onAddresses w cfg (fun xs => integerBinary w heap op (xs.headD a) (xs.getLastD b)) [a, b]
 
@@ -504,21 +526,13 @@ placement, a machine-word bitcast retains the pointer for a later inverse cast. 
 def convertPointer (w : World) (cfg : Config) (op : Builtin) (dest a : Val) : Result Val :=
   let word := fun (t : JType) => t == .dt w.wk.int64 [] || t == .dt w.wk.uint64 []
   match dest, a with
-  | .type_ t, .address _ p =>
-    if op != .bitcast || cfg.addressChoice.isSome then .gap addressChoiceGap
-    else if isPointerType w t then .ok (.bits t 64 (BitVec.ofNat 64 p))
-    else if word t then .ok (.address t p)
-    else .gap addressChoiceGap
-  | .type_ t, .bits s n b =>
-    match isPointerType w t, isPointerType w s with
-    | false, false => convertIntrinsic w cfg op dest a
-    | true, true => if op == .bitcast then convertIntrinsic w cfg op dest a else numeric
-    | false, true =>
-      if op == .bitcast && n == 64 && word t && cfg.addressChoice.isNone then
-        if isAddress b.toNat then .ok (.address t b.toNat)
-        else convertIntrinsic w cfg op dest a
-      else numeric
-    | true, false => numeric
+  | .type_ t, .pointer s p x =>
+    let preserve := (isPointerType w s && isPointerType w t) ||
+      (cfg.addressChoice.isNone && (isPointerType w t || word t))
+    if op == .bitcast && preserve then .ok (.pointer t p x) else numeric
+  | .type_ t, .bits s .. =>
+    if isPointerType w t && !(op == .bitcast && isPointerType w s) then numeric
+    else convertIntrinsic w cfg op dest a
   | _, _ => convertIntrinsic w cfg op dest a
 where
   numeric : Result Val :=

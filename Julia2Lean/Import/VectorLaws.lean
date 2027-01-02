@@ -54,6 +54,77 @@ theorem Array.getAt_toInt64 {α : Type} [Inhabited α] (v : Array α) {k : Nat} 
   rw [Nat.toInt_toInt64 (by omega)]
   simp [Array.getD, h]
 
+private theorem Array.byte_after (v : Array UInt8) {i : Int64} (k : Int64) (h : 1 ≤ i.toInt) (hk : 0 ≤ k.toInt) (h' : i.toInt + k.toInt < 2 ^ 63) :
+    v.getD (i.toInt.toNat - 1 + k.toInt.toNat) 0 = v.getAt (i + k) := by
+  have : (i + k).toInt = i.toInt + k.toInt := by
+    rw [Int64.toInt_add, Int.bmod_def]; omega
+  unfold Array.getAt
+  rw [this, show (i.toInt + k.toInt).toNat - 1 = i.toInt.toNat - 1 + k.toInt.toNat by omega]; rfl
+
+/-- The bytes that `word16` reads, from the lowest to the highest. -/
+theorem Array.toNat_word16 (v : Array UInt8) {i : Int64} (h : 1 ≤ i) (h' : i.toInt < 2 ^ 62) :
+    (v.word16 i).toNat = (v.getAt i).toNat + 256 * (v.getAt (i + 1)).toNat := by
+  have h : 1 ≤ i.toInt := Int64.le_iff_toInt_le.mp h
+  have b (k : Int64) (hk : 0 ≤ k.toInt ∧ k.toInt < 8) := v.byte_after k h hk.1 (by omega)
+  have lt (x : UInt8) : x.toNat < 256 := x.toNat_lt
+  have b1 := b 1 (by decide)
+  simp only [show (1 : Int64).toInt.toNat = 1 from rfl] at b1
+  have e : v.getAt i = v.getD (i.toInt.toNat - 1) 0 := rfl
+  simp only [word16, littleEndian, UInt16.toNat_ofNat', e, ← b1]
+  have := lt (v.getD (i.toInt.toNat - 1) 0)
+  have := lt (v.getD (i.toInt.toNat - 1 + 1) 0)
+  omega
+
+/-- The bytes that `word32` reads, from the lowest to the highest. -/
+theorem Array.toNat_word32 (v : Array UInt8) {i : Int64} (h : 1 ≤ i) (h' : i.toInt < 2 ^ 62) :
+    (v.word32 i).toNat = (v.getAt i).toNat + 256 * ((v.getAt (i + 1)).toNat + 256 * ((v.getAt (i + 2)).toNat +
+      256 * (v.getAt (i + 3)).toNat)) := by
+  have h : 1 ≤ i.toInt := Int64.le_iff_toInt_le.mp h
+  have b (k : Int64) (hk : 0 ≤ k.toInt ∧ k.toInt < 8) := v.byte_after k h hk.1 (by omega)
+  have b1 := b 1 (by decide)
+  have b2 := b 2 (by decide)
+  have b3 := b 3 (by decide)
+  simp only [show (1 : Int64).toInt.toNat = 1 from rfl, show (2 : Int64).toInt.toNat = 2 from rfl,
+    show (3 : Int64).toInt.toNat = 3 from rfl] at b1 b2 b3
+  have e : v.getAt i = v.getD (i.toInt.toNat - 1) 0 := rfl
+  simp only [word32, littleEndian, UInt32.toNat_ofNat', e, ← b1, ← b2, ← b3, Nat.add_assoc, Nat.reduceAdd]
+  have lt (k : Nat) : (v.getD k 0).toNat < 256 := (v.getD k 0).toNat_lt
+  have := lt (i.toInt.toNat - 1)
+  have := lt (i.toInt.toNat - 1 + 1)
+  have := lt (i.toInt.toNat - 1 + 2)
+  have := lt (i.toInt.toNat - 1 + 3)
+  omega
+
+/-- The bytes that `word64` reads, from the lowest to the highest. -/
+theorem Array.toNat_word64 (v : Array UInt8) {i : Int64} (h : 1 ≤ i) (h' : i.toInt < 2 ^ 62) :
+    (v.word64 i).toNat = (v.getAt i).toNat + 256 * ((v.getAt (i + 1)).toNat + 256 * ((v.getAt (i + 2)).toNat +
+      256 * ((v.getAt (i + 3)).toNat + 256 * ((v.getAt (i + 4)).toNat + 256 * ((v.getAt (i + 5)).toNat +
+      256 * ((v.getAt (i + 6)).toNat + 256 * (v.getAt (i + 7)).toNat)))))) := by
+  have h : 1 ≤ i.toInt := Int64.le_iff_toInt_le.mp h
+  have b (k : Int64) (hk : 0 ≤ k.toInt ∧ k.toInt < 8) := v.byte_after k h hk.1 (by omega)
+  have b1 := b 1 (by decide)
+  have b2 := b 2 (by decide)
+  have b3 := b 3 (by decide)
+  have b4 := b 4 (by decide)
+  have b5 := b 5 (by decide)
+  have b6 := b 6 (by decide)
+  have b7 := b 7 (by decide)
+  simp only [show (1 : Int64).toInt.toNat = 1 from rfl, show (2 : Int64).toInt.toNat = 2 from rfl,
+    show (3 : Int64).toInt.toNat = 3 from rfl, show (4 : Int64).toInt.toNat = 4 from rfl, show (5 : Int64).toInt.toNat = 5 from rfl,
+    show (6 : Int64).toInt.toNat = 6 from rfl, show (7 : Int64).toInt.toNat = 7 from rfl] at b1 b2 b3 b4 b5 b6 b7
+  have e : v.getAt i = v.getD (i.toInt.toNat - 1) 0 := rfl
+  simp only [word64, littleEndian, UInt64.toNat_ofNat', e, ← b1, ← b2, ← b3, ← b4, ← b5, ← b6, ← b7, Nat.add_assoc, Nat.reduceAdd]
+  have lt (k : Nat) : (v.getD k 0).toNat < 256 := (v.getD k 0).toNat_lt
+  have := lt (i.toInt.toNat - 1)
+  have := lt (i.toInt.toNat - 1 + 1)
+  have := lt (i.toInt.toNat - 1 + 2)
+  have := lt (i.toInt.toNat - 1 + 3)
+  have := lt (i.toInt.toNat - 1 + 4)
+  have := lt (i.toInt.toNat - 1 + 5)
+  have := lt (i.toInt.toNat - 1 + 6)
+  have := lt (i.toInt.toNat - 1 + 7)
+  omega
+
 theorem Array.setAt_toInt64 {α : Type} (v : Array α) {k : Nat} (x : α) (h : k < 2 ^ 63 - 1) :
     v.setAt (k + 1).toInt64 x = v.setIfInBounds k x := by
   unfold Array.setAt
@@ -92,25 +163,18 @@ theorem Array.getAt_setAt {α : Type} [Inhabited α] {v : Array α} {i : Int64} 
 /-- What the loop of a comprehension `[f(x) for x in v]` makes. `pass` is `fun _ _ => rfl`, with the `f` of the loop. -/
 theorem comprehension_eq {α β : Type} [Inhabited α] {v : Array α} (f : α → β) {step : Array β × Int64 → Array β × Int64 ⊕ Array β}
     (small : v.size < 2 ^ 63 - 1) (pass : ∀ ys i, step (ys, i) = if i ≤ v.size.toInt64 then .inl (ys.push (f (v.getAt i)), i + 1) else .inr ys) :
-    (if v.size.toInt64 = 0 then some #[] else
-      if 1 < v.size.toInt64.toUInt64 then whileLoop step ((#[].push (f (v.getAt 1))).push (f (v.getAt 2)), 3)
-      else some (#[].push (f (v.getAt 1)))) = some (v.map f) := by
+    (if v.size.toInt64 = 0 then some #[] else whileLoop step (#[f (v.getAt 1)], 2)) = some (v.map f) := by
   have h : v.size < 2 ^ 63 := by omega
-  obtain ⟨h0, h1, -⟩ := v.size_conditions h
   have next (k : Nat) (hk : k < v.size) : ((v.extract 0 k).map f).push (f (v.getAt (k + 1).toInt64)) = (v.extract 0 (k + 1)).map f := by
     rw [v.getAt_toInt64 hk h, ← Array.map_push]; congr 1; simp
   have empty : (#[] : Array β) = (v.extract 0 0).map f := by simp
-  simp only [h0, h1]
+  simp only [(v.size_conditions h).1]
   split
   · rename_i e; simp [Array.eq_empty_of_size_eq_zero e]
-  split
-  · refine whileLoop_through (fun k => ((v.extract 0 (k + 2)).map f, (k + 3).toInt64)) (v.size - 2) ?_ ?_ ?_
-    · have one := next 0 (by omega)
-      have two := next 1 (by omega)
-      rw [← empty] at one; rw [← one] at two
-      exact congrArg (·, 3) two
-    · intro k hk
-      rw [pass, ite_eq_left ((Nat.toInt64_le (by omega) h).mpr (by omega)), next (k + 2) (by omega), Nat.toInt64_add_one]
-    · rw [pass, ite_eq_right (Nat.not_toInt64_le (a := v.size - 2 + 3) (by omega) h (by omega)), Array.extract_eq_self_of_le (by omega)]
-  · rw [empty]; refine congrArg some ((next 0 (by omega)).trans ?_)
-    rw [Array.extract_eq_self_of_le (by omega)]
+  refine whileLoop_through (fun k => ((v.extract 0 (k + 1)).map f, (k + 2).toInt64)) (v.size - 1) ?_ ?_ ?_
+  · have one := next 0 (by omega)
+    rw [← empty] at one
+    exact congrArg (·, 2) one
+  · intro k hk
+    rw [pass, ite_eq_left ((Nat.toInt64_le (by omega) h).mpr (by omega)), next (k + 1) (by omega), Nat.toInt64_add_one]
+  · rw [pass, ite_eq_right (Nat.not_toInt64_le (a := v.size - 1 + 2) (by omega) h (by omega)), Array.extract_eq_self_of_le (by omega)]

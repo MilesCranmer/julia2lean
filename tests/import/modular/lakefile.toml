@@ -1,0 +1,29 @@
+name = "modular_laws"
+defaultTargets = ["Laws", "EverydayLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "core.jl"
+
+[[lean_lib]]
+name = "Core"
+needs = ["core.jl"]
+
+[[lean_lib]]
+name = "SumLaw"
+
+[[lean_lib]]
+name = "Laws"
+
+[[input_file]]
+name = "everyday.jl"
+
+[[lean_lib]]
+name = "Everyday"
+needs = ["everyday.jl"]
+
+[[lean_lib]]
+name = "EverydayLaws"

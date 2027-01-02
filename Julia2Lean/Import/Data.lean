@@ -11,8 +11,53 @@ For the structs of a program, `import_julia` writes a Lean structure and its ins
 /-- `v[i]` in Julia: the element at the position `i`, counted from 1. -/
 def Array.getAt {α : Type} [Inhabited α] (v : Array α) (i : Int64) : α := v.getD (i.toInt.toNat - 1) default
 
+/-- The byte at Julia's one-based code unit index, after the bounds check. -/
+def String.byteAt (s : String) (i : Int64) : UInt8 := s.toUTF8.data.getAt i
+
+/-- The `k` bytes from Lean's position `i` on as one number, with the first byte lowest. Bytes behind the last one count as 0. -/
+def Array.littleEndian (bytes : Array UInt8) (i : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => (bytes.getD i 0).toNat + 256 * bytes.littleEndian (i + 1) k
+
+/-- The 2 bytes from Julia's position `i` on as one number, with `bytes[i]` lowest. -/
+def Array.word16 (bytes : Array UInt8) (i : Int64) : UInt16 := .ofNat (bytes.littleEndian (i.toInt.toNat - 1) 2)
+/-- The 4 bytes from Julia's position `i` on as one number, with `bytes[i]` lowest. -/
+def Array.word32 (bytes : Array UInt8) (i : Int64) : UInt32 := .ofNat (bytes.littleEndian (i.toInt.toNat - 1) 4)
+/-- The 8 bytes from Julia's position `i` on as one number, with `bytes[i]` lowest. -/
+def Array.word64 (bytes : Array UInt8) (i : Int64) : UInt64 := .ofNat (bytes.littleEndian (i.toInt.toNat - 1) 8)
+
+def String.word16 (s : String) (i : Int64) : UInt16 := s.toUTF8.data.word16 i
+def String.word32 (s : String) (i : Int64) : UInt32 := s.toUTF8.data.word32 i
+def String.word64 (s : String) (i : Int64) : UInt64 := s.toUTF8.data.word64 i
+
 /-- `v` after `v[i] = x` in Julia. -/
 def Array.setAt {α : Type} (v : Array α) (i : Int64) (x : α) : Array α := v.setIfInBounds (i.toInt.toNat - 1) x
+
+/-- Julia stores consecutive columns, each containing `rows` elements. -/
+structure JuliaMatrix (α : Type) where
+  rows : Nat
+  cols : Nat
+  data : Array α
+  size_eq : data.size = rows * cols
+  deriving DecidableEq, Repr
+
+instance {α : Type} : Inhabited (JuliaMatrix α) := ⟨⟨0, 0, #[], rfl⟩⟩
+
+/-- `m[i, j]` after Julia's two bounds checks. -/
+def JuliaMatrix.getAt {α : Type} [Inhabited α] (m : JuliaMatrix α) (i j : Int64) : α :=
+  m.data.getAt (i + (j - 1) * m.rows.toInt64)
+
+/-- A write to the one-based position `k` leaves the dimensions unchanged. -/
+def JuliaMatrix.setLinear {α : Type} (m : JuliaMatrix α) (k : Int64) (x : α) : JuliaMatrix α :=
+  { m with data := m.data.setAt k x, size_eq := by simp [Array.setAt, m.size_eq] }
+
+def JuliaMatrix.map {α β : Type} (f : α → β) (m : JuliaMatrix α) : JuliaMatrix β :=
+  ⟨m.rows, m.cols, m.data.map f, Array.size_map.trans m.size_eq⟩
+
+/-- A Julia `Memory{T}` has exactly these slots. For boxed elements, `none` means the slot was never set. -/
+structure JuliaMemory (α : Type) where
+  data : Array α
+  deriving DecidableEq, Repr, Inhabited
 
 namespace J2L
 
@@ -96,10 +141,15 @@ instance {w : World} : JuliaType w Unit where
   type := .dt w.wk.nothing []
   represents _ _ v := v = nothingVal w
 
-/-- A Julia string is its UTF-8 bytes. -/
+/-- `src/array.c:jl_alloc_string` needs the bytes and a trailing NUL.
+An input is no larger than the largest allocation. -/
 instance {w : World} : JuliaType w String where
   type := .dt w.wk.string []
   represents _ s v := v = stringVal s
+  placed s before v after := after = before ∧ v = stringVal s ∧ s.utf8ByteSize < 2 ^ 41
+
+theorem placed_string_small {w : World} {s : String} {before after : Heap} {v : Val}
+    (h : JuliaType.placed w s before v after) : s.utf8ByteSize < 2 ^ 63 - 1 := Nat.lt_trans h.2.2 (by decide)
 
 end J2L
 
@@ -212,6 +262,23 @@ theorem SomeString.eq_iff (s : SomeString) {bytes : List UInt8} {t : String} (h 
 
 theorem SomeString.size (s : SomeString) : s.bytes.length = s.text.utf8ByteSize := by
   rw [s.same]; simp [← String.size_toByteArray]
+
+theorem allPlacedString {w : World} {before : Heap} {P : String → Val → Heap → Prop}
+    (h : ∀ s : SomeString, s.bytes.length < 2 ^ 41 → P s.text (.str s.bytes) before) :
+    ∀ s v after, JuliaType.placed w s before v after → P s v after := by
+  rintro s v after ⟨rfl, rfl, small⟩
+  let input : SomeString := ⟨_, s, rfl⟩
+  exact h input (input.size ▸ small)
+
+theorem SomeString.data (s : SomeString) :
+    (s.bytes.toArray.map UInt8.toBitVec).map UInt8.ofBitVec = s.text.toUTF8.data := by
+  rw [s.same, Array.toArray_toList, Array.map_map]
+  exact Array.map_id _
+
+theorem SomeString.listData (s : SomeString) :
+    (s.bytes.map UInt8.toBitVec).toArray.map UInt8.ofBitVec = s.text.toUTF8.data := by
+  rw [← List.map_toArray]
+  exact s.data
 
 theorem SomeString.eq_iff_text (s t : SomeString) : s.bytes = t.bytes ↔ s.text = t.text := by
   rw [s.same, t.same]; exact text_eq
@@ -385,6 +452,9 @@ instance {w : World} {α β : Type} [JuliaType w α] [JuliaType w β] : JuliaTyp
 /-- Lean has none for `⊕`, and a structure needs one for each of its fields. -/
 instance {α β : Type} [Inhabited α] : Inhabited (α ⊕ β) := ⟨.inl default⟩
 
+/-- A mutable struct: an element of this type is a reference to an object. `import_julia` writes the instance. -/
+class JuliaObject (α : Type) : Prop
+
 /-! ## `@enum` types -/
 
 /-- An `@enum` type: Julia stores `number x` in `width` bits. -/
@@ -416,13 +486,15 @@ instance : JuliaText Float32 where
   text x := if x.isNaN then "NaN32" else s!"reinterpret(Float32, UInt32({x.toBits}))"
 instance : JuliaText Unit := ⟨fun _ => "nothing"⟩
 
-/-- `s` as a Julia string literal. Other bytes than printable ASCII are escaped. -/
-def quoteJulia (s : String) : String :=
+/-- A Julia string literal. Other bytes than printable ASCII are escaped. -/
+def quoteJuliaBytes (s : ByteArray) : String :=
   let digit (n : UInt8) := (Nat.digitChar n.toNat).toString
   let byte (b : UInt8) : String :=
     if 32 ≤ b && b < 127 && b ∉ "\"\\$".toUTF8.toList then (Char.ofNat b.toNat).toString
     else "\\x" ++ digit (b / 16) ++ digit (b % 16)
-  "\"" ++ String.join (s.toUTF8.toList.map byte) ++ "\""
+  "\"" ++ String.join (s.toList.map byte) ++ "\""
+
+def quoteJulia (s : String) : String := quoteJuliaBytes s.toUTF8
 
 instance : JuliaText String := ⟨quoteJulia⟩
 instance : JuliaText JuliaSymbol := ⟨fun s => s!"Symbol({quoteJulia s.name})"⟩

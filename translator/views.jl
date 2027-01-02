@@ -423,7 +423,7 @@ const SEPARATE = Ref(false)
 """The Julia arguments for a sample, new for each call. The nodes that they share are in one table."""
 function materialize(sample)
     nodes = IdDict{Any, Any}()
-    map(x -> x isa ViewSample ? input(x, nodes) : deepcopy(x), sample)
+    map(x -> x isa ViewSample ? input(x, nodes) : copysample(x), sample)
 end
 
 function input(sample::ViewSample, nodes=IdDict{Any, Any}())

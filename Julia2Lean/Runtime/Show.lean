@@ -56,7 +56,15 @@ structural printing for composite values. Printing does not affect execution. -/
         | _ => showType fuel w t ++ "(" ++ hexNat ((n+3)/4) b.toNat ++ ")"
       | .struct_ t fs =>
         showType fuel w t ++ "(" ++ String.intercalate ", " (fs.map (showValue fuel w)) ++ ")"
-      | .address .. => "<address-dependent integer>"
+      -- base/pointer.jl: a Ptr and its integer bitcast share an address.
+      | .pointer t p x =>
+        if isPointerType w t then
+          let target := match p with
+            | .object i => "object @" ++ toString i
+            | .layout i => "layout @" ++ toString i
+            | .session i => "session @" ++ toString i
+          showType fuel w t ++ "(<" ++ target ++ " + " ++ toString x.bytes ++ ">)"
+        else "<address-dependent integer>"
       | .obj a => "<object @" ++ toString a ++ ">"
       | .type_ t => showType fuel w t
       | .tvar (.mk i name _ _) => (w.symbols[name]?).getD ("T" ++ toString i)

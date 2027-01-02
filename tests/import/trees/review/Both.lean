@@ -3,8 +3,8 @@ import Review
 
 #check Functions.Tree.At
 #check Review.Tree.At
-#check Functions.Tree.exists_tidy
-#check Review.Tree.exists_tidy
+#check Functions.Tree.exists_sized
+#check Review.Tree.exists_sized
 #check nodes.agrees
 #check review_count.agrees
 

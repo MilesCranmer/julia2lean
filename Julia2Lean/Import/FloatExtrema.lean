@@ -25,10 +25,10 @@ def select32 (largest : Bool) (x y : Float32) : Float32 :=
   if (x-y).toBits.toNat / 2^31 != 0 then (if largest then y else x) else (if largest then x else y)
 
 def extreme64 (cfg : Config) (largest : Bool) (a b : BitVec 64) : BitVec 64 :=
-  fpBits cfg (if largest then .max_float else .min_float) 64 [a.toNat, b.toNat]
+  fpBits cfg 64 [a.toNat, b.toNat]
     (select64 largest (read64 a) (read64 b)).toBits.toNat
 def extreme32 (cfg : Config) (largest : Bool) (a b : BitVec 32) : BitVec 32 :=
-  fpBits cfg (if largest then .max_float else .min_float) 32 [a.toNat, b.toNat]
+  fpBits cfg 32 [a.toNat, b.toNat]
     (select32 largest (read32 a) (read32 b)).toBits.toNat
 
 end J2L.Import

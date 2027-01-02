@@ -12,18 +12,20 @@ path = "src/functions.jl"
 
 See [project setup](../README.md#setting-up-a-project) for the complete Lake file. Import the file itself, not a symbolic link. If Lean or a previous import already uses the name, rename the Julia function and its calls. The command stops before adding any methods from the conflicting file.
 
-Julia loads a snapshot under the original absolute filename, so `@__DIR__`, `@__FILE__` and `Base.source_path()` keep their usual values. Lake cannot track other inputs read at load time. The command checks top-level expressions and follows references to helpers in the file by name. It rejects `include`, `include_string`, `evalfile`, file and directory access, `ENV`, external commands, clocks, random numbers, and host or user information. An unused `save(path)` does not prevent importing numeric methods. The check can flag an untaken branch and miss dynamically generated code. Keep all load-time inputs in the file.
+Julia loads a snapshot under the original absolute filename, so `@__DIR__`, `@__FILE__` and `Base.source_path()` keep their usual values. Lake cannot track other inputs read at load time. The command checks top-level expressions and the generators of `@generated` functions, and follows references to helpers in the file by name. It rejects `include`, `include_string`, `evalfile`, file and directory access, `ENV`, external commands, clocks, random numbers, and host or user information. An unused `save(path)` does not prevent importing numeric methods. The check can flag an untaken branch and miss dynamically generated code. As a second check, two Julia processes with different numbers of threads and cores and another `USER` load the file and compare the constants and the code of its own modules that the import uses. If one of them differs, such as a constant made from an address or a clock, the command rejects the file and names it. Keep all load-time inputs in the file.
 
 ## What a theorem assumes
 
 An agreement theorem describes the interpreter running the code that Julia supplied at import time. To apply it to your Julia program, check these assumptions:
 
-- Julia has enough stack space and memory. For example, `count_nodes` can throw `StackOverflowError` on a chain of 200,000 nodes even when Lean proves its count. In Lean, a request for more than 2 TiB throws `OutOfMemoryError`. Julia's own limit depends on the machine, and compiled code can leave out memory that nothing uses, as in `length(Vector{Int}(undef, n))`. The import does not compare such calls with Julia.
+- It is Julia 1.13.3 on the kind of machine where the import ran, with the same operating system and processor family. Julia compiles facts such as `Sys.islinux()`, `Sys.MACHINE` and `Sys.WORD_SIZE` into the code, so they are fixed values in Lean. If the file computes a constant from the processor's name, the amount of memory or the name of the machine or user in a way that the import does not recognize, the theorem is about that machine.
+- Julia has enough stack space and memory. For example, `count_nodes` can throw `StackOverflowError` on a chain of 200,000 nodes even when Lean proves its count. If the interpreter asks for more than 2 TiB in a single allocation, the agreement theorem makes no claim about the call. Julia's own limit depends on the machine, and compiled code can leave out memory that nothing uses, as in `length(Vector{Int}(undef, n))`.
 - No other package adds or overwrites methods after the import. Loading a package can activate an extension that changes which method Julia calls.
 - If the code uses `@__DIR__`, the project stays where you built it. After moving it, rebuild from a clean copy.
 - No code changes the numeric tables that Base and the standard libraries keep as constants, such as the powers of ten that `ndigits` reads. `import_julia` refuses a method that changes one itself.
 - Julia checks bounds as usual. A function that catches a `BoundsError` can behave differently with `--check-bounds=no`.
-- The memory of a vector argument has at most `2 ^ 40` bytes, which is 1 TiB. The elements can start anywhere in it, and there can be unused memory on both sides.
+- The memory of a vector argument has at most `2 ^ 41` bytes, which is 2 TiB. The elements can start anywhere in it, and there can be unused memory on both sides. For elements with strings or symbols, the unused memory can hold other strings and symbols, such as elements that were removed, but no reference to another kind of object. Only a memory wrapped by hand can differ.
+- A `String` argument has fewer than `2 ^ 41` bytes, as Julia stores one more byte behind them.
 - The two branches of an `if @generated` give the same result, as Julia requires. The theorem follows the generated one.
 - A `String` or `Symbol` argument is valid UTF-8, as every Lean `String` is. Julia can also make strings of other bytes, such as `String(UInt8[0xff])`. A theorem says nothing about those.
 - An error message can include numbers, `Bool`s, `Char`s, `String`s, `Symbol`s, or `nothing`. When `f.agrees` quantifies over `text`, it holds for any bytes that Base's printing returns. It assumes that printing these values finishes and has no side effects.
@@ -51,7 +53,7 @@ Repeat the check for each constructor. Each example tests one call. It does not 
 | Lean type | The Julia method |
 |---|---|
 | `Int64` | always returns |
-| `Except JuliaError Int64` | returns `.ok x`, or throws, for example `.error .DivideError` |
+| `Except JuliaError Int64` | returns `.ok x`, throws an exception such as `.error .DivideError`, or gives `.error .undefined` |
 | `Option Int64` | returns `some x`, or never ends: `none` |
 | `Option (Except JuliaError Int64)` | any of these |
 
@@ -71,6 +73,32 @@ The value itself can be:
 `f.agrees` states what the Julia value is, down to the bytes of a string and the type of a tuple (`JuliaReturn` in [Result.lean](../Julia2Lean/Import/Result.lean)). A tuple whose last element is a tuple is not supported.
 
 When `f` throws, `f.agrees` guarantees the Julia exception type. The message and fields can differ.
+
+### Undefined results
+
+Julia can skip a bounds check inside `@inbounds`. If the index is out of range, Julia promises no particular result. The function in Lean marks that input with `.error .undefined`:
+
+```julia
+peek(v::Vector{Int}, i::Int) = @inbounds v[i]
+```
+
+```lean
+example : peek #[13] 1 = .ok 13 := by decide
+example : peek #[13] 2 = .error .undefined := by decide
+```
+
+`peek.agrees` requires `peek v i ≠ .error .undefined`. On the second input you cannot use the theorem to say that Julia returns a value, throws an exception or even finishes. A Julia `catch` cannot turn an unchecked read into a safe one. With ordinary indexing, the same access raises `BoundsError`.
+
+To prove that an access is safe, state the bounds you know:
+
+```lean
+example (v : Array Int64) (i : Int64) (h : 1 ≤ i ∧ i ≤ v.size.toInt64) :
+    peek v i = .ok (v.getAt i) := by simp [peek, h]
+```
+
+The import names the method and explains where a result might be undefined. The interpreter can also leave an input undefined when it cannot model the code on that path. A warning alone does not prove that the path is reachable. `refute` reports an undefined counterexample without running that call in Julia. The import skips comparisons on undefined inputs and refuses the method if every sample is undefined.
+
+The importer explores up to 10,000 new interpreter steps per method. It reuses steps it has already proved, including after a restart. When the budget runs out, unfinished paths return `.error .undefined`. To raise the budget, put `set_option julia.stepLimit 20000` before `import_julia`. Methods on lists and trees have their own step limit. The time limit (`set_option julia.timeLimit 1200` for 1,200 seconds of work, counted in heartbeats) still applies to the whole method.
 
 Broadcasting, as in `a .* 2`, asks whether two arrays share memory. If the result is the same either way, `f.agrees` covers both answers, as its argument `same`. If not, the import is refused.
 
@@ -92,7 +120,7 @@ An argument that the method itself returns, as in `bump!`, appears once. A `noth
 
 ### Code whose result Julia does not fix
 
-Compiled Julia may add the terms of a floating-point `@simd` loop in any order. An `unsafe_trunc` outside the range of the integer type gives arbitrary bits, and `Threads.nthreads()` depends on the session. `import_julia` refuses a method that runs such code for some input, and names the code. It reads what runs from the proof, which goes through every path. Code that no input reaches does not count.
+Compiled Julia may add the terms of a floating-point `@simd` loop in any order. An `unsafe_trunc` outside the range of the integer type gives arbitrary bits, and `Threads.nthreads()` depends on the session. An input that reaches such code gives an [undefined result](#undefined-results), or `import_julia` refuses the method. Either way it names the code. Code that no input reaches does not count.
 
 ## Structs and other types
 
@@ -170,7 +198,7 @@ example : put! #[5, 6] 2 9 = .ok #[5, 9] := by decide
 | `v` after `pop!(v)` | `v.pop` |
 | `Int[]`, `[1, 2]` | `#[]`, `#[1, 2]` |
 
-An index out of range gives `.error .BoundsError`. A method that changes a vector [returns its new contents](#arguments-that-a-method-changes), as `put!` does here. `refute` tries short vectors and prints them as Julia does, for example `v = [1, 0]` or `v = Int64[]`.
+With bounds checks, an index out of range gives `.error .BoundsError`. Inside `@inbounds` it can give [`.error .undefined`](#undefined-results). A method that changes a vector [returns its new contents](#arguments-that-a-method-changes), as `put!` does here. `refute` tries short vectors and prints them as Julia does, for example `v = [1, 0]` or `v = Int64[]`.
 
 ### A law about a loop over a vector
 
@@ -215,15 +243,24 @@ These lemmas ([VectorLaws.lean](../Julia2Lean/Import/VectorLaws.lean), [WhileLoo
 
 ### What methods on vectors can do
 
-They can read and set elements in loops, use `length`, `isempty`, `map`, comprehensions and broadcasting such as `v .* 2`, and return a vector. On vectors of numbers they can also use `push!`, `pop!`, `reverse!`, `copy` and `fill!`, and on vectors of integers `popfirst!`. A struct can have a vector as a field.
+They can read and set elements in loops, use `length`, `isempty`, `map`, comprehensions and broadcasting such as `v .* 2`, and return a vector. `push!` also works in a loop, on vectors of numbers, `String`s, `Symbol`s, tuples and structs. A struct can have a vector as a field.
+
+On vectors of `Int`, these functions of Base have [tests](../tests/import/modular/everyday.jl):
+
+- `sum`, `prod`, `minimum`, `maximum`, `extrema`, `count`, `any`, `all`, `in`, `findfirst`, `argmax`, `issorted`
+- `filter`, `map`, `reverse`, `copy`, `vcat`, `enumerate`, `zip`, `zeros`
+- `push!`, `pop!`, `append!`, `deleteat!`, `reverse!`
+- `cumsum`, `accumulate`, `sort` and `sort!`, with an [undefined result](#undefined-results) for some vectors: `sort` is defined up to 40 elements
+
+Methods can read a matrix with `m[i, j]`, `m[k]`, `size` and loops. They can read a `Dict` or a `Set` with `Int` or `String` keys with `haskey`, `get`, `d[k]`, `length` and `in`. In Lean, a `Dict` has the fields of Julia's own hash table, such as `d.count`, and a table that Julia could not have built can give an undefined result.
 
 Not supported:
 
-- `push!` and `copy` on a vector of `Char`s, `String`s, `Symbol`s or structs.
-- `push!` in a loop, several `push!` in one method, and `filter`. To build a vector, use a comprehension, or make one of the final length with `zeros(Int, n)` and set its elements.
-- `sum`, `maximum`, `sort` and parts such as `v[2:3]`. Write the loop yourself, as in the [test functions](../tests/import/vectors/functions.jl).
-- `@inbounds` where an index can be out of range, and `@simd` on floats.
-- Vectors of other elements, such as vectors or mutable structs, and arrays with more dimensions.
+- Parts with fixed ends such as `v[2:3]`. `v[a:b]` with arguments `a` and `b` is imported.
+- `insert!`, `unique`, and setting or adding a key of a `Dict`.
+- `@simd` reductions on floats, where Julia can change the order of the operations. `sum(v)` on a `Vector{Float64}` uses one from 16 elements on, and is undefined there.
+- Changing a vector of vectors, of mutable structs, or of structs that have such a part, or anything in it. Methods can read one, in loops too, and return numbers or texts from it. Two elements can be the same object, so a method that compares them with `===` is not imported.
+- Returning a new matrix, and arrays with more than two dimensions.
 
 ## Stating a law
 
@@ -257,7 +294,7 @@ Rounding can break associativity, even for finite inputs. `x - x == 0.0` fails a
 
 Checking only Lean's canonical NaN as an input would miss bugs. For example, Julia's `signbit` distinguishes a positive NaN from a negative one. No function of a Lean `Float` alone can do that. `import_julia` refuses such a method. Give all NaNs the same answer first, as in `isnan(x) ? false : signbit(x)`. For laws about the payload itself, use raw bits and the interpreter.
 
-Julia also lets arithmetic choose the sign and payload of a computed NaN. `f.agreesWithNaNs` proves agreement for every `Config.nanChoice`, either default sign and, for methods on numbers, every rounding of `muladd`, with the other settings from `Config.forWorld`. `f.agrees` specializes that theorem to `callIn` on the exported target. The sample check compares bits with real Julia. It allows a different NaN from arithmetic, while exact operations such as `abs` still have to give the specified sign.
+Julia also lets arithmetic choose the sign and payload of a computed NaN, each time an operation runs: `x + y === x + y` can be `false` if the sum is a NaN. `f.agreesWithNaNs` proves agreement for every `Config.nanChoice`, which gives each operation of a run its own NaN, either default sign and, for methods on numbers, every rounding of `muladd`, with the other settings from `Config.forWorld`. `f.agrees` specializes that theorem to `callIn` on the exported target. The sample check compares bits with real Julia. It allows a different NaN from arithmetic, while exact operations such as `abs` still have to give the specified sign.
 
 `muladd(x, y, z)` rounds once, like `fma`, or twice, like `x * y + z`. Julia leaves that to the compiler, and it can change a finite answer. A method that calls `muladd` therefore takes the choice as its first argument, `fused`:
 
@@ -265,7 +302,9 @@ Julia also lets arithmetic choose the sign and payload of a computed NaN. `f.agr
 #print once  -- fun fused x y z => J2L.muladd (fused 0) x y z
 ```
 
-`J2L.muladd fused x y z` is `if fused then J2L.fma x y z else x * y + z`. `fused k` is the choice for call number `k` of a run, counted from 0; in a loop, the variable `muladds` counts the calls. A law for all `fused` holds however Julia rounds. To prove it, split on the choices, as in `unfold once J2L.muladd; cases fused 0`. `refute` tries them too, and says so if Julia rounded in another way than its counterexample. See [tests/import/muladd](../tests/import/muladd/Laws.lean).
+`J2L.muladd fused x y z` is `if fused then J2L.fma x y z else x * y + z`. `fused k` is the choice for call number `k` of a run, counting both `muladd` and C's `memcmp` from 0. A law for all `fused` holds however Julia rounds. To prove it, split on the choices, as in `unfold once J2L.muladd; cases fused 0`. `refute` tries them too, and says so if Julia rounded in another way than its counterexample. See [tests/import/muladd](../tests/import/muladd/Laws.lean).
+
+C fixes only the sign of `memcmp`, even for the same bytes twice. Compare its result with 0. `f.agrees` covers every magnitude on each call, so a method that returns the number itself is refused.
 
 Julia's `fma` always rounds once and imports as `J2L.fma x y z`. `have_fma(T)` reflects the exporting machine's CPU features (recorded in `World.haveFma` alongside `World.arch`), so a theorem about code that calls `have_fma` holds on machines that agree on `have_fma(Float32)` and `have_fma(Float64)`.
 
@@ -500,7 +539,7 @@ State the condition as a Lean function on the view, such as `Positive : PList �
 
 ### What the theorem says
 
-`LinkedList.At heap v l` says that the Julia value `v`, with the objects on `heap` that it refers to, stores `l`. `LinkedList.exists` proves that every `l` has such a value and heap. `len.agrees` says that for any such `v` and `heap`, with any caller, the interpreter returns `len l` and leaves the heap unchanged. For a method that changes its argument, such as `raise!`, the theorem says that the argument holds the new contents afterwards, in its own objects and new ones, and that no other object changed. A part that the method also returns can share objects with the argument. When a call needs temporary storage, existing objects stay unchanged, and the theorem requires a tidy heap (each shared empty memory has the form Julia's runtime allocates) and room for that storage below `2 ^ 21` objects, about two million in total.
+`LinkedList.At heap v l` says that the Julia value `v`, with the objects on `heap` that it refers to, stores `l`. `LinkedList.exists` proves that every `l` has such a value and heap. `len.agrees` says that for any such `v` and `heap`, with any caller, the interpreter returns `len l` and leaves the heap unchanged. For a method that changes its argument, such as `raise!`, the theorem says that the argument holds the new contents afterwards, in its own objects and new ones, and that no other object changed. A part that the method also returns can share objects with the argument.
 
 Two parts of a structure can be one object: the theorem covers lists that share a tail and trees that share nodes, unless the method changes them. The theorem about a method that changes a tree requires that no two parts of it are one object. No theorem speaks about cycles, because no finite Lean value describes one. The Lean type describes the contents of an object, so it cannot distinguish two equal copies from two references to the same object. A function whose answer depends on that, such as `a === b` for two lists, is refused.
 
@@ -510,11 +549,13 @@ If `#check @f.eq` shows a call to a helper such as `f.any` or `f.loop`, use `#ch
 
 When two imported modules use the same view, specify which module's Julia code you mean. For example, `Functions.Tree.At` and `Review.Tree.At` describe the layouts in `Functions` and `Review`, respectively. The unqualified `Tree.At` suffices with one import.
 
-The worked laws about DynamicExpressions, for the [automatic type](../tests/import/linked/nodes/Laws.lean) and for a [view](../tests/import/trees/Laws.lean), use induction and the generated equations. The condition `t.count < 2 ^ 63` there prevents integer overflow. It is separate from the interpreter's heap limit.
+The worked laws about DynamicExpressions, for the [automatic type](../tests/import/linked/nodes/Laws.lean) and for a [view](../tests/import/trees/Laws.lean), use induction and the generated equations. The condition `t.count < 2 ^ 63` there prevents integer overflow.
 
 ## Proving
 
 Start with `#print f`. Without loops, `unfold f` and then `grind`, `omega` or `bv_decide` (with `import Std.Tactic.BVDecide`) is often enough; `rfl` or `decide` settles concrete calls.
+
+If `#print f` shows a call to another method, look under `f` for the helper. For example, `total(v::Vector{Int}) = sum(v)` uses `total.mapreduce_impl` on long vectors. `#check @total.mapreduce_impl.eq` shows where Julia splits a block and adds the sums of its halves. The [sum proof](../tests/import/modular/SumLaw.lean) uses induction on the number of elements in a block.
 
 A loop prints as `whileLoop step start`, where `step` returns `.inl` with the next values of the variables or `.inr` with the result (`whileLoop?` if the loop contains another).
 

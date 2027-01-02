@@ -38,9 +38,14 @@ done
 
 # `f.agrees` must be about the interpreter, not about the readable function alone.
 { echo "import Laws"; echo "open Lean Elab Command"
-  echo "partial def reach (env : Environment) (n : Name) (depth : Nat) : Bool := n == \`\`J2L.callIn || (depth > 0 && (((env.find? n).bind (·.value?)).map fun v => v.getUsedConstants.any (reach env · (depth - 1))).getD false)"
-  for f in $functions; do echo "run_cmd do let env ← getEnv; match env.find? \`$f.agrees with | none => throwError \"missing $f.agrees\" | some c => let used := c.type.getUsedConstants; unless used.contains \`$f && used.any (reach env · 2) do throwError \"$f.agrees does not relate $f to J2L.callIn\""; done; } > "$work/About.lean"
+  echo "partial def reach (env : Environment) (n : Name) (depth : Nat) : Bool := n == \`\`J2L.callInWith || (depth > 0 && (((env.find? n).bind (·.value?)).map fun v => v.getUsedConstants.any (reach env · (depth - 1))).getD false)"
+  for f in $functions; do echo "run_cmd do let env ← getEnv; match env.find? \`$f.agrees with | none => throwError \"missing $f.agrees\" | some c => let used := c.type.getUsedConstants; unless used.contains \`$f && used.any (reach env · 3) do throwError \"$f.agrees does not relate $f to J2L.callInWith\""; done
+  echo 'theorem replayClampadd (a b : Int8) : type_of% (J2L.Agrees.callIn (clampadd.agrees a b)) := J2L.Agrees.callIn (clampadd.agrees a b)'
+  echo '#print axioms replayClampadd'
+} > "$work/About.lean"
 check "every agrees theorem relates its function to the interpreter" "lake env lean '$work/About.lean' > '$work/about.log' 2>&1"
+check "agreement covers replay with only Lean's three standard axioms" \
+  "grep -Eq \"^'replayClampadd' (does not depend on any axioms|depends on axioms: \\[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\\])\$\" '$work/about.log'"
 [ -s "$work/about.log" ] && head -5 "$work/about.log"
 
 { echo "import Laws"; for f in $functions; do echo "#print $f"; done; } > "$work/Print.lean"

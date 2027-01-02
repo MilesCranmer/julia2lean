@@ -1,5 +1,5 @@
 import Julia2Lean.Import.Readable
-import Julia2Lean.Import.VectorData
+import Julia2Lean.Import.MemoryData
 
 /-!
 # Readable values
@@ -90,11 +90,17 @@ inductive DataTy where
   | typeValue (name : Name)
   /-- A `Vector`. -/
   | vector (t : Ty)
+  | matrix (t : Ty)
+  | memory (t : Ty)
   /-- One of several constructors, each with nothing or one value. `type` is the Lean type. -/
   | cases (type : Expr) (alternatives : List (Expr × DataTy))
   /-- A constructor of an `@enum` type has no value: Julia stores the number `n` for it. -/
   | enumerator (type : Expr) (width : Nat) (n : Int)
   deriving Inhabited
+
+def Ty.memoryElem (t : Ty) : Expr := match t with
+  | .string | .symbol _ => mkApp (mkConst ``Option [0]) t.E
+  | _ => t.E
 
 partial def DataTy.E : DataTy → Expr
   | .prim t => t.E
@@ -105,6 +111,8 @@ partial def DataTy.E : DataTy → Expr
   | .struct name _ _ | .bits name _ | .typeValue name => mkConst name
   | .cases type _ | .enumerator type _ _ => type
   | .vector t => (Ty.array t).E
+  | .matrix t => mkApp (mkConst ``JuliaMatrix) t.E
+  | .memory t => mkApp (mkConst ``JuliaMemory) t.memoryElem
 
 /-- The type as Julia writes it. -/
 partial def DataTy.julia (env : Environment) : DataTy → String
@@ -115,10 +123,14 @@ partial def DataTy.julia (env : Environment) : DataTy → String
   | .prim .string => "String"
   | .prim (.symbol _) => "Symbol"
   | .prim .unit => "Nothing"
-  | .prim (.struct (some name) _) => ((dataTypes.getState env).find? name).elim name.toString (·.julia)
+  | .prim (.struct (some name) _) | .prim (.object name _) | .prim (.enumeration name) => ((dataTypes.getState env).find? name).elim name.toString (·.julia)
+  | .prim (.choice a b) => s!"Union\{{julia env (.prim a)}, {julia env (.prim b)}}"
   | .prim (.struct none parts) => s!"Tuple\{{", ".intercalate (parts.map fun (_, t) => julia env (.prim t))}}"
   | .prim .count | .prim (.array _) => "Int64"
+  | .prim (.vector t) => (DataTy.vector t).julia env
   | .vector t => s!"Vector\{{(DataTy.prim t).julia env}}"
+  | .matrix t => s!"Matrix\{{(DataTy.prim t).julia env}}"
+  | .memory t => s!"Memory\{{(DataTy.prim t).julia env}}"
   | .nothing => "Nothing"
   | .string => "String"
   | .symbol => "Symbol"
@@ -147,6 +159,10 @@ partial def DataTy.of? (type : Expr) (world : Expr := default) : MetaM (Option D
     let some b ← of? b world | return none
     return some (.tuple (a :: match b with | .tuple parts => parts | b => [b]))
   | (``Array, #[a]) => return (← Ty.of? world a).map .vector
+  | (``JuliaMatrix, #[a]) => return (← Ty.of? world a).map .matrix
+  | (``JuliaMemory, #[a]) =>
+    let some t ← Ty.of? world (if a.isAppOf ``Option then a.appArg! else a) | return none
+    return if t.memoryElem == a then some (.memory t) else none
   | (``Maybe, #[a]) =>
     let some t ← of? a world | return none
     let a := t.E
@@ -187,7 +203,15 @@ partial def DataTy.hasObjects : DataTy → Bool
   | .struct _ object parts => object || parts.any hasObjects
   | .tuple parts => parts.any hasObjects
   | .cases _ alternatives => alternatives.any (·.2.hasObjects)
-  | .vector _ => true
+  | .vector _ | .matrix _ | .memory _ => true
+  | _ => false
+
+/-- String inputs, including fields, have a size condition even though they add no objects. -/
+partial def DataTy.needsPlacement : DataTy → Bool
+  | .struct _ object parts => object || parts.any needsPlacement
+  | .tuple parts => parts.any needsPlacement
+  | .cases _ alternatives => alternatives.any (·.2.needsPlacement)
+  | .string | .vector _ | .matrix _ | .memory _ => true
   | _ => false
 
 /-- What is known about a value: the numbers, strings and symbols in it, and the constructor for each choice. -/
@@ -195,15 +219,13 @@ inductive Given where
   | number (x : Expr)
   /-- There is only one such value. -/
   | constant
-  /-- The empty vector on the memory that all empty vectors of its type share. -/
-  | shared
   | parts (ks : List Given)
   | alternative (i : Nat) (k : Given)
   deriving Inhabited
 
 /-- Every way to choose the constructors. The numbers are still open. -/
 partial def DataTy.shapes : DataTy → List Given
-  | .prim _ | .bits .. | .vector _ | .string | .symbol => [.number default]
+  | .prim _ | .bits .. | .vector _ | .matrix _ | .memory _ | .string | .symbol => [.number default]
   | .nothing | .typeValue _ | .enumerator .. => [.constant]
   | .tuple parts | .struct _ _ parts => (all parts).map .parts
   | .cases _ alternatives => alternatives.zipIdx.flatMap fun ((_, t), i) => t.shapes.map (.alternative i)
@@ -212,34 +234,15 @@ where
     | [] => [[]]
     | t :: ts => let rest := all ts; t.shapes.flatMap fun k => rest.map (k :: ·)
 
-/-- Every way to put some of the vectors in `k` on the memory that empty vectors share, first the one with none of them. -/
-partial def DataTy.sharings : DataTy → Given → List Given
-  | .vector _, k => [k, .shared]
-  | .tuple parts, .parts ks | .struct _ _ parts, .parts ks => (all (parts.zip ks)).map .parts
-  | .cases _ alternatives, .alternative i k => ((alternatives[i]?.map fun (_, t) => t.sharings k).getD []).map (.alternative i)
-  | _, k => [k]
-where
-  all : List (DataTy × Given) → List (List Given)
-    | [] => [[]]
-    | (t, k) :: rest => let rest := all rest; (t.sharings k).flatMap fun k => rest.map (k :: ·)
-
-/-- For each number, string, symbol and vector in `k`, in order: is it an empty vector on the shared memory? -/
-partial def Given.shares : Given → List Bool
-  | .number _ => [false]
-  | .shared => [true]
-  | .constant => []
-  | .parts ks => ks.flatMap shares
-  | .alternative _ k => k.shares
-
 /-- The constructors that `k` chooses, in order. -/
 partial def Given.path : Given → List Nat
-  | .number _ | .constant | .shared => []
+  | .number _ | .constant => []
   | .parts ks => ks.flatMap path
   | .alternative i k => i :: k.path
 
 partial def Given.numbers : Given → List Expr
   | .number x => [x]
-  | .constant | .shared => []
+  | .constant => []
   | .parts ks => ks.flatMap numbers
   | .alternative _ k => k.numbers
 
@@ -256,7 +259,7 @@ where
 
 /-- For the numbers in `k`: what to call them, and what they are: `prim`, `bits`, `vector`, `string` or `symbol`. -/
 partial def DataTy.numberTypes (name : Name) : DataTy → Given → MetaM (List (Name × DataTy))
-  | t@(.prim _), _ | t@(.vector _), _ | t@(.bits ..), _ | t@.string, _ | t@.symbol, _ => return [(name, t)]
+  | t@(.prim _), _ | t@(.vector _), _ | t@(.matrix _), _ | t@(.memory _), _ | t@(.bits ..), _ | t@.string, _ | t@.symbol, _ => return [(name, t)]
   | .tuple parts, .parts ks => return (← (parts.zip ks).zipIdx.mapM fun ((t, k), i) => t.numberTypes (name.appendAfter s!"_{i+1}") k).flatten
   | .struct s _ parts, .parts ks => do
     let fields := getStructureFields (← getEnv) s
@@ -268,8 +271,7 @@ partial def DataTy.numberTypes (name : Name) : DataTy → Given → MetaM (List 
 
 /-- The Lean value with the numbers and constructors `k`. -/
 partial def DataTy.term : DataTy → Given → Expr
-  | .prim _, .number x | .vector _, .number x | .string, .number x | .symbol, .number x => x
-  | .vector t, .shared => mkApp2 (mkConst ``List.toArray [0]) t.E (mkApp (mkConst ``List.nil [0]) t.E)
+  | .prim _, .number x | .vector _, .number x | .matrix _, .number x | .memory _, .number x | .string, .number x | .symbol, .number x => x
   | .bits name _, .number x => mkApp (mkConst (name ++ `mk)) x
   | .typeValue name, _ => mkConst (name ++ `mk)
   | .tuple parts, .parts ks => tupleE ((parts.zip ks).map fun (t, k) => (t.E, t.term k))
@@ -307,26 +309,18 @@ def placeObject (heap tag vs : Expr) : MetaM (Expr × Expr) := do
   let o := mkApp4 (mkConst ``HeapObject.mk) tag fields (← mkNone (mkConst ``MemoryData)) (← mkListLit (← mkAppM ``Prod #[mkConst ``Nat, mkConst ``String]) [])
   return (mkApp (mkConst ``Val.obj) (mkApp2 (mkConst ``Array.size [0]) object heap), mkApp3 (mkConst ``Array.push [0]) object heap o)
 
+private def unsupportedElement {α : Type} (name : String) : MetaM α :=
+  throwError "elements of type `{name}` are not supported here. Use numbers of up to 64 bits, Bool, Char, String, Symbol, enums, or immutable structs and tuples of these with nonzero size"
+
 /-- `JuliaVector world t`, and how a session stores the elements of a `Vector` of `t`: `memoryStorage`. -/
 def storageOf (world : Expr) (t : Ty) : MetaM (Expr × Expr × Expr) := do
-  let inst ← synthInstance (mkApp2 (mkConst ``JuliaVector) world t.E)
+  let some inst ← synthInstance? (mkApp2 (mkConst ``JuliaVector) world t.E)
+    | unsupportedElement ((DataTy.prim t).julia (← getEnv))
   let parameters := mkApp3 (mkConst ``JuliaVector.parameters) world t.E inst
   let type := mkApp2 (mkConst ``JType.dt) (mkApp (mkConst ``WellKnown.genericMemory) (mkApp (mkConst ``World.wk) world)) parameters
   let storageTy := mkApp2 (mkConst ``Prod [0,0]) (mkConst ``ElementStorage) (mkConst ``Bool)
   let found ← normalForm world (mkApp (mkConst ``Result) storageTy) (mkApp2 (mkConst ``memoryStorage) world type)
   return (inst, found.appArg!.getArg! 2, found.appArg!.appArg!)
-
-/-- The memory that empty vectors of `t` share, where `heap` is in memory: its address, and `heap` with that memory. -/
-def sharedMemory (world : Expr) (t : Ty) (heap : Expr) : MetaM (Expr × Expr) := do
-  let (inst, storage, zeroinit) ← storageOf world t
-  let (``Result.ok, #[_, found]) := (← kw (mkApp4 (mkConst ``emptyMemoryOf) world t.E inst heap)).getAppFnArgs
-    | throwError "a vector of `{t.E}` is not supported yet"
-  let size (heap : Expr) : MetaM Expr := kw (mkApp2 (mkConst ``Array.size [0]) (mkConst ``HeapObject) heap)
-  let value ← kw (mkApp3 (mkConst ``Prod.fst [0,0]) (mkConst ``Val) (mkConst ``Heap) found)
-  let some m := (← kw value.appArg!).rawNatLit? | throwError "the address of the empty memory is not known"
-  if (← size (mkApp3 (mkConst ``Prod.snd [0,0]) (mkConst ``Val) (mkConst ``Heap) found)) == (← size heap) then return (mkNatLit m, heap)
-  return (mkNatLit m, mkApp3 (mkConst ``Array.push [0]) (mkConst ``HeapObject) heap
-    (mkAppN (mkConst ``sharedMemoryObject) #[world, t.E, inst, storage, zeroinit, mkNatLit m]))
 
 /-- The machine's value, where `k` has the machine's value for each number. Its objects go into the memory that is the
 state, in the order of `JuliaType.placed`. -/
@@ -340,18 +334,17 @@ partial def DataTy.value (world : Expr) (t : DataTy) (k : Given) : StateT Expr M
   | .enumerator type width n, _ => enumeratorValue world type width n
   | .tuple parts, .parts ks | .struct _ false parts, .parts ks =>
     return mkApp2 (mkConst ``Val.struct_) (← tagE world t.E) (← fields parts ks)
-  | .vector _, .number v =>
-    -- `v` is `withVector ...`, without the memory before it.
+  | .memory _, .number v =>
     let before ← get
+    set (mkApp v before)
+    return mkApp (mkConst ``Val.obj) (mkApp2 (mkConst ``Array.size [0]) (mkConst ``HeapObject) before)
+  | .vector _, .number v | .matrix _, .number v =>
+    -- `v` is `withVector ...` or `withArray ...`, without the memory before it.
+    let home := v.getArg! 7
+    -- The objects of the elements are in front of the array.
+    let before ← if home.isFVar then pure home else get
     set (mkAppN v.getAppFn (v.getAppArgs.set! 7 before))
     return mkApp (mkConst ``Val.obj) (mkApp2 (mkConst ``Array.size [0]) (mkConst ``HeapObject) before)
-  | .vector t, .shared =>
-    let (m, between) ← sharedMemory world t (← get)
-    let (inst, _) ← storageOf world t
-    let address := mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkApp (mkConst ``memoryAddress) m)
-    set (mkApp3 (mkConst ``Array.push [0]) (mkConst ``HeapObject) between
-      (mkAppN (mkConst ``vectorObject) #[world, t.E, inst, m, address, mkApp2 (mkConst ``BitVec.ofNat) (mkNatLit 64) (mkNatLit 0)]))
-    return mkApp (mkConst ``Val.obj) (mkApp2 (mkConst ``Array.size [0]) (mkConst ``HeapObject) between)
   | .struct _ true parts, .parts ks =>
     let vs ← fields parts ks
     let (v, heap) ← placeObject (← get) (← tagE world t.E) vs
@@ -370,7 +363,7 @@ def isTag (world tag : Expr) (field : Name) : MetaM Bool := do
 
 /-- The Lean type written for the Julia type `tag`. -/
 def writtenType? (world tag : Expr) : MetaM (Option Name) := do
-  let env ← getEnv
+  let env ← evaluationEnv
   for (name, _) in dataTypes.getState env do
     let some inst ← synthInstance? (mkApp2 (mkConst ``JuliaType) world (mkConst name)) | continue
     if (Kernel.isDefEq env (← getLCtx) (mkApp3 (mkConst ``JuliaType.type) world (mkConst name) inst) tag) matches .ok true then
@@ -379,11 +372,26 @@ def writtenType? (world tag : Expr) : MetaM (Option Name) := do
 
 /-- The Lean type for the Julia type `tag`, if there is one. -/
 partial def leanType? (world tag : Expr) : MetaM (Option Expr) := do
+  if let (``JType.union, #[members]) := tag.getAppFnArgs then
+    let some (_, [a, b]) := members.listLit? | return none
+    let some a ← leanType? world a | return none
+    let some b ← leanType? world b | return none
+    if a.isConstOf ``Unit then return some (mkApp (mkConst ``Maybe) b)
+    if b.isConstOf ``Unit then return some (mkApp (mkConst ``Maybe) a)
+    return some (mkApp2 (mkConst ``Sum [0,0]) a b)
   if let some t ← tyFor? world tag then return some t.E
   if ← isJuliaType world tag ``WellKnown.nothing then return some (mkConst ``Unit)
   if ← isJuliaType world tag ``WellKnown.string then return some (mkConst ``String)
   if ← isJuliaType world tag ``WellKnown.symbol then return some (mkConst ``JuliaSymbol)
   let written : MetaM (Option Expr) := return (← writtenType? world tag).map (mkConst ·)
+  if ← isJuliaType world tag ``WellKnown.array then
+    let (``JType.dt, #[_, parameters]) := tag.getAppFnArgs | return none
+    let some (_, element :: _) := parameters.listLit? | return none
+    unless element.isAppOfArity ``TParam.ty 1 do return none
+    let some α ← leanType? world element.appArg! | return none
+    let some inst ← synthInstance? (mkApp2 (mkConst ``JuliaVector) world α) | return none
+    let isVector := Kernel.isDefEq (← getEnv) (← getLCtx) (mkApp3 (mkConst ``JuliaVector.vector) world α inst) tag matches .ok true
+    return if isVector then some (mkApp (mkConst ``Array [0]) α) else none
   unless ← isJuliaType world tag ``WellKnown.tuple do return ← written
   let (``JType.dt, #[_, parameters]) := tag.getAppFnArgs | return none
   let some (_, parameters) := parameters.listLit? | return none
@@ -400,10 +408,17 @@ partial def leanType? (world tag : Expr) : MetaM (Option Expr) := do
 /-- How the payloads of the Julia type `tag` are read: numbers, also those of a type of its own such as `Char`, texts and the
 elements of vectors. -/
 def payloadTy? (world tag : Expr) : MetaM (Option Ty) := do
+  if tag.isAppOfArity ``enumBits 2 then return some (.enumeration (tag.getArg! 0).constName!)
   if let some t ← tyFor? world tag then return some t
   unless tag.isAppOfArity ``JType.dt 2 do return none
-  let some type ← writtenType? world tag | return none
-  Ty.of? world (mkConst type)
+  if let some type ← writtenType? world tag then
+    if let some t ← Ty.of? world (mkConst type) then
+      unless t matches .enumeration _ do return some t
+  -- A local primitive need not have an exported Lean type. Preserve all its bits,
+  -- including discriminants that do not name a constructor.
+  let (``Option.some, #[_, bits]) := (← kw (mkApp2 (mkConst ``primitiveWidth) world tag)).getAppFnArgs | return none
+  let some width ← getNatValue? (← whnf bits) | return none
+  return (prim width false).map .int
 
 /-- The Julia name of the type `tag`. -/
 def typeName (world tag : Expr) : MetaM String := do
@@ -429,6 +444,11 @@ partial def storedObject? (heap a : Expr) : MetaM (Option (Expr × List Expr)) :
 
 /-- How the value `v` is made, if a method can return it. -/
 partial def valueTy (world heap v : Expr) : MetaM DataTy := do
+  let element (tag : Expr) : MetaM Ty := do
+    if let some type ← leanType? world tag then
+      if let some t ← Ty.of? world type then
+        if (← synthInstance? (mkApp2 (mkConst ``JuliaVector) world type)).isSome then return t
+    unsupportedElement (← typeName world tag)
   let written (tag : Expr) : MetaM DataTy := do
     if let some name ← writtenType? world tag then
       if let some t ← DataTy.of? (mkConst name) world then return t
@@ -449,9 +469,16 @@ partial def valueTy (world heap v : Expr) : MetaM DataTy := do
   | (``Val.str, _) => return .string
   | (``Val.sym, _) => return .symbol
   | (``Val.obj, #[a]) =>
-    if let some (_, _, mem) := vectorAt? heap a then
-      if let some type ← leanType? world mem.tag then if let some t ← Ty.of? world type then return .vector t
-      throwError "it returns a vector with elements of the type `{← typeName world mem.tag}`, which has no Lean type yet"
+    if let some (dims, _, mem) := arrayAt? heap a then
+      let t ← element mem.tag
+      match dims with
+      | [_] => return .vector t
+      | [_, _] => return .matrix t
+      | _ => throwError "it returns an array with {dims.length} dimensions"
+    if let some mem := memoryAt? heap a then
+      if ← isJuliaType world (mem.o.getArg! 0) ``WellKnown.string then
+        throwError "it returns a newly allocated string inside another value. Returning the string on its own is supported"
+      return .memory (← element mem.tag)
     let some (tag, _) ← storedObject? heap a
       | throwError "it returns an object from memory, such as an array or a string made at run time, which has no Lean type yet"
     written tag
@@ -481,7 +508,8 @@ def stringOf (bytes : Expr) : MetaM String := do
 
 /-- The elements of the memory `m`, whose readable type is `t`. -/
 def vectorElements (world : Expr) (t : Ty) (m : MemoryAt) : MetaM Elements := do
-  let some e ← elementsOf? world m.size m.layout m.tag (some t.E) | throwError "a vector of `{t.E}` is not supported yet"
+  let some e ← elementsOf? world m.size m.layout m.tag (some t.E) (leanType? world)
+    | unsupportedElement ((DataTy.prim t).julia (← getEnv))
   return e
 
 /-- What a session says about the memory of a `Vector` of `t`. -/
@@ -496,14 +524,32 @@ structure ElementStore where
 
 def elementStore (world : Expr) (t : Ty) : MetaM ElementStore := do
   let (inst, storage, zeroinit) ← storageOf world t
-  let some (size, layout) := storedAs? storage | throwError "a vector of `{t.E}` is not supported yet"
+  let some (size, layout) := storedAs? storage | unsupportedElement ((DataTy.prim t).julia (← getEnv))
   let tag ← normalForm world (mkConst ``JType) (mkApp3 (mkConst ``JuliaVector.element) world t.E inst)
-  let some elements ← elementsOf? world size layout tag (some t.E) | throwError "a vector of `{t.E}` is not supported yet"
+  let some elements ← elementsOf? world size layout tag (some t.E) (leanType? world)
+    | unsupportedElement ((DataTy.prim t).julia (← getEnv))
   return { inst, storage, zeroinit, size, layout, elements }
+
+def movableInst (world type : Expr) : MetaM Expr := do
+  synthInstance (mkApp3 (mkConst ``Movable) world type (← juliaTypeInst world type))
 
 /-- `h`, seen as a proof of `p`, which is the same once evaluated, for functions of `e : type`. -/
 def overElement (type : Expr) (k : Expr → MetaM Expr) : MetaM Expr :=
   withLocalDeclD `e type fun e => do mkLambdaFVars #[e] (← k e)
+
+private def choiceProof (world heap : Expr) (a b : Ty) (p : Part) (x : Expr) (encode : Bool)
+    (prove : Ty → Part → Expr → MetaM Expr) : MetaM Expr := do
+  let some (l, r) := p.alternatives | throwError "no member layouts for a union"
+  let maybe := a matches .unit
+  let member (t : Ty) (p : Part) := overElement (if encode then t.E else p.type) (prove t p)
+  let name := match encode, maybe with
+    | true, true => ``encodedMaybe
+    | false, true => ``loadedMaybe
+    | true, false => ``encodedSum
+    | false, false => ``loadedSum
+  applyTo name [(`w, world), (`heap, heap), (`A, l.type), (`B, r.type), (`α, a.E), (`β, b.E),
+    (`f, l.val), (`f', l.val), (`g, r.val), (`u, ← overElement l.type fun x => return a.load x),
+    (`v, ← overElement r.type fun x => return b.load x), (`l, ← member a l), (`r, ← member b r), (`x, x)] (last := `x)
 
 /-- `∀ v, JuliaType.represents world heap x v → ∃ e, v = p.val e ∧ t.load e = x` -/
 partial def encodedProof (world heap : Expr) (t : Ty) (p : Part) (x : Expr) : MetaM Expr := do
@@ -539,11 +585,10 @@ partial def encodedProof (world heap : Expr) (t : Ty) (p : Part) (x : Expr) : Me
         return (p :: ps, P :: Ps, both, mkAppN (mkConst ``encodedFields_next) #[p.type, type, P, ← mkListLit claimTy Ps, p.val, vals, R, R', h, h'])
     let (_, claims, R, h) ← go (parts.zip (fields.zip xs))
     let vals ← overElement p.type fun e => mkListLit val (Part.values fields e)
-    let some name := name | throwError "a vector of tuples is not supported yet"
     let hR ← overElement p.type fun e => do
       withLocalDeclD `h (R.beta #[e]) fun h => do
         let mut h' := h
-        let mut same ← mkEqRefl (mkConst (name ++ `mk))
+        let mut same ← mkEqRefl (Ty.constructor name parts)
         for i in [0:parts.length] do
           if i + 1 == parts.length then same ← mkCongr same h' else
             same ← mkCongr same (← mkAppM ``And.left #[h'])
@@ -551,16 +596,17 @@ partial def encodedProof (world heap : Expr) (t : Ty) (p : Part) (x : Expr) : Me
         mkLambdaFVars #[h] (mkApp2 (mkConst ``id [0]) (← mkEq (mkApp load e) x) same)
     let tag := (p.val.bindingBody!).getArg! 0
     return mkApp2 (mkConst ``id [0]) (← claimed load claim) (mkAppN (mkConst ``encodedStruct) #[t.E, p.type, tag, ← mkListLit claimTy claims, vals, R, load, x, h, hR])
-  | .unit => return mkApp2 (mkConst ``id [0]) (← claimed load (← representsE world heap t.E x)) (← unitProof load)
+  | .unit | .enumeration _ => return mkApp2 (mkConst ``id [0]) (← claimed load (← representsE world heap t.E x)) (← literalProof load)
+  | .choice a b => choiceProof world heap a b p x true (encodedProof world heap)
   | t => return simple (`J2L.Import ++ Name.mkSimple s!"encoded_{t.E}")
 where
   claimed (load claim : Expr) : MetaM Expr :=
     withLocalDeclD `v (mkConst ``Val) fun v => do
       let all ← overElement p.type fun e => return mkAnd (← mkEq v (p.val.beta #[e])) (← mkEq (mkApp load e) x)
       mkForallFVars #[v] (← mkArrow (mkApp claim v) (mkApp2 (mkConst ``Exists [1]) p.type all))
-  unitProof (load : Expr) : MetaM Expr := do
+  literalProof (load : Expr) : MetaM Expr := do
     let claim ← representsE world heap t.E x
-    let e := mkConst ``Unit.unit
+    let e := t.stored x
     let same ← withLocalDeclD `v (mkConst ``Val) fun v => do
       let eq ← mkEq v (p.val.beta #[e])
       withLocalDeclD `h (mkApp claim v) fun h => do mkLambdaFVars #[v, h] (mkApp2 (mkConst ``id [0]) eq h)
@@ -570,6 +616,7 @@ where
 partial def loadedProof (world heap : Expr) (t : Ty) (p : Part) (e : Expr) : MetaM Expr := do
   let claim := mkApp (← representsE world heap t.E (t.load e)) (p.val.beta #[e])
   match t, p.fields with
+  | .choice a b, _ => choiceProof world heap a b p e false (loadedProof world heap)
   | .struct _ parts, some fields =>
     let all ← (parts.zip (fields.zip (projections (fields.map (·.type)) e))).mapM fun ((_, t), p, e) => do
       return (mkApp (← representsE world heap t.E (t.load e)) (p.val.beta #[e]), ← loadedProof world heap t p e)
@@ -577,18 +624,230 @@ partial def loadedProof (world heap : Expr) (t : Ty) (p : Part) (e : Expr) : Met
     let claims ← mkListLit (← mkArrow (mkConst ``Val) (.sort 0)) (all.map fun (q, _) => q.appFn!)
     let value := p.val.beta #[e]
     return mkApp2 (mkConst ``id [0]) claim (mkApp4 (mkConst ``structOf) (value.getArg! 0) claims (value.getArg! 1) h)
-  | .struct .., none | .unit, _ => return mkApp2 (mkConst ``id [0]) claim (← mkEqRefl (p.val.beta #[e]))
+  | .struct .., none | .unit, _ | .enumeration _, _ => return mkApp2 (mkConst ``id [0]) claim (← mkEqRefl (p.val.beta #[e]))
   | t, _ => return mkApp3 (mkConst (`J2L.Import ++ Name.mkSimple s!"loaded_{t.E}")) world heap e
+
+/-- Derive a session's two-bank layout from the exported type information. -/
+elab "packed_element" : term <= expected => do
+  let (``PackedElement, #[world, α, _, _]) := (← instantiateMVars expected).getAppFnArgs
+    | throwError "expected a PackedElement"
+  let some t ← Ty.of? world α | throwError "unknown union element {α}"
+  let store ← elementStore world t
+  let (``Layout.union, #[_, ts, ls]) := store.layout.getAppFnArgs | throwError "expected an inline union"
+  let e := store.elements
+  let hr ← overElement (mkConst ``Heap) fun heap => overElement e.type (loadedProof world heap t e.part)
+  let hl ← overElement (mkConst ``Heap) fun heap => overElement t.E (encodedProof world heap t e.part)
+  applyTo ``PackedElement.mk [(`w, world), (`α, α), (`E, e.type), (`C, e.coding), (`ts, ts), (`ls, ls),
+    (`z, store.zeroinit), (`val, e.val), (`load, t.loader?.get!), (`S, e.stores), (`hr, hr), (`hl, hl)]
+
+/-! ## Elements that have objects -/
+
+/-- Does an element of this type refer to an object that a method can change? -/
+partial def Ty.hasObjects : Ty → Bool
+  | .vector _ | .object .. => true
+  | .struct _ parts => parts.any (·.2.hasObjects)
+  | _ => false
+
+/-- The machine's type for an object of the Julia type `tag` that an element refers to. -/
+def rawType? (world tag : Expr) : MetaM (Option Expr) := do
+  let some type ← leanType? world tag | return none
+  let some t ← Ty.of? world type | return none
+  return if t matches .vector _ | .object .. then some t.machine else none
+
+/-- The elements `t` of a vector as functions of the addresses of their objects. -/
+structure InnerStore where
+  inst : Expr
+  storage : Expr
+  zeroinit : Expr
+  /-- The elements where each object is at its address in `home`. -/
+  elements : Elements
+  size : Expr
+  /-- `elements.coding`, as a function of the addresses. -/
+  family : Expr
+  /-- How the fields of a mutable struct are stored, as a function of the addresses. -/
+  val : Expr
+
+/-- A part that depends on the addresses, for the addresses `id` and as a function. -/
+def overAddresses (k : Expr → MetaM α) (terms : α → List Expr) : MetaM (α × List Expr) := do
+  let address := Expr.forallE `a (mkConst ``Nat) (mkConst ``Nat) .default
+  let here ← k (mkApp (mkConst ``id [1]) (mkConst ``Nat))
+  let families ← withLocalDeclD `g address fun g => do (terms (← k g)).mapM fun e => mkLambdaFVars #[g] e
+  return (here, families)
+
+def innerStore (world : Expr) (t : Ty) : MetaM InnerStore := do
+  let (inst, storage, zeroinit) ← storageOf world t
+  let some (size, layout) := storedAs? storage | unsupportedElement ((DataTy.prim t).julia (← getEnv))
+  let tag ← normalForm world (mkConst ``JType) (mkApp3 (mkConst ``JuliaVector.element) world t.E inst)
+  let make (address : Expr) : MetaM Elements := do
+    let some e ← elementsOf? world size layout tag (some t.E) (leanType? world) (some (address, rawType? world))
+      | unsupportedElement ((DataTy.prim t).julia (← getEnv))
+    return e
+  let (elements, families) ← overAddresses make fun e => [e.coding, e.val]
+  return { inst, storage, zeroinit, elements, size, family := families[0]!, val := families[1]! }
+
+/-- The fields of a mutable struct among the objects of an argument: how each is stored, for the addresses `id`, and the list of their
+values as a function of the addresses. -/
+def innerFields (world : Expr) (t : Ty) (parts : List (Name × Ty)) : MetaM (List Part × Expr) := do
+  let tag ← normalForm world (mkConst ``JType) (← tagE world t.E)
+  let layouts ← normalForm world (mkApp (mkConst ``Result) (mkApp (mkConst ``List [0]) (mkConst ``JType))) (mkApp2 (mkConst ``fieldTypes) world tag)
+  let some (_, tags) := layouts.appArg!.listLit? | unsupportedElement t.E.constName!.toString
+  let make (address : Expr) : MetaM (List Part × Expr) := do
+    let ps ← (parts.zip tags).mapM fun ((_, part), tag) => do
+      -- A number in an object is stored as it is. Only its value matters here.
+      let some layout ← valueLayout tag part | unsupportedElement ((DataTy.prim part).julia (← getEnv))
+      let some p ← partOf? world tag layout none (leanType? world) (some (address, rawType? world))
+        | unsupportedElement ((DataTy.prim part).julia (← getEnv))
+      return p
+    let type := prodTy (ps.map (·.type))
+    let vals ← withLocalDeclD `e type fun e => do mkLambdaFVars #[e] (← mkListLit (mkConst ``Val) (Part.values ps e))
+    return (ps, vals)
+  let ((ps, _), families) ← overAddresses make fun (_, vals) => [vals]
+  return (ps, families[0]!)
+where
+  valueLayout (tag : Expr) (part : Ty) : MetaM (Option Expr) := do
+    if part matches .vector _ | .object .. | .string | .symbol _ then return some (mkConst ``Layout.ref)
+    let layout := mkApp (mkConst ``Result) (mkConst ``Layout)
+    let found ← normalForm world layout (mkApp3 (mkConst ``layoutOf) world (mkNatLit 64) tag)
+    return if found.isAppOf ``Result.ok then some found.appArg! else none
+
+mutual
+
+/-- The claim that `home` holds the objects of the element `e` of the type `t`: a function of `e`. -/
+partial def innerClaim (world lo home : Expr) (t : Ty) : MetaM Expr := do
+  let type := t.machine
+  match t with
+  | .vector b => do
+    let s ← innerStore world b
+    let good ← innerClaim world lo home b
+    withLocalDeclD `r type fun r => do
+      let identity := mkApp (mkConst ``id [1]) (mkConst ``Nat)
+      mkLambdaFVars #[r] (mkAppN (mkConst ``RawArray.Good) #[world, b.E, s.inst, b.element, mkApp s.family identity, s.elements.layout, s.storage, s.zeroinit,
+        good, lo, home, r])
+  | .object _ parts => do
+    let (_, vals) ← innerFields world t parts
+    let good ← fieldClaims world lo home (parts.map (·.2))
+    withLocalDeclD `r type fun r => do
+      let identity := mkApp (mkConst ``id [1]) (mkConst ``Nat)
+      mkLambdaFVars #[r] (mkAppN (mkConst ``RawObject.Good) #[← tagE world t.E, type.appArg!, mkApp vals identity, good, lo, home, r])
+  | .struct _ parts => if t.hasObjects then fieldClaims world lo home (parts.map (·.2)) else return .lam `e type (mkConst ``True) .default
+  | _ => return .lam `e type (mkConst ``True) .default
+
+/-- The claims about the fields `ts`, which the machine has as a tuple. -/
+partial def fieldClaims (world lo home : Expr) (ts : List Ty) : MetaM Expr := do
+  let claims ← ts.mapM (innerClaim world lo home)
+  withLocalDeclD `e (prodTy (ts.map (·.machine))) fun e => do
+    let all := (claims.zip (projections (ts.map (·.machine)) e)).map fun (c, x) => c.beta #[x]
+    mkLambdaFVars #[e] (match all.reverse with
+      | [] => mkConst ``True
+      | last :: rest => rest.foldl (fun all c => mkAnd c all) last)
+
+end
+
+/-- The relation between the element `x` of the type `t` and the values that stand for it. -/
+partial def innerRelation (world lo home : Expr) (t : Ty) (x : Expr) : MetaM Expr := do
+  let fields (name : Option Name) (parts : List (Name × Ty)) : MetaM Expr := do
+    let claims ← (parts.zip (Ty.parts name parts x)).mapM fun ((_, t), x) => innerRelation world lo home t x
+    mkListLit (← mkArrow (mkConst ``Val) (.sort 0)) claims
+  if !t.hasObjects then return ← representsE world home t.E x
+  match t with
+  | .vector b => do
+    let inst ← synthInstance (mkApp2 (mkConst ``JuliaVector) world b.E)
+    return mkAppN (mkConst ``ArrayIn) #[world, b.E, ← juliaTypeInst world b.E, inst, lo, home, x]
+  | .object name parts => return mkApp4 (mkConst ``ObjectIn) lo home (← tagE world t.E) (← fields (some name) parts)
+  | .struct name parts => return mkApp2 (mkConst ``StructOf) (← tagE world t.E) (← fields name parts)
+  | _ => throwError "no objects"
+
+/-- `∀ v, innerRelation x v → ∃ e, v = p.val e ∧ t.load e = x ∧ innerClaim e` -/
+partial def innerEncoded (world lo home : Expr) (t : Ty) (p : Part) (x : Expr) : MetaM Expr := do
+  let relation ← innerRelation world lo home t x
+  let good ← innerClaim world lo home t
+  let load ← overElement p.type fun e => return t.load e
+  let typed (h : Expr) : MetaM Expr := do
+    let claim ← withLocalDeclD `v (mkConst ``Val) fun v => do
+      let all ← overElement p.type fun e => return mkAnd (← mkEq v (p.val.beta #[e])) (mkAnd (← mkEq (mkApp load e) x) (good.beta #[e]))
+      mkForallFVars #[v] (← mkArrow (mkApp relation v) (mkApp2 (mkConst ``Exists [1]) p.type all))
+    return mkApp2 (mkConst ``id [0]) claim h
+  if !t.hasObjects then
+    return ← typed (mkAppN (mkConst ``encodedPlain) #[t.E, p.type, p.val, ← withLocalDeclD `x t.E fun y => do mkLambdaFVars #[y] (← representsE world home t.E y),
+      load, x, ← encodedProof world home t p x])
+  match t with
+  | .vector b => do
+    let s ← innerStore world b
+    let good ← innerClaim world lo home b
+    let identity := mkApp (mkConst ``id [1]) (mkConst ``Nat)
+    let hl ← withLocalDeclD `x b.E fun x => do mkLambdaFVars #[x] (← innerEncoded world lo home b s.elements.part x)
+    let h ← applyTo ``encodedArray [(`w, world), (`α, b.E), (`E, b.element), (`C, mkApp s.family identity), (`l, s.elements.layout), (`val, s.elements.val),
+      (`st, s.storage), (`z, s.zeroinit), (`good, good), (`lo, lo), (`home, home), (`S, s.elements.stores), (`load, b.loader?.getD (mkApp (mkConst ``id [1]) b.E)),
+      (`stored, storedProof s.storage s.size s.elements.layout), (`hl, hl), (`x, x)] (last := `x)
+    typed h
+  | .object name parts | .struct (some name) parts => fields (some name) parts typed load
+  | .struct none parts => fields none parts typed load
+  | _ => throwError "no objects"
+where
+  fields (name : Option Name) (parts : List (Name × Ty)) (typed : Expr → MetaM Expr) (load : Expr) : MetaM Expr := do
+    let isObject := t matches .object ..
+    let (ps, vals) ← if isObject then innerFields world t parts else do
+      let some ps := p.fields | throwError "expected the fields of an element"
+      let vals ← overElement p.type fun e => mkListLit (mkConst ``Val) (Part.values ps e)
+      pure (ps, vals)
+    let vals := if isObject then vals.beta #[mkApp (mkConst ``id [1]) (mkConst ``Nat)] else vals
+    let type := prodTy (ps.map (·.type))
+    let val := mkConst ``Val
+    let claimTy ← mkArrow val (.sort 0)
+    let xs := Ty.parts name parts x
+    let known ← (parts.zip (ps.zip xs)).mapM fun ((_, t), p, x) => do
+      let good ← innerClaim world lo home t
+      let R ← overElement p.type fun e => return mkAnd (← mkEq (t.load e) x) (good.beta #[e])
+      return (p, ← innerRelation world lo home t x, R, ← innerEncoded world lo home t p x)
+    let rec go : List (Part × Expr × Expr × Expr) → MetaM (Expr × Expr)
+      | [] => return (.lam `e (mkConst ``Unit) (mkConst ``True) .default, mkConst ``encodedFields_none)
+      | [(p, P, R, h)] => return (R, mkAppN (mkConst ``encodedFields_last) #[p.type, P, p.val, R, h])
+      | (p, P, R, h) :: rest => do
+        let (R', h') ← go rest
+        let ps := rest.map (·.1)
+        let type := prodTy (ps.map (·.type))
+        let vals ← overElement type fun e => mkListLit val (Part.values ps e)
+        let both ← overElement (mkApp2 (mkConst ``Prod [0,0]) p.type type) fun e =>
+          return mkAnd (R.beta #[mkApp3 (mkConst ``Prod.fst [0,0]) p.type type e]) (R'.beta #[mkApp3 (mkConst ``Prod.snd [0,0]) p.type type e])
+        return (both, mkAppN (mkConst ``encodedFields_next) #[p.type, type, P, ← mkListLit claimTy (rest.map (·.2.1)), p.val, vals, R, R', h, h'])
+    let (R, h) ← go known
+    let claims ← mkListLit claimTy (known.map (·.2.1))
+    let each (e h : Expr) : MetaM (List Expr) := do
+      let mut out := []
+      let mut h := h
+      for i in [0:known.length] do
+        if i + 1 == known.length then out := h :: out else
+          out := (← mkAppM ``And.left #[h]) :: out
+          h ← mkAppM ``And.right #[h]
+      let _ := e
+      return out.reverse
+    let loadFields ← overElement type fun e => return (Ty.struct name parts).load e
+    let hR ← overElement type fun e => withLocalDeclD `h (R.beta #[e]) fun h => do
+      let mut same ← mkEqRefl (Ty.constructor name parts)
+      for h in ← each e h do same ← mkCongr same (← mkAppM ``And.left #[h])
+      mkLambdaFVars #[h] (mkApp2 (mkConst ``id [0]) (← mkEq (mkApp loadFields e) x) same)
+    let good ← fieldClaims world lo home (parts.map (·.2))
+    let hG ← overElement type fun e => withLocalDeclD `h (R.beta #[e]) fun h => do
+      let hs ← (← each e h).mapM fun h => mkAppM ``And.right #[h]
+      let all ← match hs.reverse with
+        | [] => pure (mkConst ``True.intro)
+        | last :: rest => rest.foldlM (fun all h => mkAppM ``And.intro #[h, all]) last
+      mkLambdaFVars #[h] (mkApp2 (mkConst ``id [0]) (good.beta #[e]) all)
+    let tag ← tagE world t.E
+    let given := [(`α, t.E), (`E, type), (`t, tag), (`rs, claims), (`vals, vals), (`R, R), (`good, good), (`load, loadFields), (`x, x), (`lo, lo), (`home, home),
+      (`h, h), (`hx, hR), (`hg, hG)]
+    let _ := load
+    typed (← applyTo (if isObject then ``encodedObject else ``encodedInner) given (last := `hg))
 
 mutual
 
 /-- `DataTy.read` for a vector of the size `n` whose memory is known. Its first element is at the address `p`. -/
 partial def DataTy.readKnown (world heap : Expr) (facts : Facts) (t : Ty) (a n p : Expr) (mem : MemoryAt) : MetaM (Expr × Expr) := do
-  let some ⟨_, count⟩ ← getBitVecValue? n | throwError "it returns a vector of unknown size"
-  let some ⟨_, p⟩ ← getBitVecValue? p | throwError "it returns a vector at an unknown place"
-  let (some start, some size, some length) := (mem.a.nat? <|> mem.a.rawNatLit?, mem.size.nat? <|> mem.size.rawNatLit?, mem.length.nat? <|> mem.length.rawNatLit?)
+  let some ⟨_, count⟩ ← getBitVecValue? n | do
+    trace[julia.run] "vector size {n}, storage {mem.cells}, length {mem.length}"
+    throwError "it returns a vector of unknown size"
+  let (some first, some length) := ((mem.position? p).bind fun i => i.nat? <|> i.rawNatLit?, mem.length.nat? <|> mem.length.rawNatLit?)
     | throwError "it returns a vector at an unknown place"
-  let first := (p.toNat - memoryAddress start) / size
   let inst ← juliaTypeInst world t.E
   let vector ← synthInstance (mkApp2 (mkConst ``JuliaVector) world t.E)
   let element := mkApp3 (mkConst ``JuliaVector.element) world t.E vector
@@ -631,6 +890,15 @@ partial def DataTy.read (world heap : Expr) (facts : Facts) (ty : DataTy) (v : E
       let q ← inferType h
       return (mkAnd q p, mkApp4 (mkConst ``And.intro) q p h all)
     return (read.map (·.1), claims, proof.2)
+  -- Keep the shape proof out of the returned expression for an updated argument.
+  let rec updatedMatrix (t : Ty) (rows cols data : Expr) : Option Expr := do
+    if let (``Array.setAt, #[α, xs, k, y]) := data.getAppFnArgs then
+      return mkApp4 (mkConst ``JuliaMatrix.setLinear) α (← updatedMatrix t rows cols xs) k y
+    let (``JuliaMatrix.rows, #[E, m]) := rows.getAppFnArgs | none
+    guard (cols == mkApp2 (mkConst ``JuliaMatrix.cols) E m)
+    let original := mkApp2 (mkConst ``JuliaMatrix.data) E m
+    guard (data == (Ty.array t).load original)
+    return t.loader?.elim m fun load => mkApp4 (mkConst ``JuliaMatrix.map) E t.E load m
   -- A string or a symbol that is not known: `h` says that `v` is `t.load s`.
   let known (t : Ty) (s h : Expr) : MetaM (Expr × Expr) := do
     let (x, same) ← readVariable t facts s
@@ -665,28 +933,80 @@ partial def DataTy.read (world heap : Expr) (facts : Facts) (ty : DataTy) (v : E
     let some (_, vs) := v.appArg!.listLit? | throwError "it returns a struct of unknown size"
     let (xs, claims, h) ← readParts parts vs
     return (mkAppN (mkConst (name ++ `mk)) xs.toArray, mkApp4 (mkConst ``structOf) v.getAppArgs[0]! claims v.appArg! h)
-  | .vector t =>
+  | .memory t =>
     let a := v.appArg!
-    let some (n, p, mem) := vectorAt? heap a | throwError "it returns something else than a vector"
-    if !mem.cells.isAppOf ``Coding.fill && !mem.length.isAppOf ``count then return ← DataTy.readKnown world heap facts t a n p mem
-    let (``Coding.fill, #[_, _, c, first, xs]) := mem.cells.getAppFnArgs | throwError "it returns a vector whose elements are not known"
-    unless n.isAppOf ``sizeBits do
-      throwError "it returns a vector with elements that it never sets, such as `Vector\{Int}(undef, n)`, so they can be anything"
+    let some mem := memoryAt? heap a | throwError "it returns something other than a memory"
+    let st := mem.md.getArg! 0
+    let z := mem.md.getArg! 1
+    let n := if mem.length.isAppOf ``count then mem.length.appArg! else mem.length
+    let given := [(`w, world), (`heap, heap), (`a, a), (`st, st), (`z, z)]
+    if t matches .unit | .string | .symbol _ then
+      let (``Array.size, #[_, data]) := n.getAppFnArgs | throwError "the returned memory has no known contents"
+      let x := mkApp2 (mkConst ``JuliaMemory.mk) t.memoryElem data
+      if t matches .symbol _ then
+        let (``symbolData, #[_, raw]) := data.getAppFnArgs | throwError "the returned symbols are not known"
+        return (x, ← applyTo ``isSymbolMemory ((`raw, raw) :: given))
+      return (x, ← applyTo (if t matches .unit then ``isUnitMemory else ``isStringMemory) ((`x, x) :: given))
+    let some (_, _, c, _, xs) := fillParts? mem.cells | throwError "it returns a memory whose elements are not known"
+    let e ← vectorElements world t mem
+    let (x, hx) ← liftArray t facts xs
+    let hx ← if t.loader?.isSome then pure hx else mkEqTrans (← mkAppM ``Array.map_id #[xs]) hx
+    let goal ← mkEq n (mkApp2 (mkConst ``Array.size [0]) e.type xs)
+    let some hn ← arithmetic? (facts ++ (← standing)) goal (products := false) | do
+      trace[julia.run] "memory length {goal} from {← facts.mapM inferType}"
+      throwError "it returns a memory with elements it never sets"
+    if mem.indexed then
+      let some hb ← arithmetic? (facts ++ (← standing)) (mkNatLE (mkNatMul mem.size n) (mkNatLit (2 ^ 41))) (products := false)
+        | throwError "the returned memory may be too large"
+      let h ← applyTo ``PackedElement.isMemory (given ++ [(`α, t.E), (`x, x), (`xs, xs), (`c, c), (`n, n),
+        (`hx, hx), (`hn, hn), (`hb, hb), (`plain, ← fitCells world mem.size mem.layout c e facts)])
+      return (mkApp2 (mkConst ``JuliaMemory.mk) t.E x, h)
+    let h ← applyTo ``isMemory (given ++ [(`α, t.E), (`movable, ← movableInst world t.E), (`E, e.type), (`C, e.coding), (`l, e.layout),
+      (`val, e.val), (`x, x), (`xs, xs), (`c, c), (`n, n), (`S, e.stores), (`load, t.loader?.getD (mkApp (mkConst ``id [1]) t.E)),
+      (`hx, hx), (`hn, hn), (`plain, ← fitCells world mem.size mem.layout c e facts), (`stored, storedProof st mem.size mem.layout),
+      (`hr, ← overElement e.type (loadedProof world heap t e.part))])
+    return (mkApp2 (mkConst ``JuliaMemory.mk) t.E x, h)
+  | .vector t | .matrix t =>
+    let a := v.appArg!
+    let some (dims, p, mem) := arrayAt? heap a | throwError "it returns something other than an array"
+    if let [n] := dims then
+      if (fillParts? mem.cells).isNone && !mem.length.isAppOf ``count then return ← DataTy.readKnown world heap facts t a n p mem
+      unless n.isAppOf ``sizeBits do
+        throwError "it returns a vector with elements that it never sets, such as `Vector\{Int}(undef, n)`, so they can be anything"
+    let some (_, _, c, first, xs) := fillParts? mem.cells | throwError "it returns an array whose elements are not known"
     let e ← vectorElements world t mem
     let (x, hx) ← liftArray t facts xs
     let hx ← if t.loader?.isSome then pure hx else mkEqTrans (← mkAppM ``Array.map_id #[xs]) hx
     let prove (p : Expr) : MetaM Expr := do
-      let some h ← arithmetic? facts p (products := false) | throwError "it returns a vector that may not lie inside its memory"
+      let some h ← arithmetic? facts p (products := false) | do
+        trace[julia.run] "vector bound {p} from {← facts.mapM inferType}"
+        throwError "it returns a vector that may not lie inside its memory"
       return h
     let size (xs : Expr) := mkApp2 (mkConst ``Array.size [0]) e.type xs
-    let hn ← castEq n (mkApp2 (mkConst ``sizeBits) e.type xs)
-      (← mkCongrArg (mkApp (mkConst ``BitVec.ofNat) (mkNatLit 64)) (← prove (← mkEq (← mkAppM ``Array.size #[n.appArg!]) (size xs))))
-    let h ← applyTo ``isVector [(`w, world), (`α, t.E), (`E, e.type), (`C, e.coding), (`l, e.layout), (`val, e.val), (`heap, heap), (`x, x), (`xs, xs),
+    let bits := mkApp2 (mkConst ``sizeBits) e.type xs
+    let (shape, n, hn, result) ← match dims with
+      | [n] => do
+        let hn ← castEq n bits
+          (← mkCongrArg (mkApp (mkConst ``BitVec.ofNat) (mkNatLit 64)) (← prove (← mkEq (← mkAppM ``Array.size #[n.appArg!]) (size xs))))
+        pure (mkConst ``ArrayShape.vector, n, hn, x)
+      | [r, s] => do
+        unless r.isAppOf ``BitVec.ofNat && s.isAppOf ``BitVec.ofNat do throwError "the dimensions of a matrix are not known"
+        let (rows, cols) := (r.appArg!, s.appArg!)
+        let matrix ← match updatedMatrix t rows cols x with
+          | some m => pure m
+          | none => do
+            let len ← prove (← mkEq (← mkAppM ``Array.size #[x]) (mkNatMul rows cols))
+            pure (mkApp5 (mkConst ``JuliaMatrix.mk) t.E rows cols x len)
+        let shape := Expr.lam `n (mkApp (mkConst ``BitVec) (mkNatLit 64)) (mkApp2 (mkConst ``ArrayShape.matrix) rows cols) .default
+        pure (shape, bits, ← mkEqRefl bits, matrix)
+      | _ => throwError "it returns an array with {dims.length} dimensions"
+    let stored := if mem.indexed then [] else [(`hs, storedProof (mem.md.getArg! 0) mem.size mem.layout)]
+    let h ← applyTo (if mem.indexed then ``PackedElement.isVector else ``isArray) (stored ++ [(`shape, shape), (`w, world), (`α, t.E), (`E, e.type), (`C, e.coding), (`l, e.layout), (`val, e.val), (`heap, heap), (`x, x), (`xs, xs),
       (`a, a), (`m, mem.a), (`first, first), (`o, mem.o), (`md, mem.md), (`c, c), (`n, n), (`S, e.stores),
-      (`load, t.loader?.getD (mkApp (mkConst ``id [1]) t.E)), (`hx, hx), (`hn, hn), (`plain, ← fitCells world mem.size mem.layout c e facts), (`hs, storedProof (mem.md.getArg! 0) mem.size mem.layout),
-      (`hin, ← prove (mkNatLE (mkNatAdd first (size xs)) mem.length)), (`hwin, ← prove (mkNatLE (mkNatMul mem.size mem.length) (mkNatLit memoryWindow))),
-      (`hr, ← overElement e.type (loadedProof world heap t e.part))]
-    return (x, h)
+      (`load, t.loader?.getD (mkApp (mkConst ``id [1]) t.E)), (`hx, hx), (`hn, hn), (`plain, ← fitCells world mem.size mem.layout c e facts),
+      (`hin, ← prove (mkNatLE (mkNatAdd first (size xs)) mem.length)), (`hwin, ← prove (mkNatLE (mkNatMul mem.size mem.length) (mkNatLit (2 ^ 41)))),
+      (`hr, ← overElement e.type (loadedProof world heap t e.part))])
+    return (result, h)
   | .struct name true parts =>
     let some (tag, vs) ← storedObject? heap v.appArg! | throwError "it returns an object with a field that is not set"
     let (xs, claims, h) ← readParts parts vs
@@ -696,6 +1016,9 @@ partial def DataTy.read (world heap : Expr) (facts : Facts) (ty : DataTy) (v : E
       mkAppN (mkConst ``objectOf) #[heap, v.appArg!, tag, claims, vals, ← mkEqRefl found, h])
   | .cases _ alternatives =>
     if let (_, .enumerator _ width _) :: _ := alternatives then
+      if let (``enumBits, #[_, _, x]) := v.appArg!.getAppFnArgs then
+        let (y, h) ← liftParts facts x
+        return (y, ← mkCongrArg v.appFn! (← mkCongrArg v.appArg!.appFn! h))
       let some k := (← kw (mkApp2 (mkConst ``BitVec.toNat) (mkNatLit width) v.appArg!)).rawNatLit?
         | throwError "it returns a value of `{ty.julia (← getEnv)}` that it computes as a number, which has no readable form yet"
       let some (c, _) := alternatives.find? fun | (_, .enumerator _ _ n) => (n % 2 ^ width).toNat == k | _ => false
@@ -734,11 +1057,70 @@ structure Input where
   cover : Option Name
   /-- For a vector: the machine's elements, variables that the readable function never sees, and what is known about them. -/
   hidden : Array Expr := #[]
+  /-- For a vector whose elements have objects. Then `hidden` starts with the memory that holds these. -/
+  inner : Option InnerStart := none
   deriving Inhabited
+
+/-- A memory is one allocation. Only the encoding of the elements and any padding are hidden. -/
+def withMemoryInput {α : Type} [Inhabited α] (world : Expr) (name : Name) (t : Ty) (param : Expr) (next : Input → MetaM α) : MetaM α := do
+  let (_, st, z) ← storageOf world t
+  let inst ← synthInstance (mkApp2 (mkConst ``MemoryElement) world t.memoryElem)
+  let make (n c : Expr) := mkAppN (mkConst ``withMemory) #[world, t.memoryElem, inst, st, z, n, c]
+  let data := mkApp2 (mkConst ``JuliaMemory.data) t.memoryElem param
+  let n := mkApp2 (mkConst ``Array.size [0]) t.memoryElem data
+  if t matches .symbol _ then
+    let sym := mkApp (mkConst ``SomeSymbol) world
+    let rawTy := mkApp (mkConst ``Array [0]) (mkApp (mkConst ``Option [0]) sym)
+    return ← withLocalDeclD name rawTy fun raw => do
+      let data := mkApp2 (mkConst ``symbolData) world raw
+      let decoded := mkApp2 (mkConst ``JuliaMemory.mk) t.memoryElem data
+      let n := mkApp2 (mkConst ``Array.size [0]) t.memoryElem data
+      let slots ← mkAppM ``Array.map #[mkApp (mkConst ``symbolSlot) world, raw]
+      let cells ← mkAppM ``refCells #[mkApp (mkConst ``symbolRef) world, slots]
+      withLocalDeclD holdsFor (mkNatLE (mkNatMul (mkNatLit 8) n) (mkNatLit (2 ^ 41))) fun h =>
+        next { param, raw, decoded, value := make n cells, cover := some ``allPlacedSymbolMemory, hidden := #[h] }
+  if t matches .unit | .string then
+    let (c, bound) ← if t matches .unit then
+      pure (mkConst ``emptyMemoryCells, mkNatLE n (mkNatLit (2 ^ 63 - 2)))
+    else do
+      let slots ← mkAppM ``Array.map #[mkConst ``stringSlot, data]
+      pure (← mkAppM ``refCells #[mkConst ``stringRef, slots], mkNatLE (mkNatMul (mkNatLit 8) n) (mkNatLit (2 ^ 41)))
+    return ← withLocalDeclD holdsFor bound fun h =>
+      next { param, raw := param, decoded := param, value := make n c, cover := none, hidden := #[h] }
+  let store ← elementStore world t
+  let e := store.elements
+  let go (raw decoded xs length : Expr) := withLocalDeclD `others (mkConst ``Cells) fun c => do
+    let bytes := mkNatMul store.size length
+    let packed := st.isAppOf ``ElementStorage.union
+    let claims := #[mkNatLE bytes (mkNatLit (2 ^ 41)), mkApp3 (mkConst ``Cells.Fit) store.size store.layout c]
+    let claims := if packed then claims else claims.push (mkApp (mkConst ``Cells.Fixed) c)
+    withLocalDeclsDND (claims.map (holdsFor, ·)) fun hs => do
+      let cells := if packed then
+          mkAppN (mkConst ``Packing.fill) #[e.type, e.coding, mkApp (mkConst ``count) length, c, mkNatLit 0, xs]
+        else mkAppN (mkConst ``Coding.fill) #[e.type, e.coding, c, mkNatLit 0, xs]
+      next { param, raw, value := make length cells, decoded, cover := if t.encoded then some ``allPlacedMemory else none, hidden := #[c] ++ hs }
+  if !t.encoded then return ← go param param ((Ty.array t).stored data) n
+  withLocalDeclD name (Ty.array t).machine fun raw => do
+    let xs := (Ty.array t).load raw
+    go raw (mkApp2 (mkConst ``JuliaMemory.mk) t.E xs) raw (mkApp2 (mkConst ``Array.size [0]) t.E xs)
 
 def readableInputs (inputs : Array Input) (e : Expr) : Expr :=
   inputs.foldl (init := e) fun e i =>
-    if i.cover.isNone then e else e.replace fun a => if a == i.decoded then some i.param else none
+    if i.cover.isNone then e else e.replace fun a => do
+      if a == i.decoded then return i.param
+      if let (``JuliaMatrix.map, #[E, α, load, m]) := i.decoded.getAppFnArgs then
+        let data := mkApp2 (mkConst ``JuliaMatrix.data) E m
+        if a == mapE E α load data then
+          return mkApp2 (mkConst ``JuliaMatrix.data) α i.param
+        for field in [``JuliaMatrix.rows, ``JuliaMatrix.cols] do
+          if a == mkApp2 (mkConst field) E m then return mkApp2 (mkConst field) α i.param
+      let (``JuliaMemory.mk, #[α, data]) := i.decoded.getAppFnArgs | none
+      let visible := mkApp2 (mkConst ``JuliaMemory.data) α i.param
+      if a == data then return visible
+      let (``SomeSymbol.name, #[_, sym]) := a.getAppFnArgs | none
+      let (``symbolAt, #[_, raw, index, _]) := sym.getAppFnArgs | none
+      guard (raw == i.raw)
+      return mkApp2 (mkConst ``symbolName) visible index
 
 /-- No objects. -/
 def emptyHeap : Expr := mkApp2 (mkConst ``List.toArray [0]) (mkConst ``HeapObject) (mkApp (mkConst ``List.nil [0]) (mkConst ``HeapObject))
@@ -797,11 +1179,11 @@ partial def DataTy.cover (world : Expr) (inputs : Array Input) (n : Nat) (t : Da
   | _, _ => constant
 
 /-- `cover` for an argument that can have objects, where the memory `heap` has those of the arguments before it. `prove` proves
-the claim for each way to put its vectors on the shared memory, where the bits of its first argument are known. `P` is a claim
+the claim where the bits of its first argument are known. `P` is a claim
 about the machine's value and the memory with the objects of this argument. The result proves
 `∀ v after, JuliaType.placed x heap v after → P v after`. -/
 partial def DataTy.coverPlaced (world : Expr) (inputs earlier : Array Input) (t : DataTy) (k : Given) (heap : Expr)
-    (P : Expr → Expr → MetaM Expr) (prove : Array Input → Given → Expr → Expr → MetaM Expr) : MetaM Expr := do
+    (P : Expr → Expr → MetaM Expr) (prove : Array Input → Expr → Expr → MetaM Expr) : MetaM Expr := do
   let val := mkConst ``Val
   let memory := mkConst ``Heap
   let before := whileBits earlier earlier.size
@@ -817,15 +1199,15 @@ partial def DataTy.coverPlaced (world : Expr) (inputs earlier : Array Input) (t 
       let some p := places[given.length]? | let (v, after) ← whole tag given heap; P v after
       withLocalDeclD `v val fun v => withLocalDeclD `after memory fun after => do
         mkForallFVars #[v, after] (← mkArrow (mkApp3 p heap v after) (← claim (given ++ [v]) after))
-    let rec go (earlier : Array Input) (chosen : List Given) (given : List Expr) (heap : Expr) : List (DataTy × Given) → MetaM Expr
+    let rec go (earlier : Array Input) (given : List Expr) (heap : Expr) : List (DataTy × Given) → MetaM Expr
       | [] => do
         let (v, after) ← whole tag given heap
-        prove earlier (.parts chosen) v after
+        prove earlier v after
       | (t, k) :: rest =>
-        t.coverPlaced world inputs earlier k heap (fun v after => claim (given ++ [v]) after) fun earlier k v after =>
-          go earlier (chosen ++ [k]) (given ++ [v]) after rest
+        t.coverPlaced world inputs earlier k heap (fun v after => claim (given ++ [v]) after) fun earlier v after =>
+          go earlier (given ++ [v]) after rest
     let ps ← mkListLit (mkConst ``Placing) (places.map before)
-    return mkAppN (mkConst lemma_) #[tag, ps, heap, predicate, ← go earlier [] [] heap (parts.zip ks)]
+    return mkAppN (mkConst lemma_) #[tag, ps, heap, predicate, ← go earlier [] heap (parts.zip ks)]
   match t, k with
   | .tuple parts, .parts ks | .struct _ false parts, .parts ks =>
     fields ``allPlacedStruct parts ks fun tag vs after => return (mkApp2 (mkConst ``Val.struct_) tag (← mkListLit val vs), after)
@@ -833,41 +1215,72 @@ partial def DataTy.coverPlaced (world : Expr) (inputs earlier : Array Input) (t 
     fields ``allPlacedObject parts ks fun tag vs heap => do placeObject heap tag (← mkListLit val vs)
   | .cases _ alternatives, .alternative i k =>
     let some (_, t) := alternatives[i]? | throwError "no such constructor"
-    t.coverPlaced world inputs earlier k heap P fun earlier k => prove earlier (.alternative i k)
-  | .vector t, .number x =>
-    let some i := inputs.find? (·.param == x) | throwError "unknown vector {x}"
+    t.coverPlaced world inputs earlier k heap P prove
+  | .string, .number x =>
+    let some i := inputs.find? (·.param == x) | throwError "unknown string {x}"
     let motive ← withLocalDeclD `v val fun v => withLocalDeclD `after memory fun after => do
       mkLambdaFVars #[i.param, v, after] (before (← P v after))
-    let (v, after) ← (DataTy.vector t).start world inputs k heap
-    let h ← prove (earlier.push i) k v after
+    let h ← prove (earlier.push i) i.value heap
+    return mkApp5 (mkConst ``allPlacedString) world heap motive (← mkLambdaFVars (#[i.raw] ++ i.hidden) h) x
+  | .vector t, .number x | .matrix t, .number x | .memory t, .number x =>
+    let some i := inputs.find? (·.param == x) | throwError "unknown array {x}"
+    let motive ← withLocalDeclD `v val fun v => withLocalDeclD `after memory fun after => do
+      mkLambdaFVars #[i.param, v, after] (before (← P v after))
+    let memory := i.value.isAppOf ``withMemory
+    let matrix := i.value.isAppOf ``withArray
+    let (v, after) ← (if memory then DataTy.memory t else if matrix then DataTy.matrix t else DataTy.vector t).start world inputs k heap
+    let h ← prove (earlier.push i) v after
+    if i.inner.isSome then
+      let proof ← mkLambdaFVars (#[i.hidden[0]!, i.raw] ++ i.hidden.extract 1 i.hidden.size) h
+      let s ← innerStore world t
+      let e := s.elements
+      let inner ← mkAppOptM ``JuliaVector.inner #[some world, some t.E, none]
+      let some_ ← whnf inner
+      let addressed (k : Expr → Expr → MetaM Expr) := withLocalDeclsDND #[(`lo, mkConst ``Nat), (`home, mkConst ``Heap)] fun xs => do
+        mkLambdaFVars xs (← k xs[0]! xs[1]!)
+      let good ← addressed fun lo home => innerClaim world lo home t
+      let hl ← addressed fun lo home => withLocalDeclD `x t.E fun x => do mkLambdaFVars #[x] (← innerEncoded world lo home t e.part x)
+      let coverage ← applyTo ``allPlacedInner [(`w, world), (`α, t.E), (`E, e.type), (`C, mkApp s.family (mkApp (mkConst ``id [1]) (mkConst ``Nat))), (`l, e.layout), (`val, e.val),
+        (`st, s.storage), (`z, s.zeroinit), (`rel, some_.appArg!), (`inner, ← mkEqRefl inner), (`good, good), (`S, e.stores), (`load, t.loader?.getD (mkApp (mkConst ``id [1]) t.E)),
+        (`stored, storedProof s.storage s.size e.layout), (`hl, hl), (`before, heap), (`P, motive), (`h, proof)] (last := `h)
+      return mkApp coverage x
+    let proof ← mkLambdaFVars (#[i.raw] ++ i.hidden) h
+    if memory && (t matches .unit | .string | .symbol _) then
+      let (_, st, z) ← storageOf world t
+      let cover := match t with | .unit => ``allPlacedUnitMemory | .symbol _ => ``allPlacedSymbolMemory | _ => ``allPlacedStringMemory
+      let theorem_ ← applyTo cover
+        [(`w, world), (`st, st), (`z, z), (`before, heap), (`P, motive), (`h, proof)] (last := `h)
+      return mkApp theorem_ x
     let store ← elementStore world t
+    if store.storage.isAppOf ``ElementStorage.union then
+      let coverage ← applyTo (if memory then ``PackedElement.allMemories else ``PackedElement.allVectors)
+        [(`w, world), (`α, t.E), (`before, heap), (`P, motive), (`h, proof)] (last := `h)
+      return mkApp coverage x
     let e := store.elements
     let encoded ← withLocalDeclsDND #[(`heap, mkConst ``Heap), (`x, t.E)] fun xs => do mkLambdaFVars xs (← encodedProof world xs[0]! t e.part xs[1]!)
-    let given := [(`w, world), (`α, t.E), (`E, e.type), (`C, e.coding), (`l, e.layout), (`val, e.val), (`z, store.zeroinit), (`S, e.stores),
+    let given := [(`plain, ← mkEqRefl (← mkAppOptM ``JuliaVector.inner #[some world, some t.E, none])), (`w, world), (`α, t.E), (`E, e.type), (`C, e.coding), (`l, e.layout), (`val, e.val), (`z, store.zeroinit), (`S, e.stores),
       (`st, store.storage), (`stored, storedProof store.storage store.size store.layout),
       (`load, t.loader?.getD (mkApp (mkConst ``id [1]) t.E)), (`hl, encoded),
-      (`before, heap), (`P, motive), (`h, ← mkLambdaFVars (#[i.raw] ++ i.hidden) h)]
+      (`before, heap), (`P, motive), (`h, proof)]
+    if matrix then
+      let cover := if t.loader?.isSome then ``allPlacedMatrix else ``allPlacedMatrix_same
+      return mkApp (← applyTo cover given (last := `h)) x
+    let given ← if memory then pure ((`movable, ← movableInst world t.E) :: given) else pure given
     let theorem_ ← match t, t.loader?, t.storer? with
-      | .bool, _, _ => applyTo ``allPlacedVector_same given (last := `h)
+      | .bool, _, _ | .enumeration _, _, _ => applyTo (if memory then ``allPlacedMemory_same else ``allPlacedVector_same) given (last := `h)
       | _, some load, some store => do
         let same ← overElement t.element fun e => do castEq (mkApp store (mkApp load e)) e (← mkEqRefl e)
-        applyTo ``allPlacedVector_stored (given ++ [(`store, store), (`hstore, same)]) (last := `h)
-      | _, _, _ => applyTo ``allPlacedVector given (last := `h)
-    -- The claims about the later arguments mention this one.
-    let (v, after) ← (DataTy.vector t).start world inputs .shared heap
-    let shared := (← prove earlier .shared v after).replaceFVar i.param ((DataTy.vector t).term .shared)
-    let (m, between) ← sharedMemory world t heap
-    let found := mkApp4 (mkConst ``emptyMemoryOf) world t.E store.inst heap
-    let given := [(`w, world), (`α, t.E), (`before, heap), (`P, motive), (`own, theorem_), (`m, m), (`between, between),
-      (`hm, ← mkEqRefl found), (`shared, shared)]
-    return mkApp (← applyTo ``allPlacedEither given (last := `shared)) x
+        applyTo (if memory then ``allPlacedMemory_stored else ``allPlacedVector_stored) (given ++ [(`store, store), (`hstore, same)]) (last := `h)
+      | _, _, _ => applyTo (if memory then ``allPlacedMemory else ``allPlacedVector) given (last := `h)
+    return mkApp theorem_ x
   | _, _ =>
     let known := earlier ++ inputs.filter (k.numbers.contains ·.param)
     let (v, _) ← t.start world inputs k heap
+    let h ← DataTy.cover world known earlier.size t k (P · heap) (← prove known v heap)
     let r ← match t with
       | .enumerator .. => withLocalDeclD `v val fun v' => do mkLambdaFVars #[v'] (← mkEq v' v)
       | _ => pure (before (← representsE world heap t.E (t.term k)))
-    return mkApp4 (mkConst ``allPlacedValue) heap r predicate (← DataTy.cover world known earlier.size t k (P · heap) (← prove known k v heap))
+    return mkApp4 (mkConst ``allPlacedValue) heap r predicate h
 
 /-- Take `x : t` apart into its numbers, with a `match` where `t` has several constructors, and go on with `next`,
 which returns a value of the type `R`. -/
@@ -876,7 +1289,7 @@ partial def DataTy.takeApart (R : Expr) (t : DataTy) (x : Expr) (next : Given �
     | [], done, next => next done.reverse
     | (t, x) :: rest, done, next => t.takeApart R x fun k => fields rest (k :: done) next
   match t with
-  | .prim _ | .vector _ | .string | .symbol => next (.number x)
+  | .prim _ | .vector _ | .matrix _ | .memory _ | .string | .symbol => next (.number x)
   | .bits name _ => next (.number (mkApp (mkConst (name ++ (getStructureFields (← getEnv) name)[0]!)) x))
   | .nothing | .typeValue _ | .enumerator .. => next .constant
   | .tuple parts =>
@@ -916,7 +1329,7 @@ partial def DataTy.forAll (t : DataTy) (name : Name) (G : Expr → MetaM Expr) (
         | (t, n) :: rest, xs => withLocalDeclD n t.E fun x => do mkForallFVars #[x] (← claim rest (x :: xs))
       t.forAll n (fun x => claim rest (x :: xs)) fun k => fields whole rest (k :: ks) (t.term k :: xs) prove
   match t with
-  | .prim _ | .vector _ | .string | .symbol => withLocalDeclD name t.E fun x => do mkLambdaFVars #[x] (← prove (.number x))
+  | .prim _ | .vector _ | .matrix _ | .memory _ | .string | .symbol => withLocalDeclD name t.E fun x => do mkLambdaFVars #[x] (← prove (.number x))
   | .bits s p =>
     let h ← withLocalDeclD name p.E fun x => do mkLambdaFVars #[x] (← prove (.number x))
     withLocalDeclD name t.E fun x => do

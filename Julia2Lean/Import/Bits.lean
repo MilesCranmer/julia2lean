@@ -158,6 +158,34 @@ theorem bswap64 (x : BitVec 64) : BitVec.ofInt 64 (Int.ofNat (reverseBytes 8 x.t
     toNat_byte x 2, toNat_byte x 3, toNat_byte x 4, toNat_byte x 5, toNat_byte x 6, toNat_byte x 7]
   omega
 
+/-! Products of two 64-bit numbers with all their 128 bits. -/
+
+def mulHigh (x y : BitVec 64) : BitVec 64 := ((x.setWidth 128 * y.setWidth 128) >>> 64).setWidth 64
+
+theorem mulHigh_eq {a b : BitVec 128} {x y : BitVec 64} (ha : a = x.setWidth 128) (hb : b = y.setWidth 128) :
+    ((a * b) >>> 64).setWidth 64 = mulHigh x y := by rw [ha, hb]; rfl
+theorem mulLow_eq {a b : BitVec 128} {x y : BitVec 64} (ha : a = x.setWidth 128) (hb : b = y.setWidth 128) :
+    (a * b).setWidth 64 = x * y := by
+  rw [ha, hb]
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_setWidth, BitVec.toNat_mul]
+  have := Nat.mul_le_mul (Nat.le_of_lt x.isLt) (Nat.le_of_lt y.isLt)
+  rw [Nat.mod_eq_of_lt (a := x.toNat) (Nat.lt_trans x.isLt (by decide)), Nat.mod_eq_of_lt (a := y.toNat) (Nat.lt_trans y.isLt (by decide)),
+    Nat.mod_mod_of_dvd _ (by decide)]
+
+theorem narrow_wider {n : Nat} (x : BitVec n) (h : n ≤ 64) : x.setWidth 128 = (x.setWidth 64).setWidth 128 := by
+  apply BitVec.eq_of_toNat_eq
+  have := Nat.pow_le_pow_right (n := 2) (by decide) h
+  have := x.isLt
+  simp only [BitVec.toNat_setWidth]
+  omega
+theorem narrow_xor {a b : BitVec 128} {x y : BitVec 64} (ha : a = x.setWidth 128) (hb : b = y.setWidth 128) :
+    a ^^^ b = (x ^^^ y).setWidth 128 := by rw [ha, hb, BitVec.setWidth_xor]
+theorem narrow_or {a b : BitVec 128} {x y : BitVec 64} (ha : a = x.setWidth 128) (hb : b = y.setWidth 128) :
+    a ||| b = (x ||| y).setWidth 128 := by rw [ha, hb, BitVec.setWidth_or]
+theorem narrow_and {a b : BitVec 128} {x y : BitVec 64} (ha : a = x.setWidth 128) (hb : b = y.setWidth 128) :
+    a &&& b = (x &&& y).setWidth 128 := by rw [ha, hb, BitVec.setWidth_and]
+
 end J2L.Import
 
 open J2L.Import in
@@ -199,4 +227,9 @@ byte_swap UInt32 swap32
 byte_swap Int64 swap64
 byte_swap UInt64 swap64
 
-attribute [bv_normalize] swap16 swap32 swap64
+/-- The upper 64 of the 128 bits of `x * y`. -/
+def UInt64.mulHigh (x y : UInt64) : UInt64 := .ofBitVec (J2L.Import.mulHigh x.toBitVec y.toBitVec)
+@[int_toBitVec] theorem UInt64.toBitVec_mulHigh (x y : UInt64) :
+    (x.mulHigh y).toBitVec = J2L.Import.mulHigh x.toBitVec y.toBitVec := rfl
+
+attribute [bv_normalize] swap16 swap32 swap64 J2L.Import.mulHigh

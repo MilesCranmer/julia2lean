@@ -80,6 +80,19 @@ inductive Control where
   | unwinding (exception : Val)
   | finished (outcome : Outcome)
 
+/-- How many results so far were ones that Julia leaves open: the numbers of the next choices. -/
+structure ChoiceCount where
+  /-- Calls of `muladd` and `memcmp`. -/
+  calls : Nat := 0
+  /-- Floating-point operations that can return a NaN (`Builtin.choosesNaN`), whatever they returned. -/
+  nans : Nat := 0
+  deriving Inhabited
+
+/-- The count after a call of the builtin `op`. -/
+def ChoiceCount.next (n : ChoiceCount) (op : Builtin) : ChoiceCount :=
+  { calls := if op == .muladd_float then n.calls + 1 else n.calls
+    nans := if op.choosesNaN then n.nans + 1 else n.nans }
+
 structure State where
   world : World
   config : Config
@@ -88,8 +101,7 @@ structure State where
   exceptions : List Val := []
   scope : Val
   control : Control
-  /-- How many `muladd`s ran so far (`Config.fusedMuladd`). -/
-  muladds : Nat := 0
+  choiceCount : ChoiceCount := {}
   /-- The id the next TypeVar the run creates gets (`World.nextTVar` at the start). -/
   nextTVar : Nat
   /-- The binding objects this run created (`cFunction`): global id and heap address. -/
@@ -357,10 +369,14 @@ def evalRhs (s : State) (fr : Frame) : Rhs → Result BuiltinAction
   | .boundscheck _ => .ok (.value (boolVal s.world (!s.config.elideBounds)) s.heap)
   | .gcPreserveBegin _ | .gcPreserveEnd _ => .ok (.value (nothingVal s.world) s.heap)
   | .foreigncall name _ ret as => do
-    let (v,h,b) ← cFunctionWithIdSet s.world s.heap s.bindings s.config name (foreignReturnType s.world fr ret) (← as.mapM (evalArg s.world fr))
-    pure (.foreign v h b)
+    let args ← as.mapM (evalArg s.world fr)
+    if s.config.localOnly && !(freeType ret).isEmpty && containObjects fr.staticParams.toList then
+      return ← .gap objectParameterGap
+    let (v,h,b) ← cFunctionWithIdSet s.world s.heap s.bindings s.config name (foreignReturnType s.world fr ret) args
+    pure (.foreign (foreignResult s.config.memcmpSizes s.choiceCount.calls name v) h b)
   | .copyast a => do
     let arg ← evalArg s.world fr a
+    if LocalOp.copyast.unsupported && s.config.localOnly then return ← .gap "nonlocal copyast"
     if containsAddress arg then return ← .gap addressChoiceGap
     let (v,h) ← copyAst s.world s.config (s.heap.size + 1) s.heap arg
     pure (.value v h)
@@ -401,7 +417,8 @@ def stepWorldCall (s : State) (world f : Val) (args : List Val) : State :=
 
 def stepModify (s : State) (op : Builtin) (args : List Val) : State :=
   let plan : Result ModifyPlan :=
-    if containAddresses args then .gap addressChoiceGap
+    if (LocalOp.builtin op).unsupported && s.config.localOnly then .gap ("nonlocal builtin: " ++ op.name)
+    else if containAddresses args then .gap addressChoiceGap
     else match op, args with
       | .«modifyfield!», [v, k, f, x] => prepModifyField s.world s.heap s.bindings s.config v k f x
       | .«modifyfield!», [v, k, f, x, o] => prepModifyField s.world s.heap s.bindings s.config v k f x (some o)
@@ -418,7 +435,8 @@ def stepModify (s : State) (op : Builtin) (args : List Val) : State :=
 
 def stepGlobal (s : State) (op : Builtin) (args : List Val) : State :=
   let res : Result (BuiltinAction × List (Nat × Nat)) :=
-    if containAddresses args then .gap addressChoiceGap
+    if (LocalOp.builtin op).unsupported && s.config.localOnly then .gap ("nonlocal builtin: " ++ op.name)
+    else if containAddresses args then .gap addressChoiceGap
     else match op, args with
       | .«setglobal!», [m, k, x] => do pure (← setGlobal s.world s.heap s.bindings s.config m k x, s.bindings)
       | .«setglobal!», [m, k, x, o] => do pure (← setGlobal s.world s.heap s.bindings s.config m k x (some o), s.bindings)
@@ -435,6 +453,12 @@ def stepGlobal (s : State) (op : Builtin) (args : List Val) : State :=
   | .ok (a, b) => completeAction { s with bindings := b } a
   | r => s.failure r
 
+/-- Only the foreign call to `memcmp` consumes a choice in `evalRhs`. -/
+def Rhs.nextChoice (rhs : Rhs) (n : ChoiceCount) : ChoiceCount :=
+  match rhs with
+  | .foreigncall name .. => if name == "memcmp" then { n with calls := n.calls + 1 } else n
+  | _ => n
+
 /-- src/interpreter.c:eval_body. Enter saves the exception-stack height; leave
 restores handlers without erasing the exception stack, and pop_exception erases it. -/
 def stepStatement (s : State) (fr : Frame) (rest : List Frame) (stmt : Stmt) : State :=
@@ -443,7 +467,7 @@ def stepStatement (s : State) (fr : Frame) (rest : List Frame) (stmt : Stmt) : S
   let evaluate := fun slot rhs =>
     let fr := { fr with resultSlot := slot }
     let s := { s with frames := fr::rest }
-    s.complete (evalRhs s fr rhs)
+    { s with choiceCount := rhs.nextChoice s.choiceCount }.complete (evalRhs s fr rhs)
   match stmt with
   | .eval rhs => evaluate none rhs
   | .assign i rhs => evaluate (some i) rhs
@@ -565,9 +589,10 @@ def step (s : State) : State :=
   | .call (.builtin .«replaceglobal!») args => stepGlobal s .«replaceglobal!» args
   | .call (.builtin .«setglobalonce!») args => stepGlobal s .«setglobalonce!» args
   | .call (.builtin op) args =>
-    let fuse := if op == .muladd_float then s.config.fusedMuladd.map (· s.muladds s.site) else none
-    let s := if op == .muladd_float then { s with muladds := s.muladds + 1 } else s
-    match builtin s.world s.heap s.config op args fuse s.bindings with
+    let fuse := if op == .muladd_float then s.config.fusedMuladd.map (· s.choiceCount.calls s.site) else none
+    let cfg := s.config.forCall op s.choiceCount.nans
+    let s := { s with choiceCount := s.choiceCount.next op }
+    match builtin s.world s.heap cfg op args fuse s.bindings with
     | .ok a => completeAction s a
     | r => s.failure r
   | .call f args =>
@@ -623,7 +648,7 @@ its bytes, read with `cfg`'s choices. -/
 def outcomeAgrees (w : World) (outcome : Outcome) (expected : JuliaResult) (heap : Heap := #[])
     (cfg : Config := Config.forWorld w) : Bool :=
   match outcome,expected with
-  | .returned v,.returned u => egal (canonicalVal w heap cfg v) u
+  | .returned v,.returned u => (canonicalVal w heap cfg v).any (egal · u)
   | .threw e,.threwType t => match typeOf w heap e with
     | .ok s => typeEgal [] s t
     | _ => false
@@ -652,7 +677,7 @@ holds are ignored: Julia's result is one the runtime gives under some
 def outcomeAgreesUpToNaN (w : World) (outcome : Outcome) (expected : JuliaResult) (heap : Heap := #[])
     (cfg : Config := Config.forWorld w) : Bool :=
   match outcome,expected with
-  | .returned v,.returned u => egal (nanBlind w (canonicalVal w heap cfg v)) (nanBlind w u)
+  | .returned v,.returned u => (canonicalVal w heap cfg v).any fun x => egal (nanBlind w x) (nanBlind w u)
   | _,_ => false
 
 def agrees (w : World) (fuel : Nat) (c : CallCase) : Bool :=

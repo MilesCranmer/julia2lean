@@ -31,7 +31,7 @@ mutual
   def substVal (env : TypeEnv) (v : Val) : Val :=
     match v with
     | .bits t n b => .bits (substType env t) n b
-    | .address t p => .address (substType env t) p
+    | .pointer t p x => .pointer (substType env t) p x
     | .struct_ t fs => .struct_ (substType env t) (substVals env fs)
     | .type_ t => .type_ (substType env t)
     | .tvar v => .tvar (substVar env v)
@@ -65,7 +65,7 @@ def parameterEnv (vs : List TVar) (ps : List TParam) : TypeEnv :=
 
 /-- src/jltypes.c:jl_typeof. Type objects have the runtime meta-type, not Type{T}. -/
 def typeOf (w : World) (heap : Heap) : Val → Result JType
-  | .bits t .. | .struct_ t .. | .address t _ => .ok t
+  | .bits t .. | .struct_ t .. | .pointer t .. => .ok t
   | .obj a => match heap[a]? with | some o => .ok o.ty | none => .gap "invalid heap address"
   | .type_ (.dt ..) => .ok (.dt w.wk.dataType [])
   | .type_ (.unionAll ..) => .ok (.dt w.wk.unionAll [])
@@ -879,9 +879,38 @@ where
 def relationGap (w : World) (s : String) (a b : JType) : Result α :=
   if s.endsWith "depth exhausted" then .gap s!"{s}: {typeLabel w 5 a} <: {typeLabel w 5 b}" else .gap s
 
+mutual
+  /-- src/builtins.c:jl_valid_type_param and is_nestable_type_param. Julia
+  admits isbits values, symbols and certain tuples, but no mutable object.
+  A pointer into a heap allocation needs its numeric address before it can
+  be interned in a type. -/
+  def containsObject (v : Val) : Bool :=
+    match v with
+    | .obj _ | .pointer _ (.object _) _ => true
+    | .struct_ _ vs | .svec vs => containObjects vs
+    | _ => false
+  termination_by structural v
+
+  def containObjects (vs : List Val) : Bool :=
+    match vs with
+    | [] => false
+    | v :: vs => containsObject v || containObjects vs
+  termination_by structural vs
+end
+
+def objectParameterGap := "a type parameter refers to a heap object"
+
+/-- src/subtype.c:subtype_unionall returns the bound itself. A parameter
+recovered from a type, even as a field of a type error, cannot refer to
+an object in the current heap. -/
+def checkedParameter (r : Result Val) : Result Val :=
+  match r with
+  | .ok x | .thrown x => if containsObject x then .gap objectParameterGap else r
+  | _ => r
+
 /-- src/subtype.c:subtype_unionall, "fill variable values into `envout`": the value that a match gives the static
 parameter `v`. It is `v` itself, which Julia reports as undefined, unless `v` is fixed or its least value is concrete. -/
-def staticParameter (w : World) (env : MatchEnv) (v : TVar) : Result Val := do
+def staticParameter (w : World) (env : MatchEnv) (v : TVar) : Result Val := checkedParameter do
   if freeType v.lower != [] then return ← .gap "a type variable with another one in its lower bound"
   match env.lookup v.id with
   | some { value := .val x, .. } => return x
@@ -1105,16 +1134,18 @@ def normalizeUnion (w : World) (ts : List JType) : Result JType := do
     pure (.union ordered)
 
 def validValueParameter (fuel : Nat) (w : World) (v : Val) : Result Bool :=
-  match fuel with
+  if containsObject v then .gap objectParameterGap else go fuel v
+where
+  go (fuel : Nat) (v : Val) : Result Bool := match fuel with
   | 0 => .gap "nested value parameter depth exhausted"
   | fuel+1 => match v with
-    | .address .. => .gap addressChoiceGap
+    | .pointer t .. => if isPointerType w t then isBitsType fuel w t else .gap addressChoiceGap
     | .sym _ => .ok true
     | .struct_ (.dt n _) fs =>
       if n == w.wk.tuple then
         fs.allM (fun x => match x with
           | .type_ _ | .tvar _ | .module_ _ => .ok false
-          | _ => validValueParameter fuel w x)
+          | _ => go fuel x)
       else do isBitsType fuel w (← typeOf w #[] v)
     | _ => do isBitsType fuel w (← typeOf w #[] v)
 
@@ -1181,25 +1212,43 @@ mutual
   /-- src/jltypes.c:jl_apply_type uses the bits of value parameters to intern
   a type. Resolve pointer identity here, before type equality, hashing or
   dispatch can inspect a parameter, including one inside an isbits struct. -/
-  def parameterNeedsAddress (w : World) (v : Val) : Bool :=
+  def parameterNeedsAddress (v : Val) : Bool :=
     match v with
-    | .address .. => true
-    | .bits t _ b => isPointerType w t && isAddress b.toNat
-    | .struct_ _ fields => parametersNeedAddress w fields
+    | .pointer .. => true
+    | .struct_ _ fields => parametersNeedAddress fields
     | _ => false
   termination_by structural v
 
-  def parametersNeedAddress (w : World) (vs : List Val) : Bool :=
+  def parametersNeedAddress (vs : List Val) : Bool :=
     match vs with
     | [] => false
-    | v :: rest => parameterNeedsAddress w v || parametersNeedAddress w rest
+    | v :: rest => parameterNeedsAddress v || parametersNeedAddress rest
+  termination_by structural vs
+end
+
+mutual
+  /-- src/jltypes.c:jl_apply_type interns the bits of a `Ptr`, including one
+  inside an isbits struct. A replay chooses those bits before interning. -/
+  private def parameterBits (w : World) (number : Pointer → Result Nat) (v : Val) : Result Val :=
+    match v with
+    | .pointer t place off => do
+      if !isPointerType w t then return ← .gap addressChoiceGap
+      pure (.bits t 64 (BitVec.ofNat 64 (← number (.addr place off))))
+    | .struct_ t vs => do pure (.struct_ t (← parameterBitsList w number vs))
+    | _ => pure v
+  termination_by structural v
+
+  private def parameterBitsList (w : World) (number : Pointer → Result Nat) (vs : List Val) : Result (List Val) :=
+    match vs with
+    | [] => pure []
+    | v :: rest => do pure ((← parameterBits w number v) :: (← parameterBitsList w number rest))
   termination_by structural vs
 end
 
 /-- src/builtins.c:jl_f_apply_type; src/jltypes.c:jl_apply_type.
 Only valid Julia type parameters enter the substitution. -/
-def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) : Result Val := do
-  if cfg.addressChoice.isNone && parametersNeedAddress w args then return ← .gap addressChoiceGap
+def applyTypeValues (w : World) (head : JType) (args : List Val) : Result Val :=
+  if containObjects args then .gap objectParameterGap else checkedParameter do
   let tupleHead := head == .dt w.wk.tuple [.ty (.vararg (some (.dt w.wk.any [])) none)]
   let ps : List TParam ← args.mapM (fun v => match v with
     | .type_ (.vararg t n) =>
@@ -1255,5 +1304,11 @@ def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) 
     let remaining := vs.drop ps.length
     if remaining.any (fun v => substVar env v != v) then .gap "fresh TypeVar identity in partial type application"
     else pure (.type_ (remaining.foldr (fun v b => .unionAll v b) t))
+
+def applyType (w : World) (head : JType) (args : List Val) (cfg : Config := {}) : Result Val :=
+  if parametersNeedAddress args then
+    if cfg.addressChoice.isNone then .gap addressChoiceGap
+    else (parameterBitsList w cfg.addressNumber args).bind (applyTypeValues w head)
+  else applyTypeValues w head args
 
 end J2L

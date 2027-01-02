@@ -17,13 +17,13 @@ inductive Layout where
 
 /-- The contents of a memory region: initialized bytes, and the references held in
 pointer slots, both keyed by byte offset. An absent byte was never written; an absent
-slot is a NULL reference. `addresses` holds each stored `Ptr` that points at an object
-(`isAddress`), keyed by the offset of its eight-byte word: those bytes spell an address,
+slot is a NULL reference. `addresses` holds each stored `Ptr` that points at an object,
+keyed by the offset of its eight-byte word: those bytes spell an address,
 so reading them as numbers depends on where Julia places the object. -/
 structure Cells where
   bytes : IdMap UInt8 := .empty
   refs : IdMap Val := .empty
-  addresses : IdMap Nat := .empty
+  addresses : IdMap (Allocation × Offset) := .empty
   deriving Inhabited
 
 /-- src/genericmemory.c: how a `GenericMemory` stores element `i`, from the
@@ -38,9 +38,9 @@ inductive ElementStorage where
 
 /-- The data of a `GenericMemory` object, or the bytes of a `String` (inline `UInt8`
 elements; `length` is the string's length word, and its NUL byte follows the last
-element). `zeroinit` is the memory type's `zeroinit` flag: Julia zero-fills such memory
-and leaves other memory uninitialized. `isInstance` marks the shared empty memory of its
-type (`DataType.instance`). `owner` is the heap address whose data window holds the
+element). `zeroinit` says all absent bytes are known zeros. It starts at the memory
+type's `zeroinit` flag and a store with unspecified padding clears it.
+`owner` is the heap address whose data holds the
 elements instead, as for the `Memory{UInt8}` that `jl_string_to_genericmemory` wraps
 around a `String`'s bytes; its own `cells` are then unused. `readOnly` marks the bytes
 the runtime gave a string literal (`jl_string_ptr`): literals are immutable values here,
@@ -49,13 +49,12 @@ structure MemoryData where
   storage : ElementStorage
   zeroinit : Bool
   length : Nat
-  isInstance : Bool
   cells : Cells := {}
   owner : Option Nat := none
   readOnly : Bool := false
   deriving Inhabited
 
-/-- The heap address whose window holds the data of the object at `a`. -/
+/-- The heap address holding the data of the object at `a`. -/
 def MemoryData.base (md : MemoryData) (a : Nat) : Nat := md.owner.getD a
 
 /-- src/datatype.c:jl_new_structv. Each allocated object has an address and
@@ -73,17 +72,19 @@ structure HeapObject where
 
 abbrev Heap := Array HeapObject
 
-/-- Addresses for the pointers Julia code can observe. The data of the memory
-object at heap address `a`, or the fields of the mutable object there (the address
-`pointer_from_objref` gives), start at `memoryAddress a` and must fit in a window of
-`memoryWindow` bytes; the layout of entry `i` of `World.dataTypes` is at
-`layoutAddress i`. These regions distinguish allocations, even when Julia reuses storage.
-These values only identify what a `Ptr` points at. Julia's real addresses differ from
-run to run, so the number a program sees comes from `Config.addressNumber`. -/
-def memoryWindow : Nat := 2^41
-def layoutBase : Nat := 2^62
-def memoryAddress (a : Nat) : Nat := (a + 1) * memoryWindow
-def layoutAddress (i : Nat) : Nat := layoutBase + 64 * i
+/-- src/runtime_intrinsics.c: a `Ptr` can hold an arbitrary number, including
+NULL, or point into an allocation whose numeric address is unknown. -/
+inductive Pointer where
+  | raw (n : Nat)
+  | addr (place : Allocation) (offset : Offset)
+  deriving Repr, DecidableEq
+
+def Pointer.object (a : Nat) (bytes : Nat := 0) : Pointer := .addr (.object a) ⟨1, bytes⟩
+
+def Pointer.val (p : Pointer) (ty : JType) : Val :=
+  match p with
+  | .raw n => .bits ty 64 (BitVec.ofNat 64 n)
+  | .addr a x => .pointer ty a x
 
 /-- The translator writes the `i`-th distinct pointer of the session's C globals that it
 does not export as `opaqueBase + 16 * i`. The bytes of this constant do not occur in a run
@@ -98,44 +99,11 @@ The header of a `Memory` or `String` is distinct from its data pointer.
 Literal strings lack an identity, so their header token permits only null tests. -/
 def literalHeader : Nat := opaqueBase + 1
 
-/-- How far before an object a pointer still counts as pointing at that object, as in
-`pointer(a) - 1 + i`. -/
-def pointerSlack : Nat := 2^13
-
-/-- What the value of a `Ptr` stands for. -/
-inductive Pointee where
-  /-- A number the program made, such as `C_NULL`. -/
-  | raw
-  /-- Something in the Julia session that was not exported (`opaqueBase`). -/
-  | session
-  /-- `offset` bytes from `memoryAddress a`. -/
-  | object (a : Nat) (offset : Int)
-  /-- `offset` bytes from `layoutAddress i`. -/
-  | layout (i offset : Nat)
-
-def pointee (p : Nat) : Pointee :=
-  if isOpaque p then .session
-  else if p + pointerSlack < memoryWindow || 2^63 ≤ p then .raw
-  else if layoutBase ≤ p then .layout ((p - layoutBase) / 64) ((p - layoutBase) % 64)
-  else
-    let a := (p + pointerSlack) / memoryWindow - 1
-    .object a (Int.ofNat p - Int.ofNat (memoryAddress a))
-
-/-- Whether the value `p` of a `Ptr` stands for an address rather than a plain number. -/
-def isAddress (p : Nat) : Bool :=
-  match pointee p with
-  | .raw => false
-  | _ => true
-
 /-- Whether `t` is `Ptr{T}` for some `T`. -/
 def isPointerType (w : World) (t : JType) : Bool :=
   match t with
   | .dt n [.ty _] => n == w.wk.ptr
   | _ => false
-
-/-- The heap object and byte offset that address `p` points into, if any. -/
-def memoryOfAddress (p : Nat) : Option (Nat × Nat) :=
-  if memoryWindow ≤ p && p < layoutBase then some (p / memoryWindow - 1, p % memoryWindow) else none
 
 /-- The `World.dataTypes` entry of `t` and its index. -/
 def dataTypeInfo (w : World) (t : JType) : Option (Nat × DataTypeInfo) :=
@@ -207,7 +175,7 @@ inductive AtomicOrder where
 def addressChoiceGap : String :=
   "the result depends on where Julia places an object in memory, which differs from run to run"
 
-def sessionPointer (w : World) (v : Val) : Result Nat := do
+def sessionPointer (w : World) (v : Val) : Result Pointer := do
   let (tag, i) ← match v with
     | .sym i => pure (2, i)
     | .typeName i => pure (3, i)
@@ -220,16 +188,14 @@ def sessionPointer (w : World) (v : Val) : Result Nat := do
       | none => .gap "address of a type without recorded metadata"
     | .str _ => pure (1, 0)
     | _ => .gap "address of a value without an identity"
-  let p := opaqueBase + 16 * i + tag
-  if !isOpaque p then return ← .gap "too many opaque session objects"
-  return p
+  return .addr (.session (opaqueBase + 16 * i + tag)) ⟨1, 0⟩
 
 mutual
   /-- Tuples and simple vectors may carry a pointer-derived integer across calls.
   It cannot escape through a result, a type parameter, a store or a C call. -/
   def containsAddress (v : Val) : Bool :=
     match v with
-    | .address .. => true
+    | .pointer (.dt _ []) .. => true
     | .struct_ _ vs | .svec vs => containAddresses vs
     | _ => false
   termination_by structural v
@@ -264,21 +230,11 @@ def layoutWord (info : DataTypeInfo) (k : Nat) : Result Nat :=
     | _ => .gap "malformed DataType layout"
   | _ => .gap "DataType without a layout"
 
-/-- What a pointer names, independent of the address Julia chose for it. -/
-inductive Allocation where
-  | object (index : Nat)
-  | layout (index : Nat)
-  | session (index : Nat)
-  deriving DecidableEq
-
 abbrev Location := Allocation × Int
 
-def location (p : Nat) : Option Location :=
-  match pointee p with
-  | .object a x => some (.object a, x)
-  | .layout i x => some (.layout i, x)
-  | .session => some (.session p, 0)
-  | .raw => none
+def Pointer.location : Pointer → Option Location
+  | .addr place off => some (place, Int.ofNat off.bytes)
+  | .raw _ => none
 
 /-- base/pointer.jl:18,65-88; src/genericmemory.c:30-68; src/datatype.c:626-628.
 Even empty memory has a non-null data pointer. Include one past the last byte.
@@ -298,14 +254,13 @@ def inAllocation (w : World) (heap : Heap) (loc : Location) : Bool :=
       | _ => false
     | none => false
 
-/-- base/pointer.jl:310-315; src/jlapi.c:291. The model interns equal string
-literals by content. Two uses need not refer to the same Julia allocation. -/
+/-- base/pointer.jl:310-315; src/jlapi.c:jl_string_ptr. In an execution without
+chosen addresses, `stringObject` gives each use of a literal its own allocation.
+Two pointers into that same allocation have a fixed difference even for a string. -/
 def offsetDifference (w : World) (heap : Heap) (a b : Location) : Result Int := do
   if a.1 != b.1 || !inAllocation w heap a || !inAllocation w heap b then
     return ← .gap addressChoiceGap
   if a.1 == .session literalHeader then return ← .gap addressChoiceGap
-  if let .object i := a.1 then
-    if ((heap[i]?).bind (·.memory)).any (·.readOnly) then return ← .gap addressChoiceGap
   return a.2 - b.2
 
 inductive TargetArch where
@@ -322,9 +277,42 @@ structure FloatIntInput where
   bits : Nat
   signed : Bool
 
+/-- Operations whose models may look outside the objects of one call.
+See src/builtins.c, src/interpreter.c and src/ccall.cpp. -/
+inductive LocalOp where
+  | builtin (op : Builtin)
+  | foreign (name : String)
+  | copyast
+
+def LocalOp.unsupported : LocalOp → Bool
+  | .builtin op => match op with
+    | .«modifyfield!» | .«memoryrefmodify!» | .«modifyglobal!» | .atomic_pointermodify
+    | .«setglobal!» | .«swapglobal!» | .«replaceglobal!» | .«setglobalonce!» | .modifyStore
+    | .«swapfield!» | .«replacefield!» | .«setfieldonce!» | .«memoryrefswap!»
+    | .«memoryrefreplace!» | .«memoryrefsetonce!» | .atomic_pointerref
+    | .atomic_pointerswap | .atomic_pointerreplace | ._expr => true
+    | _ => false
+  | .foreign name => match name with
+    | "jl_genericmemory_owner" | "jl_genericmemory_copyto" | "jl_stored_inline"
+    | "memmove" | "memcpy" | "memset" | "memcmp" | "jl_get_world_counter" | "jl_get_tls_world_age"
+    | "jl_types_equal" | "jl_has_free_typevars" | "jl_type_unionall" | "jl_is_const"
+    | "jl_gc_disable_finalizers_internal" | "jl_gc_enable_finalizers_internal" | "jl_cpu_wake"
+    | "jl_string_ptr" | "jl_alloc_string" | "jl_string_to_genericmemory" | "jl_genericmemory_to_string"
+    -- Julia 1.13.3, base/strings/{search,string,unicode}.jl and src/flisp/julia_extensions.c.
+    | "memchr" | "memrchr" | "jl_pchar_to_string" | "utf8proc_grapheme_break"
+    | "utf8proc_category" | "utf8proc_charwidth" | "utf8proc_toupper" | "utf8proc_tolower"
+    | "utf8proc_totitle" | "jl_id_start_char" | "jl_id_char" => false
+    | _ => true
+  | .copyast => true
+
+/-- C fixes only the sign of `memcmp` (Julia 1.13.3, base/strings/string.jl;
+C11 §7.24.4). Choose the magnitude minus one, indexed by the call number and
+the sign. The most negative `Cint` has no positive counterpart. -/
+abbrev MemcmpSizes := Option (Nat → (negative : Bool) → Fin (if negative then 2147483648 else 2147483647))
+
 structure Config where
   elideBounds : Bool := false
-  /-- Whether the `n`-th `muladd` of a run, counted from 0 and called at `site`, rounds
+  /-- Whether `muladd` at choice number `n`, counted from 0 and called at `site`, rounds
   once, as `fma` does, or twice. A site is the frame stack of the call: the method id and
   program counter of each frame, innermost first. Julia leaves the choice to the compiler:
   LLVM fuses a multiply and an add only when nothing else uses the product, so a
@@ -332,12 +320,17 @@ structure Config where
   (`Base.Math.pow_body`), and copies of one call, such as the passes of an unrolled loop,
   can differ. `none` makes `muladd` a gap. -/
   fusedMuladd : Option (Nat → List (Nat × Nat) → Bool) := none
-  /-- The sign and payload of a NaN that floating-point intrinsic `op` of width `n`
-  returns, given the bits the target's instruction gives. LLVM leaves both unspecified
-  (LangRef, "Behavior of Floating-Point NaN values"), so its optimizations change them,
-  for example by rewriting `(-x)/y` as `-(x/y)`; only `neg`, `abs` and `copysign` are
-  exact. `none` keeps the instruction's bits. -/
-  nanChoice : Option (Builtin → Nat → Nat → Bool × Nat) := none
+  /-- Indexed by the same counter as `fusedMuladd`. `none` replays the byte difference. -/
+  memcmpSizes : MemcmpSizes := none
+  /-- The sign and payload of the NaN that floating-point operation number `n` of a run
+  returns, if it returns one. LLVM leaves both unspecified (LangRef, "Behavior of
+  Floating-Point NaN values") each time an operation runs, so its optimizations change
+  them, for example by rewriting `(-x)/y` as `-(x/y)`, and two runs of `x + y` on the
+  same NaNs can differ. Only `neg`, `abs` and `copysign` are exact. `none` keeps the
+  bits of the target's instruction. -/
+  nanChoice : Option (Nat → Bool × Nat) := none
+  /-- The number of the operation that runs, for `nanChoice` (`Config.forCall`). -/
+  nanNumber : Nat := 0
   negativeDefaultNaN : Bool := false
   atomicException : Option Nat := none
   outOfMemoryException : Option Nat := none
@@ -351,8 +344,7 @@ structure Config where
   value, so any byte is allowed; `none` makes reading one a gap (`unwrittenGap`). -/
   uninitializedByte : Option (Nat → Nat → Nat) := none
   /-- The largest allocation in bytes that succeeds; larger ones throw
-  `OutOfMemoryError`. The real limit depends on the machine. Values above
-  `memoryWindow` (2 TiB) act as `memoryWindow`, the default. -/
+  `OutOfMemoryError`. The real limit depends on the machine. -/
   maxAllocation : Nat := 2^41
   /-- Where objects lie in memory, which differs from run to run of Julia. A seed picks
   one placement (`AddressLayout.start`), used for every number made from a pointer and
@@ -366,23 +358,15 @@ structure Config where
   /-- The bytes that a method in `World.textMethods` returns for its arguments, if they are plain values
   (`turnsIntoText`). `none` runs the method. -/
   text : Option (Nat → List Val → List UInt8) := none
+  /-- Limit a call to operations that do not observe the caller's heap layout
+  or stack, for proofs about individual methods (src/interpreter.c). -/
+  localOnly : Bool := false
+  /-- Imports can assume that Julia has enough memory. A replay observes
+  `OutOfMemoryError` instead (src/gc-common.c). -/
+  assumeMemory : Bool := false
   deriving Inhabited
 
-/-- src/builtins.c:310,529; base/pointer.jl:18,310. A plain nonzero number
-might be a real address, even when it happens to equal an internal pointer word. -/
-def addressEqual (w : World) (heap : Heap) (cfg : Config) (p q : Nat) : Result Bool := do
-  match location p, location q with
-  | none, none => return p == q
-  | some a, none | none, some a =>
-    if (p == 0 || q == 0) && inAllocation w heap a then return false
-    .gap addressChoiceGap
-  | some a, some b =>
-    if a.1 == b.1 then return (← offsetDifference w heap a b) == 0
-    let some eq := cfg.addressEquality | return ← .gap addressChoiceGap
-    return eq a b
-
-def equalToNumber (w : World) (heap : Heap) (p n : Nat) : Result Bool :=
-  if n == 0 then addressEqual w heap {} p 0 else .gap addressChoiceGap
+def outOfMemoryGap : String := "allocation exceeds the available memory"
 
 def Config.forWorld (w : World) : Config :=
   { negativeDefaultNaN := w.arch == "x86_64"
@@ -452,55 +436,84 @@ def sessionAddressGap : String :=
   "a numeric address the Julia session did not record"
 
 /-- The number Julia code reads from a `Ptr` whose value is `p`. -/
-def Config.addressNumber (cfg : Config) (p : Nat) : Result Nat :=
-  let limit := "the address of an object past the first million, or past 64 MiB into an object"
-  match pointee p, cfg.addressChoice with
-  | .raw, _ => .ok p
-  | .session, _ => .gap sessionAddressGap
+def Config.addressNumber (cfg : Config) (p : Pointer) : Result Nat :=
+  let limit := "the address of an object outside the chosen placement"
+  match p, cfg.addressChoice with
+  | .raw n, _ => .ok n
+  | .addr (.session _) _, _ => .gap sessionAddressGap
   | _, none => .gap addressChoiceGap
-  | .object a offset, some seed =>
-    if a < AddressLayout.objectSlots && offset < Int.ofNat (AddressLayout.windowSize - pointerSlack) then
-      .ok (Int.ofNat (AddressLayout.start seed a) + offset).toNat
+  | .addr (.object a) x, some seed =>
+    if a < AddressLayout.objectSlots then
+      .ok ((AddressLayout.start seed a + x.bytes) % 2^64)
     else .gap limit
-  | .layout i offset, some seed =>
+  | .addr (.layout i) x, some seed =>
     if i < AddressLayout.slotCount - AddressLayout.objectSlots then
-      .ok (AddressLayout.start seed (AddressLayout.slotCount - 1 - i) + offset)
+      .ok ((AddressLayout.start seed (AddressLayout.slotCount - 1 - i) + x.bytes) % 2^64)
     else .gap limit
 
-/-- The value of the `Ptr` that Julia code makes from the number `n`; the inverse of
-`Config.addressNumber`. -/
-def Config.numberPointer (cfg : Config) (n : Nat) : Result Nat :=
-  let unknown := "a pointer made from a number that is not the address of an object in this call"
-  match pointee n, cfg.addressChoice with
-  | .raw, none => .ok n
-  | .session, _ => .gap sessionAddressGap
-  | _, none => .gap addressChoiceGap
-  | kind, some seed =>
-    if AddressLayout.base ≤ n && n < AddressLayout.base + AddressLayout.windowSize * AddressLayout.slotCount then
-      let slot := AddressLayout.slotAt seed ((n - AddressLayout.base) / AddressLayout.windowSize)
-      let offset := Int.ofNat n - Int.ofNat (AddressLayout.start seed slot)
-      if slot < AddressLayout.objectSlots then .ok (Int.ofNat (memoryAddress slot) + offset).toNat
-      else if 0 ≤ offset && offset < 64 then
-        .ok (layoutAddress (AddressLayout.slotCount - 1 - slot) + offset.toNat)
-      else .gap unknown
-    else match kind with
-      | .raw => .ok n
-      | _ => .gap unknown
+/-- src/genericmemory.c:jl_alloc_genericmemory and jl_string_to_genericmemory
+return the type's instance for zero elements. The translator rejects other empty
+buffers, such as those made by jl_ptr_to_genericmemory. -/
+def emptyMemoryType (w : World) (heap : Heap) (a : Nat) : Option JType := do
+  let some o := heap[a]? | none
+  let .dt n _ := o.ty | none
+  guard (n == w.wk.genericMemory)
+  let some md := o.memory | none
+  guard (md.length == 0)
+  return o.ty
 
-/-- The value of a `Ptr` moved by `delta` bytes: 64-bit wrapping arithmetic on addresses.
-Without a chosen placement a pointer can only move around the object it points at. -/
-def Config.movePointer (cfg : Config) (p : Nat) (delta : Int) : Result Nat :=
+def sameEmptyMemory (w : World) (heap : Heap) (a b : Nat) : Bool :=
+  match emptyMemoryType w heap a, emptyMemoryType w heap b with
+  | some t, some u => typeEgal [] t u true
+  | _, _ => false
+
+/-- Two representatives of the same instance cannot be placed independently. -/
+def emptyAlias (w : World) (heap : Heap) (p q : Pointer) : Bool :=
+  match p, q with
+  | .addr (.object a) _, .addr (.object b) _ => a != b && sameEmptyMemory w heap a b
+  | _, _ => false
+
+def emptyAddressGap : String := "the address of a shared empty memory"
+
+/-- src/builtins.c:310,529; base/pointer.jl:18,310. A plain nonzero number
+might equal a real address. Within one allocation compare byte displacements,
+even if the references use different element sizes. -/
+def addressEqual (w : World) (heap : Heap) (cfg : Config) (p q : Pointer) : Result Bool := do
+  if emptyAlias w heap p q then return ← .gap emptyAddressGap
+  if cfg.addressChoice.isSome then return (← cfg.addressNumber p) == (← cfg.addressNumber q)
+  match p.location, q.location with
+  | none, none => return p == q
+  | some a, none | none, some a =>
+    if (p == .raw 0 || q == .raw 0) && inAllocation w heap a then return false
+    .gap addressChoiceGap
+  | some a, some b =>
+    if a.1 == b.1 then return (← offsetDifference w heap a b) == 0
+    let some eq := cfg.addressEquality | return ← .gap addressChoiceGap
+    return eq a b
+
+def equalToNumber (w : World) (heap : Heap) (p : Pointer) (n : Nat) : Result Bool :=
+  if n == 0 then addressEqual w heap {} p (.raw 0) else .gap addressChoiceGap
+
+/-- src/runtime_intrinsics.c: a number becomes a pointer into a known allocation
+only when the runtime has chosen a placement for this execution. -/
+def Config.numberPointer (cfg : Config) (n : Nat) : Result Pointer := do
+  let some seed := cfg.addressChoice | return .raw n
+  if AddressLayout.base ≤ n && n < AddressLayout.base + AddressLayout.windowSize * AddressLayout.slotCount then
+    let slot := AddressLayout.slotAt seed ((n - AddressLayout.base) / AddressLayout.windowSize)
+    let offset := (n + 2^64 - AddressLayout.start seed slot) % 2^64
+    if slot < AddressLayout.objectSlots then return .object slot offset
+    if offset < 64 then return .addr (.layout (AddressLayout.slotCount - 1 - slot)) ⟨1, offset⟩
+  return .raw n
+
+/-- src/runtime_intrinsics.c:jl_add_ptr, jl_sub_ptr. A byte displacement can
+wrap around zero and back without losing the allocation it came from. -/
+def Config.movePointer (cfg : Config) (p : Pointer) (delta : Int) : Result Pointer :=
   if delta == 0 then .ok p
   else
-    let moved := fun (address : Nat) => ((Int.ofNat address + delta) % 2^64).toNat
-    match cfg.addressChoice with
-    | some _ => do cfg.numberPointer (moved (← cfg.addressNumber p))
-    | none => match pointee p, pointee (moved p) with
-      | .raw, .raw => .ok (moved p)
-      | .session, _ | _, .session => .gap sessionAddressGap
-      | .object a _, .object b _ => if a == b then .ok (moved p) else .gap addressChoiceGap
-      | .layout i _, .layout j _ => if i == j then .ok (moved p) else .gap addressChoiceGap
-      | _, _ => .gap addressChoiceGap
+    let moved := fun (n : Nat) => ((Int.ofNat n + delta) % 2^64).toNat
+    match p with
+    | .raw n => cfg.numberPointer (moved n)
+    | .addr place x => .ok (.addr place ⟨1, moved x.bytes⟩)
 
 /-- src/jltypes.c:jl_datatype_type field order: the metadata field of a `DataType`,
 `UnionAll` or `TypeVar` that symbol `symbol` names. Looked up by the symbol's name,
@@ -527,8 +540,8 @@ def nothingVal (w : World) : Val := .struct_ (.dt w.wk.nothing []) []
 def stringVal (s : String) : Val := .str s.toUTF8.data.toList
 def int32Val (w : World) (i : Int) : Val := .bits (.dt w.wk.int32 []) 32 (BitVec.ofInt 32 i)
 /-- A `Ptr{Cvoid}` holding address `p`. -/
-def ptrVal (w : World) (p : Nat) : Val :=
-  .bits (.dt w.wk.ptr [.ty (.dt w.wk.nothing [])]) 64 (BitVec.ofNat 64 p)
+def ptrVal (w : World) (p : Pointer) : Val :=
+  p.val (.dt w.wk.ptr [.ty (.dt w.wk.nothing [])])
 
 /-- Unqualify an exported type name without non-reducing string search. -/
 def shortTypeName (name : String) : String :=

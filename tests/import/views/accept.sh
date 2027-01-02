@@ -31,7 +31,7 @@ if grep -Eq '(^| )Built ' "$log" || (( SECONDS >= 15 )); then fail 'unchanged bu
 echo "ok    unchanged build (${SECONDS} s)"
 
 functions='len total has entries lookup value'
-laws='LinkedList.exists LinkedList.exists_tidy BST.exists BST.exists_tidy Ex.exists Ex.exists_tidy len_eq total_eq has_iff entries_eq lookup_sound lookup_complete lookup_needs_order mul_comm_value add_is_not_mul'
+laws='LinkedList.exists LinkedList.exists_sized BST.exists BST.exists_sized Ex.exists Ex.exists_sized len_eq total_eq has_iff entries_eq lookup_sound lookup_complete lookup_needs_order mul_comm_value add_is_not_mul'
 {
   echo 'import Statements'
   echo 'open Lean Elab Command'

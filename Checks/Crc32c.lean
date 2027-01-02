@@ -8,7 +8,7 @@ namespace J2L.Checks
   let ret := JType.dt w.wk.uint32 []
   let seed := Val.bits ret 32 (BitVec.ofNat 32 0xdeadbeef)
   match heapCFunction w #[] (Config.forWorld w) "jl_crc32c" ret
-      [seed, ptrVal w 0, uintVal w 0] with
+      [seed, ptrVal w (.raw 0), uintVal w 0] with
   | .ok (v, _) =>
     if !egal v seed then throw (IO.userError "empty CRC32C must preserve its seed")
   | .gap s => throw (IO.userError s)

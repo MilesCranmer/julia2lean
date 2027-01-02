@@ -1,0 +1,16 @@
+name = "element_laws"
+defaultTargets = ["ElementLaws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "functions.jl"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["functions.jl"]
+
+[[lean_lib]]
+name = "ElementLaws"

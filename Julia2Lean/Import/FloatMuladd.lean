@@ -24,13 +24,13 @@ def onceBits (cfg : Config) (n a b c : Nat) : Nat :=
     | none => fmaBits cfg n a b c
 
 def muladd64 (cfg : Config) (fused : Bool) (a b c : BitVec 64) : BitVec 64 :=
-  if fused then BitVec.ofNat 64 (chosenNaN cfg .muladd_float 64 (onceBits cfg 64 a.toNat b.toNat c.toNat))
-  else fpBits cfg .muladd_float 64 ((productNaN cfg 64 a.toNat b.toNat).toList ++ [c.toNat])
+  if fused then BitVec.ofNat 64 (chosenNaN cfg 64 (onceBits cfg 64 a.toNat b.toNat c.toNat))
+  else fpBits cfg 64 ((productNaN cfg 64 a.toNat b.toNat).toList ++ [c.toNat])
     (read64 a * read64 b + read64 c).toBits.toNat
 
 def muladd32 (cfg : Config) (fused : Bool) (a b c : BitVec 32) : BitVec 32 :=
-  if fused then BitVec.ofNat 32 (chosenNaN cfg .muladd_float 32 (onceBits cfg 32 a.toNat b.toNat c.toNat))
-  else fpBits cfg .muladd_float 32 ((productNaN cfg 32 a.toNat b.toNat).toList ++ [c.toNat])
+  if fused then BitVec.ofNat 32 (chosenNaN cfg 32 (onceBits cfg 32 a.toNat b.toNat c.toNat))
+  else fpBits cfg 32 ((productNaN cfg 32 a.toNat b.toNat).toList ++ [c.toNat])
     (read32 a * read32 b + read32 c).toBits.toNat
 
 private theorem operands {n : Nat} {t : JType} (f : Val → Result Nat) (a b c : BitVec n)
@@ -131,8 +131,8 @@ theorem read64_muladd (cfg : Config) (fused : Bool) (a b c : BitVec 64) :
       rw [product]; rfl
     · rw [List.mem_singleton] at hc; subst q
       rw [show read64 c = Float.nan from float_nan_of_bits _ hn]; exact add64_nan _
-  · exact (read64_chosen cfg .muladd_float _).trans
-      ((read64_chosen cfg .fma_float _).symm.trans (read64_fma cfg a b c))
+  · exact (read64_chosen cfg _).trans
+      ((read64_chosen cfg _).symm.trans (read64_fma cfg a b c))
 
 private theorem signs32 (x m : BitVec 32) (hm : m.toNat < 2147483648) (hx : x.toNat % 2147483648 = m.toNat) :
     x = m ∨ x = m + 0x80000000#32 := by
@@ -178,37 +178,37 @@ theorem read32_muladd (cfg : Config) (fused : Bool) (a b c : BitVec 32) :
       rw [product]; rfl
     · rw [List.mem_singleton] at hc; subst q
       rw [show read32 c = Float32.nan from float_nan_of_bits32 _ hn]; exact add32_nan _
-  · exact (read32_chosen cfg .muladd_float _).trans
-      ((read32_chosen cfg .fma_float _).symm.trans (read32_fma cfg a b c))
+  · exact (read32_chosen cfg _).trans
+      ((read32_chosen cfg _).symm.trans (read32_fma cfg a b c))
 
 /-- One `muladd` of a run whose choices are `fused`. -/
 theorem step_muladd64 {w : World} {cfg : Config} {fused : Nat → Bool} (heap : Heap) (frames : List Frame)
-    (exceptions : List Val) (scope : Val) (n nextTVar : Nat) (bindings : List (Nat × Nat)) (t : JType) (a b c : BitVec 64)
+    (exceptions : List Val) (scope : Val) (n m nextTVar : Nat) (bindings : List (Nat × Nat)) (t : JType) (a b c : BitVec 64)
     (hc : cfg.fusedMuladd = some fun n _ => fused n) (hf : floatFormat w t 64 = true) :
     run 1 ⟨w, cfg, heap, frames, exceptions, scope,
-        .call (.builtin .muladd_float) [.bits t 64 a, .bits t 64 b, .bits t 64 c], n, nextTVar, bindings⟩ =
-      ⟨w, cfg, heap, frames, exceptions, scope, .returning (.bits t 64 (muladd64 cfg (fused n) a b c)), n + 1, nextTVar, bindings⟩ := by
-  have h : builtin w heap cfg .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (some (fused n)) bindings =
-      .ok (.value (.bits t 64 (muladd64 cfg (fused n) a b c)) heap) := by
-    have h : builtin w heap cfg .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (some (fused n)) bindings =
-        (floatIntrinsic w cfg .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (fused n)).bind fun v => .ok (.value v heap) := rfl
-    rw [h, intrinsic_muladd64 cfg (fused n) a b c hf]; rfl
-  simp only [run, step, beq_self_eq_true, ↓reduceIte, hc, Option.map, h]
+        .call (.builtin .muladd_float) [.bits t 64 a, .bits t 64 b, .bits t 64 c], ⟨n, m⟩, nextTVar, bindings⟩ =
+      ⟨w, cfg, heap, frames, exceptions, scope, .returning (.bits t 64 (muladd64 (cfg.numbered m) (fused n) a b c)), ⟨n + 1, m + 1⟩, nextTVar, bindings⟩ := by
+  have h : builtin w heap (cfg.numbered m) .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (some (fused n)) bindings =
+      .ok (.value (.bits t 64 (muladd64 (cfg.numbered m) (fused n) a b c)) heap) := by
+    have h : builtin w heap (cfg.numbered m) .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (some (fused n)) bindings =
+        (floatIntrinsic w (cfg.numbered m) .muladd_float [.bits t 64 a, .bits t 64 b, .bits t 64 c] (fused n)).bind fun v => .ok (.value v heap) := rfl
+    rw [h, intrinsic_muladd64 (cfg.numbered m) (fused n) a b c hf]; rfl
+  simp only [run, step, beq_self_eq_true, ↓reduceIte, hc, Option.map, Config.forCall, Builtin.choosesNaN, h]
   rfl
 
 /-- One `muladd` of a run whose choices are `fused`. -/
 theorem step_muladd32 {w : World} {cfg : Config} {fused : Nat → Bool} (heap : Heap) (frames : List Frame)
-    (exceptions : List Val) (scope : Val) (n nextTVar : Nat) (bindings : List (Nat × Nat)) (t : JType) (a b c : BitVec 32)
+    (exceptions : List Val) (scope : Val) (n m nextTVar : Nat) (bindings : List (Nat × Nat)) (t : JType) (a b c : BitVec 32)
     (hc : cfg.fusedMuladd = some fun n _ => fused n) (hf : floatFormat w t 32 = true) :
     run 1 ⟨w, cfg, heap, frames, exceptions, scope,
-        .call (.builtin .muladd_float) [.bits t 32 a, .bits t 32 b, .bits t 32 c], n, nextTVar, bindings⟩ =
-      ⟨w, cfg, heap, frames, exceptions, scope, .returning (.bits t 32 (muladd32 cfg (fused n) a b c)), n + 1, nextTVar, bindings⟩ := by
-  have h : builtin w heap cfg .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (some (fused n)) bindings =
-      .ok (.value (.bits t 32 (muladd32 cfg (fused n) a b c)) heap) := by
-    have h : builtin w heap cfg .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (some (fused n)) bindings =
-        (floatIntrinsic w cfg .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (fused n)).bind fun v => .ok (.value v heap) := rfl
-    rw [h, intrinsic_muladd32 cfg (fused n) a b c hf]; rfl
-  simp only [run, step, beq_self_eq_true, ↓reduceIte, hc, Option.map, h]
+        .call (.builtin .muladd_float) [.bits t 32 a, .bits t 32 b, .bits t 32 c], ⟨n, m⟩, nextTVar, bindings⟩ =
+      ⟨w, cfg, heap, frames, exceptions, scope, .returning (.bits t 32 (muladd32 (cfg.numbered m) (fused n) a b c)), ⟨n + 1, m + 1⟩, nextTVar, bindings⟩ := by
+  have h : builtin w heap (cfg.numbered m) .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (some (fused n)) bindings =
+      .ok (.value (.bits t 32 (muladd32 (cfg.numbered m) (fused n) a b c)) heap) := by
+    have h : builtin w heap (cfg.numbered m) .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (some (fused n)) bindings =
+        (floatIntrinsic w (cfg.numbered m) .muladd_float [.bits t 32 a, .bits t 32 b, .bits t 32 c] (fused n)).bind fun v => .ok (.value v heap) := rfl
+    rw [h, intrinsic_muladd32 (cfg.numbered m) (fused n) a b c hf]; rfl
+  simp only [run, step, beq_self_eq_true, ↓reduceIte, hc, Option.map, Config.forCall, Builtin.choosesNaN, h]
   rfl
 
 end Import

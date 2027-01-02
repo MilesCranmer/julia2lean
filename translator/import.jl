@@ -6,7 +6,7 @@
 #       not and why) to DIR.
 #   import.jl --samples FILE ORIGINAL DIR   Run the same methods on sample inputs. Writes what Julia
 #       returned to `samples.json` and `Method1.json`, `Method2.json`, ... in DIR.
-#   import.jl --sample FILE ORIGINAL CALL FIRST   Run a method of FILE, given as a call such as
+#   import.jl --sample FILE ORIGINAL CALL FIRST [LAST]   Run a method of FILE, given as a call such as
 #       `f(::Int8)`, on its sample inputs, from number FIRST on. The form above starts this
 #       in a process it can kill. With a further argument `separate`, the samples share no objects.
 #   import.jl --check FILE ORIGINAL DIR PID   Look at the code that the proofs ran or needed, listed in the
@@ -82,6 +82,7 @@ function checkinputs(syntax, original)
         :rand, :rand!, :randn, :randn!, :randexp, :randexp!, :bitrand, :randstring,
         :randperm, :randperm!, :randcycle, :randcycle!, :randsubseq, :randsubseq!,
         :shuffle, :shuffle!, :uuid1, :uuid4,
+        :objectid, :pointer, :pointer_from_objref,
     ))
     union!(untracked, HOST_FACTS)
     function name(x)
@@ -129,11 +130,37 @@ function checkinputs(syntax, original)
         inner
     end
 
+    # Of quoted code, only what it interpolates runs here.
+    function walkquoted(x, line, refs, depth)
+        x isa Expr || return
+        depth += (x.head === :quote) - (x.head === :$)
+        next(a) = depth == 0 ? walk(a, line, refs) : walkquoted(a, line, refs, depth)
+        foreach(next, x.args)
+    end
+
+    isgenerated(x) = Meta.isexpr(x, :macrocall) && name(x.args[1]) === Symbol("@generated")
+
     function walk(x, line, refs)
         ref = name(x)
         ref isa Symbol && push!(refs, (ref, line))
         x isa Expr || return
-        x.head in (:quote, :export, :public) && return
+        x.head in (:export, :public) && return
+        x.head === :quote && return foreach(a -> walkquoted(a, line, refs, 1), x.args)
+        # `@eval f(x) = $n` runs `n` now and the body of `f` later.
+        x.head === :macrocall && foreach(a -> walkquoted(a, line, refs, 1), x.args)
+        # `eval` runs quoted code.
+        if x.head === :call && name(x.args[1]) === :eval
+            foreach(a -> Meta.isexpr(a, :quote) && foreach(b -> walk(b, line, refs), a.args), x.args)
+        end
+        # The import runs generators.
+        if isgenerated(x) && Base.is_function_def(last(x.args))
+            definition, code = last(x.args).args
+            signature(definition, line, refs, false)
+            return walk(code, line, roots)
+        elseif x.head in (:if, :elseif) && isgenerated(x.args[1])
+            walk(x.args[2], line, roots)
+            return foreach(a -> walk(a, line, refs), x.args[3:end])
+        end
         if x.head === :struct
             walktype(x.args[2], line, refs)
             return walk(x.args[3], line, refs)
@@ -166,7 +193,7 @@ function checkinputs(syntax, original)
     walk(syntax, 1, roots)
     # Each body is checked once, even when its calls lead back to it.
     for (ref, line) in roots
-        ref in untracked && fail("$(basename(original)):$line: `import_julia` cannot track `$ref` while loading the file")
+        ref in untracked && fail("$(basename(original)):$line: `import_julia` cannot track `$ref` while loading the file or generating code")
         append!(roots, pop!(bodies, ref, ()))
     end
 end
@@ -209,6 +236,7 @@ include("views.jl")
 include("linked.jl")
 include("objects.jl")
 include("observed.jl")
+include("session.jl")
 
 """The name of `f` as Julia code in `Main` writes it, split at the dots."""
 function functionpath(f)
@@ -289,10 +317,10 @@ function typeadvice(name, t)
         T = i === nothing ? nothing : ("Int", "Float64", "String", "Symbol")[i]
         "`$t` is not a concrete type. Write a method for one type" *
             (T === nothing ? "" : ", such as `$(short)_$(lowercase(T))(x::$T) = $name(x)`,") * " and import that"
-    elseif t <: Vector
-        "vectors with elements of type `$(eltype(t))` are not supported yet, only with numbers of up to 64 bits, Bool, String, Symbol and immutable structs of these"
+    elseif t <: Union{Vector, Matrix, Memory}
+        "elements of type `$(eltype(t))` in `$t` are not supported yet. Use numbers of up to 64 bits, Bool, Char, String, Symbol, enums, or immutable structs and tuples of these with nonzero size"
     elseif t <: Array
-        "arrays with $(ndims(t)) dimensions are not supported yet, only vectors"
+        "arrays with $(ndims(t)) dimensions are not supported yet, only vectors and matrices"
     elseif t <: AbstractArray
         "arguments of type `$t` are not supported. Take a `Vector`"
     elseif t <: Union{BigInt, BigFloat}
@@ -488,6 +516,15 @@ end
 resulttext(x::Union{Nothing, INTEGERS..., Bool}) = string(x)
 resulttext(x::Tuple) = "(" * join(map(resulttext, x), ", ") * (length(x) == 1 ? ",)" : ")")
 resulttext(x::Vector) = isvector(typeof(x)) ? "[$(join(map(resulttext, x), ", "))]" : "a $(typeof(x))"
+function resulttext(x::Matrix)
+    ismatrix(typeof(x)) || return "a $(typeof(x))"
+    "reshape([$(join((resulttext(v) for v in x), ", "))], $(size(x, 1)), $(size(x, 2)))"
+end
+function resulttext(x::Memory)
+    ismemory(typeof(x)) || return "a $(typeof(x))"
+    items = (isassigned(x, i) ? resulttext(x[i]) : "#undef" for i in eachindex(x))
+    "[$(join(items, ", "))]"
+end
 resulttext(x::Symbol) = "Symbol($(resulttext(string(x))))"
 function resulttext(x::String)
     plain(b) = 0x20 <= b < 0x7f && !(Char(b) in ('"', '\\', '$'))
@@ -555,18 +592,18 @@ function example(t)
     isargument(t) ? made(t, F -> F(0), n -> 1) : nothing
 end
 
-function runsamples(f, types, first, out)
+function runsamples(f, types, first, out, last=typemax(Int))
     # Compile everything before the clock starts.
     precompile(f, Tuple(types))
     precompile(outcome, (typeof(f), Tuple{types...}, Answer))
     inputs = reduce(vcat, samples(types))
     answer = answerfor(f, types)
-    for i in first:lastindex(inputs)
+    for i in first:min(last, lastindex(inputs))
         args = materialize(inputs[i])
         if i == first
             # Compile the package's constructors and the code that writes an answer before starting the per-call timeout.
             outcome(Returns(example(resulttype(f, types))), args, answer)
-            println(out, 0, '\t', last(outcome(+, (1, 1), Answer(nothing, Pair{Int, Type}[]))), '\t', "ready")
+            println(out, 0, '\t', outcome(+, (1, 1), Answer(nothing, Pair{Int, Type}[]))[2], '\t', "ready")
             flush(out)
         end
         result, ns = outcome(f, args, answer)
@@ -574,50 +611,56 @@ function runsamples(f, types, first, out)
             result, ns = outcome(f, materialize(inputs[i]), answer)
         end
         # The interpreter's stack has no limit, and its memory has another one than this machine.
-        result in ("throws $(errorname(StackOverflowError()))", "throws $(errorname(OutOfMemoryError()))") && continue
-        println(out, i, '\t', ns, '\t', result)
+        limited = result in ("throws $(errorname(StackOverflowError()))", "throws $(errorname(OutOfMemoryError()))")
+        println(out, i, '\t', ns, '\t', limited ? "skipped" : result)
         flush(out)
     end
 end
 
-"""Run one sample group at a time. Kill a call after `limit` seconds and skip the
-remaining calls in the group after `patience` timeouts. The first answer of a process may take
-longer, because Julia compiles the code that writes it as text."""
+"""Run one sample group at a time. Kill a call after `limit` seconds. A call that ends the process, as an index out of range
+inside `@inbounds` can, has the result `crashes`. Skip the remaining calls in the group after `patience` timeouts or one
+crash, because a new process takes seconds to start. The first answer of a process may take longer, because Julia compiles the
+code that writes it as text."""
 function samplepass(source, call, ends, flags; separate, limit=1.0, patience=(3, 2, 2))
     results = Dict{Int, Tuple{String, UInt64}}()
     next = 1
     killed = zeros(Int, length(ends))
     while next <= last(ends)
         cmd = `$(Base.julia_cmd()) --project=$(Base.active_project()) --startup-file=no $flags $(@__FILE__) --sample $(source.file) $(source.original) $call $next $(separate ? ["separate"] : [])`
-        process = open(pipeline(cmd; stderr=devnull))
+        errors = Pipe()
+        process = open(pipeline(cmd; stderr=errors))
+        close(errors.in)
         lines = Channel{String}(Inf)
         reader = @async (foreach(l -> put!(lines, l), eachline(process)); close(lines))
+        # Julia names the signal at once, and then takes seconds to print where it was.
+        crashed = Ref(false)
+        watcher = @async foreach(l -> crashed[] |= startswith(l, r"\[\d+\] signal \d+ "), eachline(errors))
         # To start, a process loads the file and its packages. That says nothing about the method.
         waiting = 600.0
+        ready = false
         while next <= last(ends)
-            if timedwait(() -> isready(lines) || !isopen(lines), waiting; pollint=0.002) !== :ok
+            ended = timedwait(() -> isready(lines) || !isopen(lines) || crashed[], waiting; pollint=0.002) === :ok
+            if !isready(lines)
+                ready || !ended || fail("Julia stopped before the first sample input")
+                ended && (results[next] = ("crashes", 0))
                 kill(process, Base.SIGKILL)
                 group = findfirst(>=(next), ends)
-                killed[group] += 1
+                killed[group] += ended ? patience[group] : 1
                 next = killed[group] < patience[group] ? next + 1 : ends[group] + 1
-                break
-            end
-            if !isready(lines)
-                success(process) || fail("Julia crashed or stopped with an error on a sample input. An index out of range inside `@inbounds` can do that")
-                next = last(ends) + 1
                 break
             end
             line = take!(lines)
             waiting = limit
             i, ns, result = split(line, '\t'; limit=3)
-            i == "0" && (waiting = 5limit; continue)
+            i == "0" && (ready = true; waiting = 5limit; continue)
             i == "error" && fail(result)
             next = parse(Int, i) + 1
-            results[next-1] = (result, parse(UInt64, ns))
+            result == "skipped" || (results[next-1] = (result, parse(UInt64, ns)))
         end
         # Every answer is there, or the next one needs a new process.
         kill(process, Base.SIGKILL)
         wait(reader)
+        wait(watcher)
     end
     results
 end
@@ -644,8 +687,9 @@ function sampled(source, call, types, timed, separate)
         result, _ = actual[i]
         other, ns = clock[i]
         # The theorems do not distinguish NaNs either.
-        result, unoptimized = withoutnans(result) == withoutnans(other) ? (other, nothing) : (result, other)
-        ns <= 50LONGEST && push!(samples_out, (; arguments=[x isa ViewSample ? argument(x) : join(tokens(t, x), ",") for (t, x) in zip(types, inputs[i])], result, unoptimized, nanoseconds=ns))
+        result, unoptimized = "crashes" in (result, other) ? ("crashes", nothing) :
+            withoutnans(result) == withoutnans(other) ? (other, nothing) : (result, other)
+        ns <= 50LONGEST && push!(samples_out, (; index=i, separate, arguments=[x isa ViewSample ? argument(x) : join(tokens(t, x), ",") for (t, x) in zip(types, inputs[i])], result, unoptimized, nanoseconds=ns))
     end
     (; signature=call, samples=samples_out, reason="")
 end
@@ -914,6 +958,7 @@ function translate(source, dir, modules)
     methods = NamedTuple[]
     layouts = NamedTuple[]
     assumptions = String[]
+    prints = (; constants=[], code=[])
     if !isempty(imports)
         closure = J2LTranslator.inferred_closure(entries, Method[], seeds, world, 10LARGEST_CLOSURE; valuetypes, prune=true, wanted=extra)
         functions, tags = String[], String[]
@@ -929,8 +974,18 @@ function translate(source, dir, modules)
         # Lean writes the file `no_objects` if it cannot prove what the objects of the session are.
         exported = J2LTranslator.export_world(target, J2LTranslator.session_methods(), closure, world, recorded;
                                               objects=!isfile(joinpath(dir, "no_objects")), largest=LARGEST_MEMORY)
+        prints = sessionprints(exported.e, closure)
         parallel_types(target, exported.e.typedefs)
-        J2LTranslator.emitfile(target, "Tables", ["Julia2Lean.Syntax"], ["def constantTables : List Nat := [$(join(constant_tables(exported.e), ", "))]"])
+        loops = String[]
+        for (m, stage, range) in exported.simd
+            reason = J2LTranslator.simd_message(m, !(Base.moduleroot(m.module) in (Base, Core)))
+            push!(loops, "($(exported.ids[m]), $stage, $(first(range)), $(last(range)), $(J2LTranslator.leanstr(reason)))")
+        end
+        ops = J2LTranslator.leanstr.(J2LTranslator.FLOAT_ARITHMETIC)
+        J2LTranslator.emitfile(target, "Tables", ["Julia2Lean.Syntax"], [
+            "def constantTables : List Nat := [$(join(constant_tables(exported.e), ", "))]",
+            "def simdBodies : List (Nat × Nat × Nat × Nat × String) := [$(join(loops, ", "))]",
+            "def floatingArithmetic : List String := [$(join(ops, ", "))]"])
         write_definitions(dir, modules, tags)
         isempty(used) || write_views(dir, modules, used)
         append!(assumptions, "the Lean type `$(typetext(v.type))`: $(assumption(v)). Laws say nothing about other objects"
@@ -949,7 +1004,7 @@ function translate(source, dir, modules)
             "modules" => [collect(string.(fullname(m))) for m in exported.e.modules]))
     end
     open(joinpath(dir, "sampling.toml"), "w") do io
-        TOML.print(io, Dict("timed" => timing, "separate" => changing))
+        TOML.print(io, Dict("timed" => timing, "separate" => changing, "constants" => prints.constants, "code" => prints.code))
     end
     open(joinpath(dir, "layouts.json"), "w") do io
         println(io, json(layouts))
@@ -957,18 +1012,20 @@ function translate(source, dir, modules)
     open(joinpath(dir, "import.json"), "w") do io
         println(io, json((; methods, warnings=[fetch(warnings); namenotices(); assumptions], refused=[(; signature=r.signature, reason=r.reason) for r in refused],
             cores=min(Sys.CPU_THREADS, something(tryparse(Int, get(ENV, "LEAN_NUM_THREADS", "")), Sys.CPU_THREADS)),
-            memory=Sys.total_memory() ÷ 2^30)))
+            memory=Sys.total_memory() ÷ 2^30, other_session=other_session())))
     end
 end
 
-"""Write `samples.json`: for each method of `source` that may be imported, what Julia returned. Before that, write the
+"""Compare the constants and the code of `source` with those of the process that exported them. Then write
+`samples.json`: for each method of `source` that may be imported, what Julia returned. Before that, write the
 samples of the first method to `Method1.json` as soon as they are there, and so on: the process that proves something
 about a method waits for its file."""
 function sampleall(source, dir)
     # The world that Lean compiles meanwhile is needed first.
     Sys.iswindows() || ccall(:nice, Cint, (Cint,), 10)
-    chosen, _ = choose(source)
     sampling = TOML.parsefile(joinpath(dir, "sampling.toml"))
+    checksession(sampling, !isfile(joinpath(dir, "no_objects")))
+    chosen, _ = choose(source)
     timing = sampling["timed"]
     calls = [(signature(code(c.path), c.types), c.types) for c in chosen]
     filter!(p -> haskey(timing, first(p)), calls)
@@ -1042,16 +1099,17 @@ end
 
 function main(args)
     VERSION == v"1.13.3" || fail("`import_julia` needs Julia 1.13.3, and this is Julia $VERSION")
-    if (length(args) in (5, 6) && args[1] == "--sample") || (length(args) == 4 && args[1] == "--trace")
+    if (length(args) in 5:7 && args[1] == "--sample") || (length(args) == 4 && args[1] == "--trace")
         load(args[2], args[3])
         out = stdout
         redirect_stdout(devnull)
         call = Meta.parse(args[4])
         f, types... = Core.eval.(Ref(Main), [x isa Expr && x.head === :(::) ? x.args[1] : x for x in call.args])
         args[1] == "--trace" && return Base.invokelatest(tracecall, f, types)
-        SEPARATE[] = length(args) == 6
+        SEPARATE[] = args[end] == "separate"
+        until = something(tryparse(Int, get(args, 6, "")), typemax(Int))
         try
-            Base.invokelatest(runsamples, f, types, parse(Int, args[5]), out)
+            Base.invokelatest(runsamples, f, types, parse(Int, args[5]), out, until)
         catch e
             e isa InterruptException && rethrow()
             println(out, "error\t0\t", replace(explain(e), '\n' => ' '))
@@ -1066,6 +1124,7 @@ function main(args)
         redirect_stdout(devnull)
         Base.invokelatest(recordobjects, args[4])
     elseif length(args) == 4 && args[1] == "--samples"
+        vary_session()
         Base.invokelatest(sampleall, load(args[2], args[3]), args[4])
     elseif length(args) == 5 && args[1] == "--check"
         Base.invokelatest(checkall, load(args[2], args[3]), args[4], parse(Cint, args[5]))

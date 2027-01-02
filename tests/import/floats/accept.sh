@@ -24,7 +24,7 @@ for f in plus minus_self square cancel square32; do
 done
 if grep -Eq 'computed in Lean|could not run|uses .sorry.|\(kernel\)|application type mismatch' "$work/build.log"; then exit 1; fi
 for f in large_log large_exp large_sin large_power; do
-  grep -Eq "$f\(.*not imported: .*(more than 20 seconds|too many values|does not model|cannot be translated|loop)|(imported |, )$f(,|;)" "$work/build.log"
+  grep -Eq "$f\(.*not imported: .*(more than 20 seconds|more than 4 GB|representation of an argument|too many values|does not model|cannot be translated|loop)|(imported |, )$f(,|;)" "$work/build.log"
 done
 for f in norm2 mixed_simd struct_simd array_sum; do
   grep -Eq "$f\\(.*not imported: .*@simd.*order.*loop" "$work/build.log"
@@ -56,6 +56,22 @@ cat "$work/checkedstructs.log"
 if grep -E 'BitVec|toNat|sorryAx|native_decide' "$work/checkedstructs.log"; then exit 1; fi
 if grep 'depends on axioms' "$work/checkedstructs.log" | grep -Ev "\\[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\\]$"; then exit 1; fi
 [ "$(grep -Ec "depends on axioms|does not depend on any axioms" "$work/checkedstructs.log")" = 20 ]
+# Each run of an operation chooses its NaN, so two runs on the same numbers can give different bits.
+lake build NaNLaws > "$work/nans.log" 2>&1 || { tail -120 "$work/nans.log"; exit 1; }
+grep -E 'imported |not imported' "$work/nans.log"
+for f in same_add same_mul same_add_bits same_mul_bits; do
+  grep -Eq "$f\\(.*not imported: .*NaN" "$work/nans.log"
+done
+[ "$(grep -c 'not imported: ' "$work/nans.log")" = 4 ]
+{
+  echo 'import NaNLaws'
+  for f in isnan_commutes total_equal total_equal.step; do echo "#print $f"; done
+  for theorem in isnan_commutes.agrees total_equal.agrees isnan_commutes_always; do echo "#print axioms $theorem"; done
+} > "$work/CheckNaNs.lean"
+lake env lean "$work/CheckNaNs.lean" > "$work/checkednans.log" 2>&1 || { cat "$work/checkednans.log"; exit 1; }
+cat "$work/checkednans.log"
+if grep -E 'BitVec|nans|sorryAx|native_decide' "$work/checkednans.log"; then exit 1; fi
+[ "$(grep -Ec "depends on axioms: \\[(propext|Classical.choice|Quot.sound)(, (propext|Classical.choice|Quot.sound))*\\]$|does not depend on any axioms" "$work/checkednans.log")" = 3 ]
 lake build ConversionLaws > "$work/conversions.log" 2>&1 || { tail -120 "$work/conversions.log"; exit 1; }
 grep -E 'imported |not imported' "$work/conversions.log"
 for f in open_i32 limit_i32 under_i32 limit_u32 under_u32 limit_i64 number_i32 open_bool limit_bool signed_bool byte_bool; do
@@ -80,9 +96,9 @@ laws='relu_nonnegative relu_nan plus_commutes plus_not_associative self_subtract
 {
   echo 'import FloatLaws'
   echo 'open Lean Elab Command'
-  echo 'partial def reachesCall (env : Environment) (n : Name) (depth : Nat) : Bool := n == ``J2L.callIn || (depth > 0 && (((env.find? n).bind (·.value?)).map fun v => v.getUsedConstants.any (reachesCall env · (depth - 1))).getD false)'
+  echo 'partial def reachesCall (env : Environment) (n : Name) (depth : Nat) : Bool := n == ``J2L.callInWith || (depth > 0 && (((env.find? n).bind (·.value?)).map fun v => v.getUsedConstants.any (reachesCall env · (depth - 1))).getD false)'
   for f in $methods; do
-    echo "run_cmd do let env ← getEnv; match env.find? \`$f.agrees with | none => throwError \"missing $f.agrees\" | some c => let used := c.type.getUsedConstants; unless used.contains \`$f && used.any (reachesCall env · 2) do throwError \"$f.agrees does not relate $f to J2L.callIn\""
+    echo "run_cmd do let env ← getEnv; match env.find? \`$f.agrees with | none => throwError \"missing $f.agrees\" | some c => let used := c.type.getUsedConstants; unless used.contains \`$f && used.any (reachesCall env · 3) do throwError \"$f.agrees does not relate $f to J2L.callInWith\""
     echo "#print $f"
     echo "#print axioms $f.agrees"
     echo "#print axioms $f.agreesWithNaNs"

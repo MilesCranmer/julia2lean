@@ -22,4 +22,5 @@ theorem quarter_eq (x : Float) : quarter x = x * 0.25 + 2.0 := rfl
 
 theorem at_half_eq (x : Float) : at_half x = (x == 0.5) := rfl
 
-theorem wide_limit_eq (x : Float) (h : ¬ x < 2147483648.0) : wide_limit x = 0 := by simp [wide_limit, h]
+theorem wide_limit_eq (x : Float) (h : ¬ x < 2147483648.0) : wide_limit x = 0 := by
+  unfold wide_limit; split <;> simp_all

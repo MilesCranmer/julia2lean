@@ -11,7 +11,7 @@ name = "translator"
 [[lean_lib]]
 name = "Julia2Lean"
 needs = ["translator"]
-moreLeanArgs = ["-M2000"]
+moreLeanArgs = ["-M3000"]
 # Native code for the runtime, so `#eval` replays run compiled instead of interpreted.
 precompileModules = true
 

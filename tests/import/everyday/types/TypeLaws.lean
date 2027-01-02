@@ -60,3 +60,8 @@ theorem absent_symbol (w : J2L.World) (id : Nat) (h : w.symbols[id]? = none)
 
 theorem nameless_empty : nameless "" = true ∧ nameless "é" = false := by decide +kernel
 theorem bytes_left_eq (s : String) (n : Int64) : bytes_left s n = n - s.utf8ByteSize.toInt64 := rfl
+theorem initial_bytes : initial "" = 0 ∧ initial "A" = 65 ∧ initial "é" = 195 := by decide +kernel
+
+theorem codepoint_values :
+    codepoint_ ⟨0x41000000⟩ = .ok 65 ∧ codepoint_ ⟨0xc3a90000⟩ = .ok 233 ∧
+    codepoint_ ⟨0x80000000⟩ = .error (.other "Base.InvalidCharError") := by decide +kernel

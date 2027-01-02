@@ -34,7 +34,7 @@ if grep -Eq '(^| )Built (Functions|Laws|TreeView|Spec|Statements)\b' "$log" || (
 echo "ok    unchanged build (${SECONDS} s)"
 bash review/proof-edit.sh "$log"
 functions='nodes depth constants hasconst hasops same'
-laws='Tree.exists Tree.exists_tidy Tree.height_le_count Tree.constantCount_le_count nodes_eq depth_eq constants_eq hasconst_eq depth_le_nodes constants_le_nodes hasconst_iff hasops_iff not_same_self same_zeros same_variables'
+laws='Tree.exists Tree.exists_sized Tree.height_le_count Tree.constantCount_le_count nodes_eq depth_eq constants_eq hasconst_eq depth_le_nodes constants_le_nodes hasconst_iff hasops_iff not_same_self same_zeros same_variables'
 {
   echo 'import Statements'
   echo 'open Lean Elab Command'

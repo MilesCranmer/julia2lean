@@ -133,6 +133,23 @@ def Builtin.name : Builtin → String
   | .ule_int => "ule_int" | .ult_int => "ult_int" | .urem_int => "urem_int"
   | .xor_int => "xor_int" | .zext_int => "zext_int" | .modifyStore => "the store of a modify builtin"
 
+/-- What a pointer names, independent of the address Julia chose for it. -/
+inductive Allocation where
+  | object (index : Nat)
+  | layout (index : Nat)
+  | session (index : Nat)
+  deriving Repr, DecidableEq
+
+/-- src/genericmemory.c: keep a memory reference in element units until a
+byte address is needed. Ordinary byte offsets have stride 1. -/
+structure Offset where
+  stride : Nat
+  index : Nat
+  deriving Repr, DecidableEq
+
+/-- src/runtime_intrinsics.c:jl_add_ptr. Address arithmetic wraps at 64 bits. -/
+def Offset.bytes (o : Offset) : Nat := o.stride * o.index % 2^64
+
 mutual
 
 /-- A Julia type, as a value of `Type`. -/
@@ -172,7 +189,8 @@ inductive Val where
   declaration order. -/
   | struct_ (ty : JType) (fields : List Val)
   /-- A reference to a heap object (mutable struct, `Memory`, `Array`, `Core.Box`).
-  Two `obj` values are `===` exactly when their addresses are equal. -/
+  Empty `Memory` objects of one type represent its shared instance
+  (src/genericmemory.c:jl_alloc_genericmemory). -/
   | obj (addr : Nat)
   /-- A type used as a value (`Int64`, `Rational`, `Union{Int8,UInt8}`, ...). -/
   | type_ (t : JType)
@@ -191,9 +209,9 @@ inductive Val where
   /-- A `Core.TypeName`: the name `World.typenames[id]` shared by a family of types, such
   as `Rational` for every `Rational{T}`. Two are `===` exactly when their ids are equal. -/
   | typeName (id : Nat)
-  /-- An Int64 or UInt64 obtained by bitcasting a pointer (base/boot.jl).
-  `p` retains the allocation and byte offset until code observes the number. -/
-  | address (ty : JType) (p : Nat)
+  /-- A pointer into an allocation, or the Int64 or UInt64 obtained by
+  bitcasting it (base/boot.jl). Plain numbers such as `C_NULL` use `bits`. -/
+  | pointer (ty : JType) (place : Allocation) (offset : Offset)
 
 end
 
@@ -477,9 +495,9 @@ inductive InitVal where
 inductive HeapDef where
   /-- A mutable struct and its fields in declaration order. -/
   | struct_ (ty : JType) (fields : List (Option InitVal))
-  /-- A `GenericMemory` and its elements; `isInstance` marks the type's shared empty
-  memory (`DataType.instance`). -/
-  | memory (ty : JType) (isInstance : Bool) (elements : List (Option Val))
+  /-- A `GenericMemory` and its elements. Empty memories in the image are
+  exported only for `DataType.instance` (src/staticdata.c). -/
+  | memory (ty : JType) (elements : List (Option Val))
   deriving Inhabited
 
 /-- Method-table bucket. Julia dispatch considers the methods of the callee's

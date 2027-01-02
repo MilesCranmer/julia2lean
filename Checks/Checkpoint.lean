@@ -39,6 +39,7 @@ open Lean
 deriving instance ToExpr for Builtin
 deriving instance ToExpr for JType, TParam, TVar, Val
 deriving instance ToExpr for FrameCode
+deriving instance ToExpr for ChoiceCount
 deriving instance ToExpr for IdMap
 deriving instance ToExpr for Outcome
 deriving instance ToExpr for Layout
@@ -108,7 +109,7 @@ unsafe def frameE (w : Expr) (fr : Frame) : MemoM Expr := do
 unsafe def stateE (w cfg : Expr) (s : State) : MemoM Expr := do
   pure (mkAppN (mkConst ``State.mk) #[w, cfg, toExpr s.heap,
     listE (mkConst ``Frame) (← s.frames.mapM (frameE w)), toExpr s.exceptions,
-    ← valE s.scope, toExpr s.control, toExpr s.muladds, toExpr s.nextTVar, toExpr s.bindings])
+    ← valE s.scope, toExpr s.control, toExpr s.choiceCount, toExpr s.nextTVar, toExpr s.bindings])
 
 open Elab Command Meta
 

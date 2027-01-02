@@ -1,0 +1,23 @@
+name = "object_laws"
+defaultTargets = ["Laws"]
+
+[[require]]
+name = "julia2lean"
+path = "../../.."
+
+[[input_file]]
+name = "functions.jl"
+
+[[input_file]]
+name = "changes.jl"
+
+[[lean_lib]]
+name = "Functions"
+needs = ["functions.jl"]
+
+[[lean_lib]]
+name = "Laws"
+
+[[lean_lib]]
+name = "Changes"
+needs = ["changes.jl"]

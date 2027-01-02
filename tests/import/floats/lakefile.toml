@@ -28,6 +28,16 @@ needs = ["structs.jl"]
 name = "StructLaws"
 
 [[input_file]]
+name = "nans.jl"
+
+[[lean_lib]]
+name = "NaNs"
+needs = ["nans.jl"]
+
+[[lean_lib]]
+name = "NaNLaws"
+
+[[input_file]]
 name = "conversions.jl"
 
 [[lean_lib]]

@@ -1,3 +1,4 @@
+import Julia2Lean.Import.Files
 import Julia2Lean.Import.Function
 import Julia2Lean.Import.Executed
 import Julia2Lean.Import.Summary
@@ -12,8 +13,8 @@ import Julia2Lean.Import.Summary
   Lean type of the result, or `_` if Julia does not infer it. `v` is the Julia function in `world`, and `call` is its name in Julia. It lists the code
   that the proof runs in `file.executed`, or the bodies that it needs and `world` lacks in
   `file.missing`. Both start with `signature`.
-* `julia_compare f "file"` runs `f` on inputs that Julia ran, and fails on a difference. It waits for the file for at
-  most an hour.
+* `julia_compare f "file"` runs `f` on inputs that Julia ran, and fails on a difference where `f` is defined.
+  It waits for the file for at most an hour.
 -/
 
 namespace J2L
@@ -24,11 +25,15 @@ structure JuliaMethod where
   name : Lean.Name
   /-- The function's name in Julia. -/
   call : String
+  /-- The call with its Julia argument types. -/
+  signature : String
   /-- The generated module that defines it. Next to it is the folder `source` with a copy of the
   Julia file. -/
   module : Lean.Name
   /-- If arguments have objects: what the function returns. -/
   effect : Option Import.Effect := none
+  /-- Where in the Julia code the result may be undefined, and why. -/
+  undefined : Array String := #[]
   deriving Inhabited
 
 open Lean in
@@ -37,15 +42,23 @@ initialize juliaMethods : SimplePersistentEnvExtension JuliaMethod (NameMap Juli
     addEntryFn := fun m x => m.insert x.name x
     addImportedFn := fun xss => xss.foldl (init := {}) fun m xs => xs.foldl (init := m) fun m x => m.insert x.name x }
 
-instance {α : Type} [JuliaText α] : JuliaText (Except JuliaError α) where
-  text
-    | .ok x => JuliaText.text x
-    | .error e => "throws " ++ e.typeName
-/-- A result that is text already. -/
-structure Described where
-  text : String
-instance : JuliaText Described := ⟨(·.text)⟩
+def JuliaMethod.undefinedSites (m : JuliaMethod) : String :=
+  String.join (m.undefined.toList.map fun site => s!"\n  {site}")
+
 def notEnded : String := "does not end"
+
+private def exceptionText {α : Type} (text : α → Option String) : Except JuliaError α → Option String
+  | .ok x => text x
+  | .error .undefined => none
+  | .error e => some ("throws " ++ e.typeName)
+
+private def loopText {α : Type} (text : α → Option String) : Option α → Option String
+  | some x => text x
+  | none => some notEnded
+
+instance {α : Type} [JuliaText α] : JuliaText (Except JuliaError α) where
+  text r := (exceptionText (some ∘ JuliaText.text) r).getD "undefined"
+
 instance {α : Type} [JuliaText α] : JuliaText (Option α) where
   text
     | some x => JuliaText.text x
@@ -55,14 +68,7 @@ namespace Import
 
 open Lean Meta Elab Command Term
 
-/-- The interpreter steps a method may take before the import gives up. -/
-def maxSteps : Nat := 10000
-
 syntax (name := juliaMethod) "julia_method " ident bracketedBinder* (&" returns " term:max)? " := " ident term:max str str str : command
-
-/-- The theorems that this file has so far. -/
-def ownTheorems (env : Environment) : List Name :=
-  env.constants.map₂.foldl (init := []) fun ns n c => if c matches .thmInfo _ then n :: ns else ns
 
 /-- What the function `n` of a linked method returns, if an argument has mutable objects. -/
 def linkedEffect? (n : Name) : MetaM (Option Effect) := do
@@ -87,21 +93,19 @@ def linkedEffect? (n : Name) : MetaM (Option Effect) := do
     let lines ← lines (Lean.mkConst (← realizeGlobalConstNoOverload world))
     unless lines.isEmpty do
       IO.FS.writeFile (folder / s!"{file.getString}.{extension}") ("\n".intercalate (signature.getString :: lines.toList))
-  let effect ← if result.isSome then pure none else runTermElabM fun _ => withOptions (Elab.async.set · false) <| elabBinders bs fun params => do
+  let (effect, undefined) ← if result.isSome then pure (none, #[]) else runTermElabM fun _ => withOptions (Elab.async.set · false) <| elabBinders bs fun params => do
     let world := Lean.mkConst (← realizeGlobalConstNoOverload world)
     let f ← instantiateMVars (← elabTermEnsuringType f (Lean.mkConst ``Val))
     addDecl (.defnDecl { name := n ++ `julia, levelParams := [], type := Lean.mkConst ``Val, value := f, hints := .abbrev, safety := .safe })
-    let effect ← try defineFunction n params world (Lean.mkConst (n ++ `julia)) maxSteps catch e =>
-      -- Julia's rules can say more about why the import stopped than the place where it did.
+    let effect ← try defineFunction n params world (Lean.mkConst (n ++ `julia)) catch e =>
       record "missing" missingCode
-      -- If a text decides the result, that is the reason, and not the code that makes the text.
-      unless (← textUse.get) matches .run do
-        try record "executed" (executedCode · (ownTheorems (← getEnv))) catch _ => pure ()
       throw e
-    record "executed" (executedCode · [n ++ `agrees])
     let axioms ← collectAxioms (n ++ `agrees)
     unless axioms.all (· ∈ [``propext, ``Classical.choice, ``Quot.sound]) do
       throwError "`{n}.agrees` depends on the axioms {axioms}"
+    -- Only a finished proof says which steps matter. A failed run also has
+    -- theorems for speculative calls and paths that it later discarded.
+    record "executed" (executedCode · [n ++ `agrees])
     return effect
   if let some result := result then
     if result matches `(_) then elabCommand (← `(julia_function $name $bs* := $world $f))
@@ -116,7 +120,7 @@ def linkedEffect? (n : Name) : MetaM (Option Effect) := do
         unless (← synthInstance? (mkApp (Lean.mkConst ``JuliaText) value)).isSome do
           throwError "it returns {result}, which no Lean type describes"
   let effect ← if result.isSome then liftTermElabM (linkedEffect? n) else pure effect
-  modifyEnv (juliaMethods.addEntry · { name := n, call := call.getString, module := (← getMainModule), effect })
+  modifyEnv (juliaMethods.addEntry · { name := n, call := call.getString, signature := signature.getString, module := (← getMainModule), effect, undefined })
 
 /-! ## Comparison with Julia -/
 
@@ -148,6 +152,9 @@ takes at least a cycle, so a call that ends in Julia ends within this limit. -/
 def passes (nanoseconds : Nat) : Nat := 10000 + 10 * nanoseconds
 
 structure Sample where
+  /-- Julia's index before slow samples were left out. Standalone `julia_compare` needs only the arguments. -/
+  index : Option Nat
+  separate : Option Bool
   arguments : Array String
   result : String
   /-- What Julia returns without optimization, if that is something else. -/
@@ -177,11 +184,12 @@ partial def endOf (run : Expr) : MetaM Expr := do
     if v.isAppOf ``Decidable.isTrue then endOf a else
       if v.isAppOf ``Decidable.isFalse then endOf b else throwError "undecided Julia sample branch"
   | (``loop, #[X, T, body, x]) =>
-    split (← endOf (body.consumeMData.beta #[x]))
+    split (← endOf (← applyLoopBody body x))
       (split · (fun x => endOf (mkApp4 (Lean.mkConst ``loop) X T body x)) fun t => return mkApp3 (Lean.mkConst ``Sum.inl [0,0]) T endTy t)
       fun o => return mkApp3 (Lean.mkConst ``Sum.inr [0,0]) T endTy o
   | (``after, #[_, U, r, next]) =>
     split (← endOf r) (follow next) fun o => return mkApp3 (Lean.mkConst ``Sum.inr [0,0]) U endTy o
+  | (``applied, #[_, _, body, x]) => endOf (body.beta #[x])
   | (``recursion, #[_, _, body, _, x]) => endOf (body.beta #[run.appFn!, x])
   | (``Option.some, #[_, result]) => return result
   | _ => throwError "no end in Julia sample"
@@ -223,8 +231,8 @@ def withoutPayloads (s : String) : String :=
     | [] => s
   drop "NaN32" (drop "NaN" s)
 
-private def sampleChoice (negative : Bool) (raw : Nat) : Option (Builtin → Nat → Nat → Bool × Nat) :=
-  some fun _ _ _ => (negative, raw)
+private def sampleChoice (negative : Bool) (raw : Nat) : NaNChoice :=
+  some fun _ => (negative, raw)
 
 /-- Is `ty` the type of an argument `fused`? -/
 def isFused (ty : Expr) : Bool := ty.isArrow && ty.bindingDomain!.isConstOf ``Nat && ty.bindingBody!.isConstOf ``Bool
@@ -247,7 +255,8 @@ def compareText (name : Name) (args : MetaM (Option (Array Expr))) (julia lean :
   let proof := Lean.mkConst (name ++ `_run)
   -- The proof holds whether two allocations share an address or not, and for every text.
   let never := Lean.mkConst ``neverSame
-  let args := #[← mkNone (← inferType never), never, Lean.mkConst ``emptyText] ++ args
+  let sizes ← mkNone (← whnf (Lean.mkConst ``MemcmpSizes)).appArg!
+  let args := #[← mkNone (← inferType never), never, Lean.mkConst ``emptyText, sizes] ++ args
   let matchesRaw (choice : Expr) : MetaM Bool := do
     let run ← inferType (mkAppN (mkApp3 proof choice (toExpr true) (roundingE rounding)) args)
     let b ← rawReturn run.appArg!
@@ -279,6 +288,21 @@ where go : Nat → List Int → Array α → Array α × List Int
   | 0, l, xs => (xs, l)
   | n + 1, l, xs => go n (r l).2 (xs.push (r l).1)
 
+/-- Two dimensions followed by the elements in column order. -/
+def readMatrix {α : Type} (r : SampleReader α) : SampleReader (JuliaMatrix α) :=
+  readThen (readNumber Int.toNat) fun rows => readThen (readNumber Int.toNat) fun cols => fun l =>
+    let rec go : (n : Nat) → List Int → (xs : Array α) → xs.size + n = rows * cols → JuliaMatrix α × List Int
+      | 0, l, xs, h => (⟨rows, cols, xs, h⟩, l)
+      | n + 1, l, xs, h => go n (r l).2 (xs.push (r l).1) (by rw [Array.size_push]; omega)
+    go (rows * cols) l #[] (Nat.zero_add _)
+
+/-- A reference slot: 0 for an unset slot, 1 followed by the value otherwise. -/
+def readSlot {α : Type} (r : SampleReader α) : SampleReader (Option α) :=
+  readCase (readConstant none) [readThen r fun x => readConstant (some x)]
+
+def readMemory {α : Type} (r : SampleReader α) : SampleReader (JuliaMemory α) :=
+  readThen (readMany r) fun xs => readConstant ⟨xs⟩
+
 /-- The function that reads a value of the type `t`: `SampleReader t` -/
 partial def DataTy.reader (t : DataTy) : MetaM Expr := do
   let whole (parts : List DataTy) (make : List Expr → Expr) : MetaM Expr := do
@@ -295,9 +319,14 @@ partial def DataTy.reader (t : DataTy) : MetaM Expr := do
   | .string => mkAppM ``readNumber #[Lean.mkConst ``textOfNumber]
   | .symbol => withLocalDeclD `n (Lean.mkConst ``Int) fun n => do
       mkAppM ``readNumber #[← mkLambdaFVars #[n] (mkApp (Lean.mkConst ``JuliaSymbol.mk) (mkApp (Lean.mkConst ``textOfNumber) n))]
-  | .vector t => do
-    let some t ← DataTy.of? t.E | throwError "a sample of the type {t.E}"
-    mkAppM ``readMany #[← t.reader]
+  | .vector e | .matrix e => do
+    let some a ← DataTy.of? e.E | throwError "a sample of the type {e.E}"
+    mkAppM (if t matches .matrix _ then ``readMatrix else ``readMany) #[← a.reader]
+  | .memory e => do
+    let some t ← DataTy.of? e.E | throwError "a sample of the type {e.E}"
+    let reader ← t.reader
+    let slot ← if e.memoryElem.isAppOf ``Option then mkAppM ``readSlot #[reader] else pure reader
+    mkAppM ``readMemory #[slot]
   | .nothing => mkAppM ``readConstant #[Lean.mkConst ``Unit.unit]
   | .typeValue name => mkAppM ``readConstant #[Lean.mkConst (name ++ `mk)]
   | .tuple parts => whole parts fun xs => tupleE ((parts.map (·.E)).zip xs)
@@ -311,11 +340,13 @@ partial def DataTy.reader (t : DataTy) : MetaM Expr := do
     mkAppM ``readCase #[first, ← mkListLit (← inferType first) others]
   | _ => throwError "a sample of the type {t.E}"
 
-/-- The result `value` of the function of `m` for the arguments `args`, as `outcome` in `translator/import.jl` writes it:
+def resultTextType : Expr := mkApp (Lean.mkConst ``Option [0]) (Lean.mkConst ``String)
+
+/-- `none` only for `.error .undefined`. Otherwise the text of `outcome` in `translator/import.jl`:
 what Julia returns, and after a return the contents of every argument that has objects, changed or not. -/
 partial def resultText (m : JuliaMethod) (args : Array Expr) (value : Expr) : MetaM Expr := do
-  let some effect := m.effect | mkAppM ``JuliaText.text #[value]
   let described (r : Expr) : MetaM Expr := do
+    let some effect := m.effect | mkAppM ``JuliaText.text #[r]
     let types := componentTypes effect.parts.length (← inferType r)
     let parts := effect.parts.zip (projections types r)
     let returned ← match effect.returned with
@@ -330,19 +361,22 @@ partial def resultText (m : JuliaMethod) (args : Array Expr) (value : Expr) : Me
       if hasObjects then
         texts := mkStrLit s!"; argument {i + 1} is then " :: texts
         texts := (← mkAppM ``JuliaText.text #[(parts.lookup (some i)).getD a]) :: texts
-    mkAppM ``Described.mk #[← mkAppM ``String.join #[← mkListLit (Lean.mkConst ``String) texts.reverse]]
+    mkAppM ``String.join #[← mkListLit (Lean.mkConst ``String) texts.reverse]
   let rec inside (value : Expr) : MetaM Expr := do
     let ty ← whnfR (← inferType value)
-    let map (f : Name) (ty : Expr) : MetaM Expr := do mkAppM f #[← withLocalDeclD `r ty fun r => do mkLambdaFVars #[r] (← inside r), value]
+    let wrap (f : Name) (ty : Expr) : MetaM Expr := do
+      let text ← withLocalDeclD `r ty fun r => do mkLambdaFVars #[r] (← inside r)
+      mkAppM f #[text, value]
     match ty.getAppFnArgs with
-    | (``Option, #[ty]) => map ``Option.map ty
-    | (``Except, #[_, ty]) => map ``Except.map ty
-    | _ => described value
-  mkAppM ``JuliaText.text #[← inside value]
+    | (``Option, #[ty]) => wrap ``loopText ty
+    | (``Except, #[_, ty]) => wrap ``exceptionText ty
+    | (``ExceptT, #[_, _, _]) => inside (← mkAppM ``ExceptT.run #[value])
+    | _ => mkSome (Lean.mkConst ``String) (← described value)
+  inside value
 
 /-- Compile the method once, with the choices for `muladd`, the numbers in the arguments and the loop limit as
 parameters. -/
-unsafe def sampleFunction (m : JuliaMethod) (value : Expr) (types : Array DataTy) (fuses : Bool) : MetaM ((Nat → Bool) → List Int → Nat → String) := do
+unsafe def sampleFunction (m : JuliaMethod) (value : Expr) (types : Array DataTy) (fuses : Bool) : MetaM ((Nat → Bool) → List Int → Nat → Option String) := do
   let inputs := mkApp (Lean.mkConst ``List [0]) (Lean.mkConst ``Int)
   let choice ← mkArrow (Lean.mkConst ``Nat) (Lean.mkConst ``Bool)
   let f ← withLocalDeclD `fused choice fun fused => withLocalDeclD `numbers inputs fun xs => withLocalDeclD `limit (Lean.mkConst ``Nat) fun limit => do
@@ -353,8 +387,8 @@ unsafe def sampleFunction (m : JuliaMethod) (value : Expr) (types : Array DataTy
         mkAppM ``readThen #[← t.reader, next]
     let read ← go types.toList (if fuses then #[fused] else #[])
     mkLambdaFVars #[fused, xs, limit] (← mkAppM ``Prod.fst #[mkApp read xs])
-  evalExpr ((Nat → Bool) → List Int → Nat → String)
-    (← mkArrow choice (← mkArrow inputs (← mkArrow (Lean.mkConst ``Nat) (Lean.mkConst ``String)))) f
+  evalExpr ((Nat → Bool) → List Int → Nat → Option String)
+    (← mkArrow choice (← mkArrow inputs (← mkArrow (Lean.mkConst ``Nat) resultTextType))) f
 
 /-- Julia writes a tree in preorder, with a constructor index followed by its arguments.
 Use the inductive declaration, rather than the heap layout, to read the sample. -/
@@ -376,10 +410,81 @@ private partial def readSample (ty : Expr) (tokens : List String) : MetaM (Expr 
     let some n := number? token | throwError "`{token}` is not a Julia number"
     return (← sampleArgument ty (toExpr n), rest)
 
+/-- Run one call against the source and project of the import. -/
+def callJulia (folder : System.FilePath) (mode : String) (more : Array String) (seconds : Nat)
+    (flags : Array String := #[]) : IO (Option Finished) := do
+  let original ← IO.FS.readFile (folder / "path")
+  let source := folder / "source" / (System.FilePath.mk original).fileName.getD "source.jl"
+  let (cmd, args) ← juliaCommand (← IO.FS.readFile (folder / "project"))
+  let translator ← translatorFolder
+  let args := args ++ #["--startup-file=no"] ++ flags ++ #[(translator / "import.jl").toString]
+  let run (more : Array String) (seconds : Nat) := runJobs #[{ name := `julia, needs := #[], start := spawn cmd (args ++ more) }] 1 seconds IO.checkCanceled
+  -- Julia compiles the translator when it runs it for the first time, which takes longer than a call may.
+  if let some library := translator.parent then
+    unless ← (library / ".lake" / "build" / "julia").pathExists do discard <| run #["--compile"] 600
+  let done ← run (#[mode, source.toString, original] ++ more) seconds
+  return (done.find? `julia).getD none
+
+/-- A previous call with undefined behaviour can damage the process that runs the samples. Repeat just
+this input in a fresh Julia process for each optimization setting. -/
+private def isolatedSample (folder : System.FilePath) (m : JuliaMethod) (s : Sample) : MetaM (Option Sample) := do
+  let (some index, some separate) := (s.index, s.separate) | throwError "missing sample information for {m.signature}"
+  let i := toString index
+  let args := #[m.signature, i, i] ++ (if separate then #["separate"] else #[])
+  let run (flags : Array String) : MetaM (Option (String × Nat)) := do
+    let some f ← callJulia folder "--sample" args 20 flags | throwError "Julia timed out on sample {i} of {m.signature} in isolation"
+    if f.exitCode != 0 then throwError "Julia crashed on sample {i} of {m.signature} in isolation (exit {f.exitCode})"
+    for line in f.stdout.splitOn "\n" do
+      match line.trimAscii.toString.splitOn "\t" with
+      | ["error", _, reason] => throwError "Julia could not run sample {i} of {m.signature}: {reason}"
+      | [j, ns, text] =>
+        if j != i then continue
+        if text == "skipped" then return none
+        let some ns := ns.toNat? | throwError "invalid Julia timing for sample {i} of {m.signature}"
+        return some (text, ns)
+      | _ => continue
+    throwError "Julia gave no result for sample {i} of {m.signature} in isolation"
+  let optimized ← run #[]
+  let unoptimized ← run #["-O0"]
+  match optimized, unoptimized with
+  | none, none => return none
+  | some (result, nanoseconds), none | none, some (result, nanoseconds) =>
+    return some { s with result, unoptimized := none, nanoseconds }
+  | some (result, _), some (other, nanoseconds) =>
+    if withoutPayloads result == withoutPayloads other then
+      return some { s with result := other, unoptimized := none, nanoseconds }
+    return some { s with result, unoptimized := some other, nanoseconds }
+
+private structure Comparisons where
+  compared : Nat := 0
+  undefined : Nat := 0
+  likely : Nat × Nat := (0, 0)
+
+/-- Only a defined result can disagree. An isolated call is authoritative only for the import's own
+samples, never for a file the user supplied to `julia_compare`. -/
+private def compareSample (folder : System.FilePath) (m : JuliaMethod) (s : Sample) (counts : Comparisons)
+    (fuses : Bool) (run : Nat → Option String)
+    (compare : Sample → String → MetaM (Except MessageData Comparisons)) : MetaM Comparisons := do
+  let check (s : Sample) : MetaM (Except MessageData Comparisons) := do
+    let some text := run s.nanoseconds | return .ok { counts with undefined := counts.undefined + 1 }
+    if s.result == "crashes" || s.unoptimized == some "crashes" then
+      return .error m!"Julia crashed at {m.call}({", ".intercalate s.arguments.toList})"
+    if let (false, some other) := (fuses, s.unoptimized) then
+      return .error m!"Julia gives different results with and without optimization at \
+        {m.call}({", ".intercalate s.arguments.toList}): {s.result} and {other}"
+    compare s text
+  match ← check s with
+  | .ok counts => return counts
+  | .error reason =>
+    if m.undefined.isEmpty || m.module != (← getMainModule) then throwError reason
+    let some fresh ← isolatedSample folder m s | return counts
+    match ← check fresh with
+    | .ok counts => return counts
+    | .error reason => throwError reason
+
 /-- Check the readable recursive functions directly. The primitive executor's `_run`
 uses a different argument list and knows nothing about addresses on a heap. -/
-private unsafe def compareTrees (m : JuliaMethod) (types : Array Expr) (samples : Array Sample) : MetaM Unit := do
-  let strings := Lean.mkConst ``String
+private unsafe def compareTrees (folder : System.FilePath) (m : JuliaMethod) (types : Array Expr) (samples : Array Sample) : MetaM Comparisons := do
   let calls ← samples.mapM fun s => do
     unless s.arguments.size == types.size do throwError "wrong number of arguments to `{m.name}`"
     let args ← types.mapIdxM fun i ty => do
@@ -387,10 +492,14 @@ private unsafe def compareTrees (m : JuliaMethod) (types : Array Expr) (samples 
       unless rest.isEmpty do throwError "extra data in the Julia sample for {ty}"
       return arg
     resultText m args (mkAppN (Lean.mkConst m.name) args)
-  let results ← evalExpr (Array String) (mkApp (Lean.mkConst ``Array [0]) strings) (← mkArrayLit strings calls.toList)
-  for s in samples, text in results do
-    unless text == s.result || withoutPayloads text == withoutPayloads s.result && !(text == "NaN" || text == "NaN32") || ((text == "NaN" || text == "NaN32") && (nanBits? s.result text).isSome) do
-      throwError "{m.name} disagrees with Julia at {m.call}({", ".intercalate s.arguments.toList}): {s.result} in Julia, {text} in Lean"
+  let results ← evalExpr (Array (Option String)) (mkApp (Lean.mkConst ``Array [0]) resultTextType) (← mkArrayLit resultTextType calls.toList)
+  let mut counts : Comparisons := {}
+  for s in samples, result in results do
+    counts ← compareSample folder m s counts false (fun _ => result) fun s text => do
+      unless text == s.result || withoutPayloads text == withoutPayloads s.result && !(text == "NaN" || text == "NaN32") || ((text == "NaN" || text == "NaN32") && (nanBits? s.result text).isSome) do
+        return .error m!"{m.name} disagrees with Julia at {m.call}({", ".intercalate s.arguments.toList}): {s.result} in Julia, {text} in Lean"
+      return .ok { counts with compared := counts.compared + 1 }
+  return counts
 
 syntax (name := juliaCompare) "julia_compare " ident str : command
 
@@ -407,52 +516,57 @@ syntax (name := juliaCompare) "julia_compare " ident str : command
   let samples ← ofExcept (Json.parse (← IO.FS.readFile file) >>= fromJson? (α := Array Sample))
   if samples.isEmpty then
     throwError "no call of it ends quickly in Julia, so the import has nothing to compare it with"
-  runTermElabM fun _ => do
+  let counts ← runTermElabM fun _ => do
     let some value := (← getConstInfo name).value? | throwError "`{name}` has no value"
     let types ← forallTelescope (← inferType value) fun xs _ => xs.mapM fun x => do inferType x
     let fuses := types[0]?.any isFused
     let types := if fuses then types.drop 1 else types
-    unless fuses do
-      if let some s := samples.find? (·.unoptimized.isSome) then
-        throwError "Julia gives different results with and without optimization at \
-          {m.call}({", ".intercalate s.arguments.toList}): {s.result} and {s.unoptimized.get!}"
     if ← types.anyM fun ty => do return (← viewOf? ty).isSome then
-      return ← compareTrees m types samples
+      return ← compareTrees folder m types samples
     let parts ← types.mapM fun ty => do
       let some t ← DataTy.of? ty | throwError "`{ty}` does not stand for a Julia type"
       return t
     let plain := parts.all (· matches .prim _)
     let run ← sampleFunction m value parts fuses
     let recursive := usesAny (← getEnv) [``recursion] name
-    -- Compiled code mostly rounds in the same way for all arguments.
-    let mut likely := (0, 0)
+    let mut counts : Comparisons := {}
     for s in samples do
       unless s.arguments.size == types.size do throwError "wrong number of arguments to `{name}`"
       let args ← (s.arguments.toList.flatMap fun a => (a.splitOn ",").filter (!·.isEmpty)).mapM fun a => do
         let some n := number? a | throwError "`{a}` is not a number"
         return n
-      let text := run (fusedBy likely.1 likely.2) args (passes s.nanoseconds)
-      -- Julia has another limit, and compiled code can leave out memory that nothing uses.
-      if text == "throws Core.OutOfMemoryError" then continue
-      -- Too many calls inside each other to repeat them here.
-      if recursive && text == notEnded then continue
-      let actualArgs : MetaM (Option (Array Expr)) := if !plain then pure none else some <$> types.mapIdxM fun i ty => do
-        if ty.isConstOf ``Float then return rawArgument 64 args[i]!.toNat
-        if ty.isConstOf ``Float32 then return rawArgument 32 args[i]!.toNat
-        sampleArgument ty (toExpr args[i]!)
-      for julia in #[s.result] ++ s.unoptimized.toArray do
-        if ← compareText name actualArgs julia text likely then continue
-        let other ← if !fuses then pure none else roundings.findM? fun r => do
-          return ← compareText name actualArgs julia (run (fusedBy r.1 r.2) args (passes s.nanoseconds)) r
-        if let some r := other then
-          likely := r
-          continue
-        let shown := types.mapIdx fun i ty =>
-          if ty.isConstOf ``Float then floatArgument 64 args[i]!.toNat
-          else if ty.isConstOf ``Float32 then floatArgument 32 args[i]!.toNat
-          else s.arguments[i]!
-        throwError "{name} disagrees with Julia at {m.call}({", ".intercalate shown.toList}): {said julia} in Julia, {said text} in Lean\
-          {if fuses then ", and no other rounding of its `muladd`s gives Julia's result" else ""}"
+      -- Compiled code mostly rounds in the same way for all arguments.
+      let eval (ns : Nat) := run (fusedBy counts.likely.1 counts.likely.2) args (passes ns)
+      counts ← compareSample folder m s counts fuses eval fun s text => do
+        -- Julia has another limit, and compiled code can leave out memory that nothing uses.
+        if text == "throws Core.OutOfMemoryError" then return .ok counts
+        -- Too many calls inside each other to repeat them here.
+        if recursive && text == notEnded then return .ok counts
+        let actualArgs : MetaM (Option (Array Expr)) := if !plain then pure none else some <$> types.mapIdxM fun i ty => do
+          if ty.isConstOf ``Float then return rawArgument 64 args[i]!.toNat
+          if ty.isConstOf ``Float32 then return rawArgument 32 args[i]!.toNat
+          sampleArgument ty (toExpr args[i]!)
+        let mut likely := counts.likely
+        for julia in #[s.result] ++ s.unoptimized.toArray do
+          if ← compareText name actualArgs julia text counts.likely then continue
+          let other ← if !fuses then pure none else roundings.findM? fun r => do
+            let some other := run (fusedBy r.1 r.2) args (passes s.nanoseconds) | return false
+            compareText name actualArgs julia other r
+          if let some r := other then
+            likely := r
+            continue
+          let shown := types.mapIdx fun i ty =>
+            if ty.isConstOf ``Float then floatArgument 64 args[i]!.toNat
+            else if ty.isConstOf ``Float32 then floatArgument 32 args[i]!.toNat
+            else s.arguments[i]!
+          return .error m!"{name} disagrees with Julia at {m.call}({", ".intercalate shown.toList}): {said julia} in Julia, {said text} in Lean\
+            {if fuses then ", and no other rounding of its `muladd`s gives Julia's result" else ""}"
+        return .ok { counts with compared := counts.compared + 1, likely }
+    return counts
+  if counts.undefined == samples.size then
+    throwError "`{name}` returns `undefined` on every sample, so there is nothing to compare with Julia.{m.undefinedSites}"
+  if m.module == (← getMainModule) then
+    IO.FS.writeFile (file.withExtension "compared") (toString counts.compared)
 where
   said (s : String) : String := if s.startsWith "throws" || s.startsWith "does" then s!"it {s}" else s!"it is {s}"
 

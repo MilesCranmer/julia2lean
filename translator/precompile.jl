@@ -13,6 +13,9 @@ if ccall(:jl_generating_output, Cint, ()) == 1
             pick(a::Int, i::Int) = [a, 2][i]
             scale(x::Int; by=2) = x * by
             twice(x) = x + x
+            const ORIGIN = Sides(0, 1)
+            const SIZES = [1, 2]
+            const NAMES = Dict(:a => 1)
             mutable struct Link; value::Int; next::Union{Nothing,Link}; end
             links(l::Union{Nothing,Link}) = l === nothing ? 0 : 1 + links(l.next)
             link(l::Union{Nothing,Link}, x::Int) = Link(x, l)
@@ -58,6 +61,11 @@ if ccall(:jl_generating_output, Cint, ()) == 1
                     outcome(f, (treeinput(viewkey(view), first(viewcodes(view))),))
                 end
                 doubtfulinput()
+            end
+            Base.invokelatest() do
+                checksession(TOML.parsefile(joinpath(dir, "sampling.toml")), true)
+                foreach(name -> constantprint(Examples, name, true), (:ORIGIN, :SIZES, :NAMES))
+                codeprint([only(Base.methods(Examples.area))], "", true)
             end
             touch(joinpath(dir, "proved"))
             Base.invokelatest(checkall, source, dir, getpid())

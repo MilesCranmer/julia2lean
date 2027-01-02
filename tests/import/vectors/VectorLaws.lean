@@ -12,20 +12,15 @@ theorem sum_next (v : Array Int64) (k : Nat) (h : k < v.size) : (v.toList.take (
 
 theorem total_eq (v : Array Int64) (small : v.size < 2 ^ 62) : total v = some v.toList.sum := by
   have h : v.size < 2 ^ 63 := by omega
-  obtain ⟨h0, h1, -⟩ := v.size_conditions h
-  have first (hv : 0 < v.size) : v.getAt 1 = (v.toList.take 1).sum := by
-    rw [sum_next v 0 hv, ← v.getAt_toInt64 hv h]; exact (Int64.zero_add _).symm
-  simp only [total, h0, h1]
+  simp only [total, (v.size_conditions h).1]
   split
   · simp_all
-  split
-  · refine whileLoop_through (fun k => (v.getAt (k + 2).toInt64, (k + 3).toInt64, (v.toList.take (k + 1)).sum)) (v.size - 2) ?_ ?_ ?_
-    · rw [first (by omega)]; rfl
-    · intro k hk
-      simp only [total.step, ite_eq_left ((Nat.toInt64_le (by omega) h).mpr (by omega : k + 3 ≤ v.size)), sum_next v (k + 1) (by omega), v.getAt_toInt64 (k := k + 1) (by omega) h, Nat.toInt64_add_one]
-    · simp only [total.step, ite_eq_right (Nat.not_toInt64_le (a := v.size - 2 + 3) (by omega) h (by omega))]
-      rw [v.getAt_toInt64 (k := v.size - 2 + 1) (by omega) h, ← sum_next, List.take_of_length_le (by simp; omega)]
-  · rw [first (by omega), List.take_of_length_le (by simp; omega)]
+  refine whileLoop_through (fun k => (v.getAt (k + 1).toInt64, (k + 2).toInt64, (v.toList.take k).sum)) (v.size - 1) ?_ ?_ ?_
+  · simp; exact ⟨rfl, rfl⟩
+  · intro k hk
+    simp only [total.step, ite_eq_left ((Nat.toInt64_le (by omega) h).mpr (by omega : k + 2 ≤ v.size)), sum_next v k (by omega), v.getAt_toInt64 (k := k) (by omega) h, Nat.toInt64_add_one]
+  · simp only [total.step, ite_eq_right (Nat.not_toInt64_le (a := v.size - 1 + 2) (by omega) h (by omega))]
+    rw [v.getAt_toInt64 (k := v.size - 1) (by omega) h, ← sum_next, List.take_of_length_le (by simp; omega)]
 
 theorem total_false : ¬∀ v, total v = some 0 := by refute
 
@@ -51,38 +46,22 @@ theorem isMax_next {v : Array Int64} {k : Nat} {m : Int64} (h : IsMax v k m) (hk
 theorem largest_isMax (v : Array Int64) (small : v.size < 2 ^ 62) (ne : v.size ≠ 0) :
     ∃ r, largest v = some r ∧ ∃ m, r = .ok m ∧ IsMax v v.size m := by
   have h : v.size < 2 ^ 63 := by omega
-  obtain ⟨h0, -, -, -, h2, -, h2'⟩ := v.size_conditions h
+  obtain ⟨h0, -, -, -, h2, -⟩ := v.size_conditions h
   have one : IsMax v 1 (v.getAt 1) := by
     rw [show v.getAt 1 = v[0] from v.getAt_toInt64 (by omega) h]
     exact ⟨⟨0, by omega, by omega, rfl⟩, fun j _ hj => by obtain rfl : j = 0 := by omega
                                                           exact Int64.le_refl _⟩
-  simp only [largest, h0, ne, ite_false, h2, h2']
+  simp only [largest, h0, ne, ite_false, h2]
   split
-  · rename_i two
-    have e : v.getAt 2 = v[1] := v.getAt_toInt64 (k := 1) (by omega) h
-    have next := isMax_next one two
-    rw [← e] at next
-    split <;> rename_i hlt <;> simp only [hlt, ite_true, ite_false] at next <;> split
-    · rename_i hs; exact ⟨_, rfl, _, rfl, hs ▸ next⟩
-    · refine whileLoop_passes (fun k x => x.2 = (k + 1).toInt64 ∧ k < v.size ∧ IsMax v k x.1) _ v.size ?_ ?_ 2 ⟨rfl, by omega, next⟩
-      · rintro k ⟨m, _⟩ y ⟨rfl, hk, max⟩ he
-        have := isMax_next max hk
-        simp only [largest.step, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
-        split at he <;> split at he <;> cases he <;> simp_all only [ite_true, ite_false, Nat.toInt64_add_one, true_and, and_true] <;> omega
-      · rintro k ⟨m, _⟩ r ⟨rfl, hk, max⟩ he
-        have := isMax_next max hk
-        simp only [largest.step, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
-        split at he <;> split at he <;> cases he <;> exact ⟨_, rfl, by simp_all⟩
-    · rename_i hs; exact ⟨_, rfl, _, rfl, hs ▸ next⟩
-    · refine whileLoop_passes (fun k x => x.1 = (k + 1).toInt64 ∧ k < v.size ∧ IsMax v k x.2) _ v.size ?_ ?_ 2 ⟨rfl, by omega, next⟩
-      · rintro k ⟨_, m⟩ y ⟨rfl, hk, max⟩ he
-        have := isMax_next max hk
-        simp only [largest.step2, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
-        split at he <;> split at he <;> cases he <;> simp_all only [ite_true, ite_false, Nat.toInt64_add_one, true_and, and_true] <;> omega
-      · rintro k ⟨_, m⟩ r ⟨rfl, hk, max⟩ he
-        have := isMax_next max hk
-        simp only [largest.step2, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
-        split at he <;> split at he <;> cases he <;> exact ⟨_, rfl, by simp_all⟩
+  · refine whileLoop_passes (fun k x => x.1 = (k + 1).toInt64 ∧ k < v.size ∧ IsMax v k x.2) _ v.size ?_ ?_ 1 ⟨rfl, by omega, one⟩
+    · rintro k ⟨_, m⟩ y ⟨rfl, hk, max⟩ he
+      have := isMax_next max hk
+      simp only [largest.step, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
+      split at he <;> split at he <;> cases he <;> simp_all only [ite_true, ite_false, Nat.toInt64_add_one, true_and, and_true] <;> omega
+    · rintro k ⟨_, m⟩ r ⟨rfl, hk, max⟩ he
+      have := isMax_next max hk
+      simp only [largest.step, v.getAt_toInt64 hk h, Nat.toInt64_inj (by omega : k + 1 < 2 ^ 63) h] at he
+      split at he <;> split at he <;> cases he <;> exact ⟨_, rfl, by simp_all⟩
   · exact ⟨_, rfl, _, rfl, by rw [show v.size = 1 by omega]; exact one⟩
 
 theorem largest_empty : largest #[] = some (.error .BoundsError) := rfl
@@ -228,49 +207,37 @@ theorem negated_eq (v : Array Bool) (small : v.size < 2 ^ 62) : negated v = some
 
 theorem anytrue_eq (v : Array Bool) (small : v.size < 2 ^ 62) : anytrue v = some (decide (true ∈ v)) := by
   have h : v.size < 2 ^ 63 := by omega
-  obtain ⟨h0, h1, -⟩ := v.size_conditions h
   have at_ (k : Nat) (hk : k < v.size) : v.getAt (k + 1).toInt64 = v[k] := v.getAt_toInt64 hk h
-  have first (hv : 0 < v.size) : v.getAt 1 = v[0] := at_ 0 hv
-  simp only [anytrue, h0, h1]
+  simp only [anytrue, (v.size_conditions h).1]
   split
   · rename_i e; simp [Array.eq_empty_of_size_eq_zero e]
-  rw [first (by omega)]
-  split
-  · rename_i e; simp [← e]
-  rename_i no
-  split
-  · obtain ⟨r, hr, e⟩ := whileLoop_passes (step := fun x => anytrue.step v x.fst x.snd)
-      (fun k x => x.2 = (k + 2).toInt64 ∧ ∃ h : k < v.size, x.1 = v[k] ∧ ∀ j (h : j < v.size), j < k → v[j] = false) (· = decide (true ∈ v)) v.size
-      (by
-        rintro k ⟨b, _⟩ y ⟨rfl, hk, rfl, before⟩ he
-        simp only [anytrue.step, Nat.toInt64_le (by omega : k + 2 < 2 ^ 63) h] at he
-        split at he
-        · cases he
-        split at he <;> cases he
-        rename_i here more
-        refine ⟨hk, Nat.toInt64_add_one _, by omega, at_ (k + 1) (by omega), fun j hj hjk => ?_⟩
-        by_cases e : j = k
-        · subst e; simpa using here
-        · exact before j hj (by omega))
-      (by
-        rintro k ⟨b, _⟩ r ⟨rfl, hk, rfl, before⟩ he
-        simp only [anytrue.step, Nat.toInt64_le (by omega : k + 2 < 2 ^ 63) h] at he
-        split at he
-        · rename_i here; cases he; simp [← here]
-        split at he <;> cases he
-        rename_i here last
-        refine (decide_eq_false fun hx => ?_).symm
-        obtain ⟨j, hj, e⟩ := Array.mem_iff_getElem.mp hx
-        by_cases hjk : j = k
-        · subst hjk; exact here e
-        · exact absurd (e.symm.trans (before j hj (by omega))) (by decide)) 1 (x := (v.getAt 2, 3))
-      ⟨rfl, by omega, at_ 1 (by omega), fun j _ hj => by obtain rfl : j = 0 := by omega
-                                                         simpa using no⟩
-    rw [hr, e]
-  · congr 1; symm; refine decide_eq_false fun hx => ?_
-    obtain ⟨j, hj, e⟩ := Array.mem_iff_getElem.mp hx
-    obtain rfl : j = 0 := by omega
-    exact no e
+  obtain ⟨r, hr, e⟩ := whileLoop_passes (step := fun x => anytrue.step v x.fst x.snd)
+    (fun k x => x.2 = (k + 2).toInt64 ∧ ∃ h : k < v.size, x.1 = v[k] ∧ ∀ j (h : j < v.size), j < k → v[j] = false) (· = decide (true ∈ v)) v.size
+    (by
+      rintro k ⟨b, _⟩ y ⟨rfl, hk, rfl, before⟩ he
+      simp only [anytrue.step, Nat.toInt64_le (by omega : k + 2 < 2 ^ 63) h] at he
+      split at he
+      · cases he
+      split at he <;> cases he
+      rename_i here more
+      refine ⟨hk, Nat.toInt64_add_one _, by omega, at_ (k + 1) (by omega), fun j hj hjk => ?_⟩
+      by_cases e : j = k
+      · subst e; simpa using here
+      · exact before j hj (by omega))
+    (by
+      rintro k ⟨b, _⟩ r ⟨rfl, hk, rfl, before⟩ he
+      simp only [anytrue.step, Nat.toInt64_le (by omega : k + 2 < 2 ^ 63) h] at he
+      split at he
+      · rename_i here; cases he; simp [← here]
+      split at he <;> cases he
+      rename_i here last
+      refine (decide_eq_false fun hx => ?_).symm
+      obtain ⟨j, hj, e⟩ := Array.mem_iff_getElem.mp hx
+      by_cases hjk : j = k
+      · subst hjk; exact here e
+      · exact absurd (e.symm.trans (before j hj (by omega))) (by decide)) 0 (x := (v.getAt 1, 2))
+    ⟨rfl, by omega, at_ 0 (by omega), by omega⟩
+  rw [hr, e]
 
 theorem switch_twice (v w : Array Bool) (i : Int64) (hv : v.size < 2 ^ 63) (h : switch! v i = .ok w) : switch! w i = .ok v := by
   unfold switch! at h; split at h <;> cases h

@@ -164,7 +164,7 @@ private def parseCase (view : Name) (stx : TSyntax ``viewCase) : CommandElabM (V
   -- layout at the use site, where two imports must not silently pick one world.
   let atId := mkIdent (view ++ `At)
   let mono := mkIdent (view ++ `At.mono)
-  let tidy := mkIdent (view ++ `exists_tidy)
+  let sized := mkIdent (view ++ `exists_sized)
   let existsId := mkIdent (view ++ `exists)
   let layout := mkIdent (type ++ `At.layout)
   let l := mkIdent `layout
@@ -179,12 +179,12 @@ private def parseCase (view : Name) (stx : TSyntax ``viewCase) : CommandElabM (V
   elabCommand (← `(theorem $mono:ident ($heap:ident $heap':ident : Heap) ($e:ident : Heap.Extends $heap $heap')
       ($v:ident : Val) ($t:ident : $id) {$l:ident : View.Layout $id} ($h:ident : $atId $heap $v $t $l) :
       $atId $heap' $v $t $l := ($l).mono $heap $heap' $e $v $t $h))
-  elabCommand (← `(theorem $tidy:ident ($t:ident : $id) ($l:ident : View.Layout $id := by exact $layout) :
-      ∃ h v, $atId h v $t $l ∧ Heap.Tidy ($l).world h ∧ Array.size h = ($l).heapSize $t :=
-    ($l).exists_tidy $t))
+  elabCommand (← `(theorem $sized:ident ($t:ident : $id) ($l:ident : View.Layout $id := by exact $layout) :
+      ∃ h v, $atId h v $t $l ∧ Array.size h = ($l).heapSize $t :=
+    ($l).exists_sized $t))
   elabCommand (← `(theorem $existsId:ident ($t:ident : $id) ($l:ident : View.Layout $id := by exact $layout) :
       ∃ h v, $atId h v $t $l := by
-    obtain ⟨h, v, p, _⟩ := $tidy $t $l
+    obtain ⟨h, v, p, _⟩ := $sized $t $l
     exact ⟨h, v, p⟩))
   modifyEnv (viewSpecs.addEntry · { type, module, toml })
 
@@ -397,7 +397,7 @@ private def defineLayout (world : Ident) (layout : Layout) (short : Bool) : Comm
   let atId := mkIdent (names ++ `At)
   let size := mkIdent (names ++ `heapSize)
   let alloc := mkIdent (names ++ `allocate)
-  let tidy := mkIdent (names ++ `exists_tidy)
+  let sized := mkIdent (names ++ `exists_sized)
   let existsId := mkIdent (names ++ `exists)
   let mono := mkIdent (names ++ `At.mono)
   let model := mkIdent (names ++ `At.layout)
@@ -498,7 +498,7 @@ private def defineLayout (world : Ident) (layout : Layout) (short : Bool) : Comm
     let lemmas ← equations.mapM fun eq => `(Parser.Tactic.simpLemma| $eq:ident)
     steps := steps ++ (← match object with
       | some o => pure <| #[← `(tactic| let $a := Array.size $last)] ++ lets.reverse ++ #[← `(tactic| let o := $o),
-          ← `(tactic| have $grown0 : Heap.Grown $world $last (Array.push $last o) := Heap.Grown.push _ (o := o) rfl),
+          ← `(tactic| have $grown0 : Heap.Grown $world $last (Array.push $last o) := Heap.Grown.push _ (o := o)),
           ← `(tactic| refine ⟨Array.push $last o, .obj $a, $grown, ?_, $witness⟩)]
       | none => pure <| lets.reverse ++ #[← `(tactic| have $grown0 : Heap.Grown $world $last $last := Heap.Grown.refl _ _),
           ← `(tactic| refine ⟨$last, _, $grown, ?_, $witness⟩)])
@@ -516,10 +516,10 @@ private def defineLayout (world : Ident) (layout : Layout) (short : Bool) : Comm
     Array.size h' = Array.size h + $size t ∧ $atId h' v t)
   elabCommand (← `(theorem $alloc:ident ($t:ident : $view) : $motive $t :=
     $(mkIdent (`_root_ ++ typeName ++ `rec)) (motive := $motive) $minors* $t))
-  elabCommand (← `(theorem $tidy:ident ($t:ident : $view) :
-      ∃ h v, $atId h v $t ∧ Heap.Tidy $world h ∧ Array.size h = $size $t := by
-    obtain ⟨h, v, g, s, p⟩ := $alloc $t #[]
-    exact ⟨h, v, p, g.tidy (by intro i o m hi; simp at hi), by simpa using s⟩))
+  elabCommand (← `(theorem $sized:ident ($t:ident : $view) :
+      ∃ h v, $atId h v $t ∧ Array.size h = $size $t := by
+    obtain ⟨h, v, _, s, p⟩ := $alloc $t #[]
+    exact ⟨h, v, p, by simpa using s⟩))
   for i in layout.into do
     let views := juliaViews.getState (← getEnv)
     let some target := views[← typeOf i.name]? | throwError "no layout for `{i.name}`"
@@ -533,11 +533,11 @@ private def defineLayout (world : Ident) (layout : Layout) (short : Bool) : Comm
     modifyEnv (juliaEmbeddings.addEntry · { source := own.at_, target := target.at_, function, theorem_ := thm })
   unless short do
     elabCommand (← `(theorem $existsId:ident ($t:ident : $view) : ∃ h v, $atId h v $t := by
-      obtain ⟨h, v, p, _⟩ := $tidy $t
+      obtain ⟨h, v, p, _⟩ := $sized $t
       exact ⟨h, v, p⟩))
     return
   elabCommand (← `(noncomputable def $model:ident : View.Layout $view :=
-    ⟨$world, $atId, $size, $mono, $tidy⟩))
+    ⟨$world, $atId, $size, $mono, $sized⟩))
   elabCommand (← `(theorem $existsId:ident ($t:ident : $view) : ∃ h v, $atId h v $t :=
     $(mkCIdent (typeName ++ `exists)) $t $model))
   -- A hypothesis from an agreement theorem uses the concrete predicate. Let

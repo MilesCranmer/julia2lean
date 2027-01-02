@@ -84,7 +84,7 @@ private theorem get?_setBits_ne (n : Nat) : ∀ (t : IdMap α) (j k : Nat) (v : 
       simp only [setBits_zero, setBits_even, setBits_odd, get?_zero, get?_even, get?_odd, root, even, odd] <;>
       first | exact absurd rfl h | exact ih _ _ _ _ (by omega)
 
-private theorem setBits_setBits (n : Nat) : ∀ (t : IdMap α) (k : Nat) (u v : Option α),
+theorem setBits_setBits (n : Nat) : ∀ (t : IdMap α) (k : Nat) (u v : Option α),
     setBits n (setBits n t k u) k v = setBits n t k v := by
   induction n with
   | zero => intros; rfl
@@ -93,7 +93,7 @@ private theorem setBits_setBits (n : Nat) : ∀ (t : IdMap α) (k : Nat) (u v : 
     rcases key_cases k with rfl | ⟨i, rfl⟩ | ⟨i, rfl⟩ <;>
       simp only [setBits_zero, setBits_even, setBits_odd, root, even, odd, ih]
 
-private theorem setBits_comm (m : Nat) : ∀ (n : Nat) (t : IdMap α) (j k : Nat) (u v : Option α), j ≠ k →
+theorem setBits_comm (m : Nat) : ∀ (n : Nat) (t : IdMap α) (j k : Nat) (u v : Option α), j ≠ k →
     setBits n (setBits m t j u) k v = setBits m (setBits n t k v) j u := by
   induction m with
   | zero => intros; rfl
@@ -120,6 +120,10 @@ private theorem setBits_get (n : Nat) : ∀ (t : IdMap α) (k : Nat) (v : α), t
       · rw [get?_even] at h; rw [setBits_even, ih _ _ _ h]; rfl
       · rw [get?_odd] at h; rw [setBits_odd, ih _ _ _ h]; rfl
 
+theorem get?_set_self (t : IdMap α) (k : Nat) (v : Option α) : (t.set k v)[k]? = v := get?_setBits_self _ _ _ _ (Nat.lt_succ_self k)
+
+theorem get?_set_ne (t : IdMap α) {j k : Nat} (h : j ≠ k) (v : Option α) : (t.set k v)[j]? = t[j]? := get?_setBits_ne _ _ _ _ _ h
+
 theorem get?_insert_self (t : IdMap α) (k : Nat) (v : α) : (t.insert k v)[k]? = some v := get?_setBits_self _ _ _ _ (Nat.lt_succ_self k)
 
 theorem get?_insert_ne (t : IdMap α) {j k : Nat} (h : j ≠ k) (v : α) : (t.insert k v)[j]? = t[j]? := get?_setBits_ne _ _ _ _ _ h
@@ -143,13 +147,27 @@ variable {α : Type}
 def writeBytes (m : IdMap α) (base : Nat) (bs : List (Nat × α)) : IdMap α :=
   bs.foldl (fun m b => m.insert (base + b.1) b.2) m
 
-private theorem insert_writeBytes (base k : Nat) (v : α) : ∀ (bs : List (Nat × α)) (m : IdMap α),
-    (∀ b ∈ bs, k ≠ base + b.1) → (writeBytes m base bs).insert k v = writeBytes (m.insert k v) base bs
+private theorem set_writeBytes (base k : Nat) (v : Option α) : ∀ (bs : List (Nat × α)) (m : IdMap α),
+    (∀ b ∈ bs, k ≠ base + b.1) → (writeBytes m base bs).set k v = writeBytes (m.set k v) base bs
   | [], _, _ => rfl
   | b :: bs, m, h => by
-    show (writeBytes (m.insert _ _) base bs).insert k v = writeBytes ((m.insert k v).insert _ _) base bs
-    rw [insert_writeBytes base k v bs _ fun a ha => h a (List.mem_cons_of_mem _ ha),
-      IdMap.insert_comm _ (h b List.mem_cons_self)]
+    show (writeBytes (m.insert _ _) base bs).set k v = writeBytes ((m.set k v).insert _ _) base bs
+    rw [set_writeBytes base k v bs _ fun a ha => h a (List.mem_cons_of_mem _ ha)]
+    exact congrArg (fun t => writeBytes t base bs)
+      (IdMap.setBits_comm (base + b.1 + 1) (k + 1) m _ _ (some b.2) v (h b List.mem_cons_self).symm)
+
+private theorem insert_writeBytes (base k : Nat) (v : α) (bs : List (Nat × α)) (m : IdMap α)
+    (h : ∀ b ∈ bs, k ≠ base + b.1) : (writeBytes m base bs).insert k v = writeBytes (m.insert k v) base bs :=
+  set_writeBytes base k (some v) bs m h
+
+private theorem clear_writeBytes (base p : Nat) (bs : List (Nat × α)) : ∀ (ks : List Nat) (m : IdMap α),
+    (∀ k ∈ ks, ∀ b ∈ bs, p + k ≠ base + b.1) →
+    ks.foldl (fun t k => t.set (p + k) none) (writeBytes m base bs) =
+      writeBytes (ks.foldl (fun t k => t.set (p + k) none) m) base bs
+  | [], _, _ => rfl
+  | k :: ks, m, h => by
+    rw [List.foldl_cons, List.foldl_cons, set_writeBytes _ _ _ _ _ (h k List.mem_cons_self),
+      clear_writeBytes base p bs ks _ fun a ha => h a (List.mem_cons_of_mem _ ha)]
 
 private theorem writeBytes_comm (p q : Nat) (as : List (Nat × α)) : ∀ (bs : List (Nat × α)) (m : IdMap α),
     (∀ a ∈ as, ∀ b ∈ bs, p + a.1 ≠ q + b.1) →
@@ -175,7 +193,7 @@ private theorem writeBytes_writeBytes (base : Nat) : ∀ (as bs : List (Nat × �
     intro x hx e
     exact hd.1 (List.mem_map.mpr ⟨x, hx, by have := h.1; omega⟩)
 
-private theorem get?_writeBytes (base : Nat) : ∀ (bs : List (Nat × α)) (m : IdMap α),
+theorem get?_writeBytes (base : Nat) : ∀ (bs : List (Nat × α)) (m : IdMap α),
     (bs.map (·.1)).Nodup → ∀ b ∈ bs, (writeBytes m base bs)[base + b.1]? = some b.2
   | [], _, _, _, h => absurd h List.not_mem_nil
   | a :: as, m, hd, b, hb => by
@@ -226,37 +244,23 @@ structure Coding (E : Type) where
   bytes : E → List (Nat × UInt8)
   refs : E → List (Nat × Val) := fun _ => []
 
-mutual
-  /-- The offsets of the bytes of the numbers in a layout without unions. `refOffsets` gives those of its references. -/
-  def byteOffsets (l : Layout) : List Nat :=
-    match l with
-    | .bits _ n => List.range' 0 ((n + 7) / 8)
-    | .struct_ _ offsets fields => byteOffsetsFields offsets fields
-    | _ => []
-  termination_by structural l
-
-  def byteOffsetsFields (offsets : List Nat) (fs : List Layout) : List Nat :=
-    match fs, offsets with
-    | l :: fs, off :: offs => (byteOffsets l).map (off + ·) ++ byteOffsetsFields offs fs
-    | _, _ => []
-  termination_by structural fs
-end
-
 /-- The offset of the word with the byte `k`. -/
 def wordOf (k : Nat) : Nat := k - k % 8
 
-/-- The cells hold no address, and references only at the offsets where the layout `l` of the elements has them. -/
+/-- The cells hold no address, and references only at the offsets where the layout `l` of the elements has them.
+Clearing a reference can leave empty nodes in the address map; for plain bytes we keep both maps empty because
+the interpreter checks their sizes before writing to a string. -/
 def Cells.Fit (size : Nat) (l : Layout) (c : Cells) : Prop :=
-  c.addresses = .empty ∧ (refOffsets l = [] → c.refs = .empty) ∧
+  (∀ k : Nat, c.addresses[k]? = none) ∧ (refOffsets l = [] → c.refs = .empty ∧ c.addresses = .empty) ∧
     ∀ (k : Nat) (v : Val), c.refs[k]? = some v → k % size ∈ refOffsets l
 
 theorem fit_empty {size : Nat} {l : Layout} : Cells.Fit size l ⟨.empty, .empty, .empty⟩ :=
-  ⟨rfl, fun _ => rfl, fun _ _ h => nomatch h⟩
+  ⟨fun _ => rfl, fun _ => ⟨rfl, rfl⟩, fun _ _ h => nomatch h⟩
 
 /-- From `base` on, `c` has room for a value with bytes at the offsets `bs` and references at the offsets `rs`: the words of
 the bytes hold no reference, and each reference gets a whole word. -/
 structure Cells.Room (c : Cells) (base : Nat) (bs rs : List Nat) : Prop where
-  addresses : c.addresses = .empty
+  addresses : ∀ k : Nat, c.addresses[k]? = none
   free : ∀ b ∈ bs, c.refs[wordOf (base + b)]? = none
   aligned : ∀ r ∈ rs, (base + r) % 8 = 0
   apart : ∀ b ∈ bs, ∀ r ∈ rs, wordOf (base + b) ≠ base + r
@@ -389,11 +393,14 @@ theorem Stores.apart (S : C.Stores w l val) : ∀ b ∈ byteOffsets l, ∀ r ∈
 
 theorem Stores.refs_word (S : C.Stores w l val) : ∀ r ∈ refOffsets l, r % 8 = 0 := (placed_of S.placed).refs_word
 
+theorem fit_clearPadding {size : Nat} {l : Layout} {c : Cells} (h : Cells.Fit size l c) (base : Nat) :
+    Cells.Fit size l (c.clearPadding base size l) := h
+
 theorem fit_put (S : C.Stores w l val) {c : Cells} (h : Cells.Fit C.size l c) (i : Nat) (x : E) : Cells.Fit C.size l (C.put c i x) := by
   refine ⟨h.1, fun e => ?_, fun k v hk => ?_⟩
   · have hr := S.refs_at x
     rw [e] at hr
-    show writeBytes c.refs _ (C.refs x) = _
+    show writeBytes c.refs _ (C.refs x) = _ ∧ c.addresses = _
     rw [List.map_eq_nil_iff.mp hr]
     exact h.2.1 e
   · by_cases hx : ∃ b ∈ C.refs x, k = C.size * i + b.1
@@ -439,7 +446,7 @@ theorem Stores.encode_element (S : C.Stores w l val) {c : Cells} (h : Cells.Fit 
 theorem Stores.decode_element (S : C.Stores w l val) {c : Cells} (h : Cells.Fit C.size l c) {r : Region} (hb : r.bytes = c.bytes)
     (hr : r.ref = fun k => c.refs[k]?) (ha : r.address = fun k => c.addresses[k]?) {i : Nat} {x : E}
     (there : C.There c.bytes (fun k => c.refs[k]?) (C.size * i) x) : J2L.decode w r (C.size * i) l = .ok (some (val x)) :=
-  S.decode r _ x (fun k => by rw [ha, h.1]; rfl) (hr ▸ (S.room h i).free) (by rw [hb, hr]; exact there)
+  S.decode r _ x (ha ▸ h.1) (hr ▸ (S.room h i).free) (by rw [hb, hr]; exact there)
 
 theorem Stores.load_element (S : C.Stores w l val) {c : Cells} (h : Cells.Fit C.size l c) {r : Region} (hb : r.bytes = c.bytes)
     (hr : r.ref = fun k => c.refs[k]?) (ha : r.address = fun k => c.addresses[k]?) {i : Nat} {x : E}
@@ -457,7 +464,29 @@ theorem Stores.load_element (S : C.Stores w l val) {c : Cells} (h : Cells.Fit C.
 theorem Stores.element_there (S : C.Stores w l val) {c : Cells} (h : Cells.Fit C.size l c) {i : Nat} {x : E}
     (hd : J2L.decode w (cellsRegion {} 0 c) (C.size * i) l = .ok (some (val x))) :
     C.There c.bytes (fun k => c.refs[k]?) (C.size * i) x :=
-  S.decoded (cellsRegion {} 0 c) _ x (fun k => by show c.addresses[k]? = none; rw [h.1]; rfl) (S.room h i).free rfl hd
+  S.decoded (cellsRegion {} 0 c) _ x h.1 (S.room h i).free rfl hd
+
+private theorem clearPadding_put (S : C.Stores w l val) (c : Cells) (i j : Nat) (x : E) :
+    (C.put c i x).clearPadding (C.size * j) C.size l = C.put (c.clearPadding (C.size * j) C.size l) i x := by
+  simp only [put, write, Cells.clearPadding]
+  rw [clear_writeBytes]
+  intro k hk b hb
+  have hp : k < C.size ∧ k ∉ byteOffsets l := by
+    cases l <;> simp [padding, byteOffsets, List.mem_range'_1] at hk ⊢ <;>
+      first | exact hk | exact ⟨hk.1, hk.2.1⟩ | omega
+  by_cases h : j = i
+  · subst j
+    intro e
+    exact hp.2 (Nat.add_left_cancel e ▸ S.bytes_mem hb)
+  · exact apart h hp.1 (S.inside x b hb)
+
+/-- Clearing one element's padding leaves the field bytes of every element intact. -/
+theorem clearPadding_fill (S : C.Stores w l val) (c : Cells) (off : Nat) (xs : Array E) (j : Nat) :
+    (C.fill c off xs).clearPadding (C.size * j) C.size l = C.fill (c.clearPadding (C.size * j) C.size l) off xs := by
+  unfold fill
+  induction xs.toList generalizing off c with
+  | nil => rfl
+  | cons x xs ih => rw [fillFrom, fillFrom, ih, clearPadding_put S]
 
 private theorem put_comm (S : C.Stores w l val) (c : Cells) {i j : Nat} (h : i ≠ j) (x y : E) :
     C.put (C.put c i x) j y = C.put (C.put c j y) i x := by
@@ -535,6 +564,36 @@ theorem fill_part (S : C.Stores w l val) (c : Cells) (off i j : Nat) (xs : Array
 
 theorem fill_take (S : C.Stores w l val) (c : Cells) (off n : Nat) (xs : Array E) :
     C.fill c off xs = C.fill (C.fill c off xs) off (xs.extract 0 n) := fill_part S c off 0 n xs
+
+theorem fill_overwrite (S : C.Stores w l val) (c : Cells) (off j : Nat) (xs part : Array E) (hj : j ≤ xs.size) :
+    C.fill (C.fill c off xs) (off + j) part =
+      C.fill (C.fill c off xs) off (xs.extract 0 j ++ part ++ xs.extract (j + part.size) xs.size) := by
+  have leftFirst (a b : List E) (i : Nat) (d : Cells) :
+      C.fillFrom i (a ++ b) d = C.fillFrom (i + a.length) b (C.fillFrom i a d) := by
+    induction a generalizing i d with
+    | nil => rfl
+    | cons x a ih =>
+      rw [List.cons_append, fillFrom, fillFrom, ih, List.length_cons, Nat.add_right_comm, Nat.add_assoc]
+  have rightFirst (a b : List E) (i : Nat) (d : Cells) :
+      C.fillFrom i (a ++ b) d = C.fillFrom i a (C.fillFrom (i + a.length) b d) := by
+    induction a generalizing i d with
+    | nil => rfl
+    | cons x a ih =>
+      rw [List.cons_append, fillFrom, fillFrom, ih, List.length_cons, Nat.add_right_comm, Nat.add_assoc,
+        put_fillFrom S x b _ _ _ (by omega)]
+  have len : (xs.extract 0 j).toList.length = j := by rw [Array.length_toList, Array.size_extract]; omega
+  have pre := fill_take S c off j xs
+  have post := fill_part S c off (j + part.size) xs.size xs
+  unfold fill at pre post ⊢
+  rw [Array.toList_append, Array.toList_append, List.append_assoc, leftFirst, len, ← pre, rightFirst, Array.length_toList,
+    Nat.add_assoc, ← post]
+
+/-- `fill_overwrite` for elements `i` to `i + k` of a vector. -/
+theorem fill_splice (S : C.Stores w l val) (c : Cells) (off i j k : Nat) (xs ys : Array E) (hj : j ≤ xs.size) (hi : i + k ≤ ys.size) :
+    C.fill (C.fill c off xs) (off + j) (#[] ++ ys.extract i (i + k)) =
+      C.fill (C.fill c off xs) off (xs.extract 0 j ++ ys.extract i (i + k) ++ xs.extract (j + k) xs.size) := by
+  have size : (ys.extract i (i + k)).size = k := by rw [Array.size_extract]; omega
+  rw [Array.empty_append, fill_overwrite S c off j xs _ hj, size]
 
 theorem fill_pop (S : C.Stores w l val) (c : Cells) (off : Nat) (xs : Array E) :
     C.fill c off xs = C.fill (C.fill c off xs) off xs.pop := by
@@ -619,10 +678,9 @@ private theorem foldlM_same {α β : Type} (f : β → α → Result β) (b : β
     rw [List.foldlM_cons, h a List.mem_cons_self]
     exact foldlM_same f b as fun x hx => h x (List.mem_cons_of_mem _ hx)
 
-private theorem release_free {c : Cells} {base k : Nat} (h : c.addresses = .empty)
+private theorem release_free {c : Cells} {base k : Nat} (ha : ∀ m : Nat, c.addresses[m]? = none)
     (hf : ∀ j < k, c.refs[wordOf (base + j)]? = none) : c.release base k = .ok c := by
   have hw := words_of (p := fun m => c.refs[m]? = none) hf
-  have ha : ∀ m : Nat, c.addresses[m]? = none := fun m => by rw [h]; rfl
   unfold Cells.release
   split
   · rfl
@@ -669,7 +727,7 @@ theorem bitsCoding_storesAt {w : World} {t : JType} {n k : Nat} (hn : (n + 7) / 
     encode := by
       intro heap base x c room
       have := writeLE_eq base ((n + 7) / 8) 0 x.toNat c
-      simp only [J2L.encode, beq_self_eq_true, ite_true, ht, Bool.false_and, Cells.store, bind, Result.bind, pure,
+      simp only [J2L.encode, beq_self_eq_true, ite_true, Cells.store, bind, Result.bind, pure,
         release_free room.addresses fun j hj => room.free j (offset hj)]
       exact congrArg Result.ok this
     decode := by
@@ -763,10 +821,9 @@ theorem refCoding_stores {E : Type} {val : E → Val} {w : World} (h : ∀ x, co
   noAddress := h
   encode := by
     intro heap base x c room
-    obtain ⟨bytes, refs, addresses⟩ := c
-    obtain rfl : addresses = .empty := room.addresses
     have hb : base % 8 = 0 := room.aligned 0 List.mem_cons_self
-    simp only [J2L.encode, h, hb, Bool.false_eq_true, ite_false, beq_self_eq_true, ite_true]
+    simp only [J2L.encode, h, hb, Bool.false_eq_true, ite_false, beq_self_eq_true, ite_true,
+      Cells.setRef, Option.isNone_some, Bool.false_and, room.addresses, Option.isSome_none]
     rfl
   decode := by
     intro r base x _ _ there

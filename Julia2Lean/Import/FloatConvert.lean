@@ -14,7 +14,7 @@ def Rounding.op : Rounding → Builtin
   | .nearest => .rint_llvm
 
 def Import.roundPayload (cfg : Config) (mode : Rounding) (n : Nat) (a : BitVec n) : BitVec n :=
-  BitVec.ofNat n (chosenNaN cfg mode.op n
+  BitVec.ofNat n (chosenNaN cfg n
     (if isNaNBits n a.toNat then quietNaN n a.toNat else roundFloatBits mode.op n a.toNat))
 
 def round64 (mode : Rounding) (x : Float) : Float :=
@@ -268,7 +268,7 @@ private theorem convert64_32_nan (b : Nat) (h : isNaNBits 64 b = true) :
   exact quiet_nan_parts 32 (b / 2^(64 - 1)) _ rfl hp
 
 theorem read64_fpext (cfg : Config) (a : BitVec 32) :
-    read64 (BitVec.ofNat 64 (chosenNaN cfg .fpext 64 (convertFloatBits 32 64 a.toNat))) = fpext (read32 a) := by
+    read64 (BitVec.ofNat 64 (chosenNaN cfg 64 (convertFloatBits 32 64 a.toNat))) = fpext (read32 a) := by
   rw [read64_chosen]
   unfold fpext
   by_cases h : isNaNBits 32 a.toNat = true
@@ -278,7 +278,7 @@ theorem read64_fpext (cfg : Config) (a : BitVec 32) :
   · rw [show (read32 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read32_bits a h)]
 
 theorem read32_fptrunc (cfg : Config) (a : BitVec 64) :
-    read32 (BitVec.ofNat 32 (chosenNaN cfg .fptrunc 32 (convertFloatBits 64 32 a.toNat))) = fptrunc (read64 a) := by
+    read32 (BitVec.ofNat 32 (chosenNaN cfg 32 (convertFloatBits 64 32 a.toNat))) = fptrunc (read64 a) := by
   rw [read32_chosen]
   unfold fptrunc
   by_cases h : isNaNBits 64 a.toNat = true
@@ -288,7 +288,7 @@ theorem read32_fptrunc (cfg : Config) (a : BitVec 64) :
   · rw [show (read64 a).toBits.toNat = a.toNat from congrArg BitVec.toNat (read64_bits a h)]
 
 def fmaPayload (cfg : Config) (n : Nat) (a b c : BitVec n) : BitVec n :=
-  BitVec.ofNat n (chosenNaN cfg .fma_float n
+  BitVec.ofNat n (chosenNaN cfg n
     (if cfg.targetArch == .aarch64 && infTimesZero n a.toNat b.toNat &&
         isNaNBits n c.toNat && c.toNat / 2^(fractionBits n - 1) % 2 == 1 then
       defaultNaN cfg n
@@ -299,8 +299,8 @@ def fmaPayload (cfg : Config) (n : Nat) (a b c : BitVec n) : BitVec n :=
 theorem fp_fma (heap : Heap) (t : JType) (cfg : Config) (n : Nat) (a b c : BitVec n) :
     (if cfg.targetArch == .aarch64 && infTimesZero n a.toNat b.toNat &&
         isNaNBits n c.toNat && c.toNat / 2^(fractionBits n - 1) % 2 == 1 then
-       Result.ok (floatBitsVal t n (chosenNaN cfg .fma_float n (defaultNaN cfg n)))
-     else Result.ok (floatBitsVal t n (chosenNaN cfg .fma_float n
+       Result.ok (floatBitsVal t n (chosenNaN cfg n (defaultNaN cfg n)))
+     else Result.ok (floatBitsVal t n (chosenNaN cfg n
        (match propagatedNaN cfg n [c.toNat, a.toNat, b.toNat] with
         | some q => quietNaN n q
         | none => fmaBits cfg n a.toNat b.toNat c.toNat)))).bind

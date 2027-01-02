@@ -1,4 +1,5 @@
 import Julia2Lean.Import.Execute
+import Julia2Lean.Import.PlaceWorld
 
 /-!
 # What the methods of a file share
@@ -91,14 +92,73 @@ where
     let (``Result.ok, #[_, a]) := r.getAppFnArgs | throwError "it has no value:{indentExpr r}"
     return a
 
-/-- `julia_shared world` proves `startHeap`: what the objects of the session are. -/
+/-! The translator splits the method and global tries at named subtrees, and the list
+of layouts into functions that prepend a chunk to a tail. Check each part in its own
+declaration so the kernel can release the intermediate terms. Keep the declarations
+only if the kernel accepts the whole proof. -/
+
+private abbrev WorldProof := StateT Environment (OptionT MetaM)
+
+private def worldPart (name : Name) (type value : Expr) : WorldProof Expr := do
+  let decl := Declaration.thmDecl { name, levelParams := [], type, value }
+  let depth := (maxRecDepth.get (← getOptions)).toUSize
+  match (← get).addDeclCore 0 depth decl none with
+  | .ok env => set env; return mkConst name
+  | .error (.declTypeMismatch ..) | .error (.appTypeMismatch ..)
+  | .error .deepRecursion | .error .excessiveMemory | .error .deterministicTimeout => failure
+  | .error e => ofExceptKernelException (.error e)
+
+private def exportedField (e : Expr) : MetaM Expr := do
+  let some proj ← unfoldDefinition? e | return e
+  let some val ← reduceProj? proj | return e
+  if val.isConst then return (← unfoldDefinition? val).getD val
+  return val
+
+private def isTrueE (e : Expr) := eqE (mkConst ``Bool) e (toExpr true)
+private def trueProof := rflE (mkConst ``Bool) (toExpr true)
+
+private partial def checkTrie (name : Name) (every tree : Expr) : WorldProof Expr := do
+  let (``IdMap.node, #[ty, x, l, r]) := tree.getAppFnArgs
+    | return ← worldPart name (isTrueE (mkApp every tree)) trueProof
+  let hl ← checkTrie (.num name 0) every l
+  let hr ← checkTrie (.num name 1) every r
+  return mkAppN (mkConst ``IdMap.every_node) #[ty, every.appArg!, x, l, r, trueProof, hl, hr]
+
+private partial def checkLayouts (name : Name) (all xs : Expr) : WorldProof Expr := do
+  let check := fun ys => isTrueE (mkApp2 all.appFn!.appFn! ys all.appArg!)
+  if xs.isAppOf ``List.nil then return trueProof
+  let .app (.const fn us) tail := xs | return ← worldPart name (check xs) trueProof
+  -- A successful chunk reduces to the check of its tail, even for an unknown tail.
+  let ty ← inferType all.appFn!.appArg!
+  let type := mkForall `ys .default ty (mkForall `h .default (check (mkBVar 0))
+    (check (mkApp (mkConst fn us) (mkBVar 1))))
+  let proof := mkLambda `ys .default ty (mkLambda `h .default (check (mkBVar 0)) (mkBVar 0))
+  let chunk ← worldPart name type proof
+  return mkApp2 chunk tail (← checkLayouts (.num name 0) all tail)
+
+private def checkWorld (world : Expr) : WorldProof Expr := do
+  let name := world.constName!.getPrefix ++ `worldClosed
+  let combine := mkApp (mkConst ``World.closed_of_parts) world
+  let spec ← inferType combine
+  let check := fun (t : Expr) => t.bindingDomain!.eq?.get!.2.1
+  let methods := check spec
+  let globals := check spec.bindingBody!
+  let layouts := check spec.bindingBody!.bindingBody!
+  let hm ← checkTrie (name ++ `methods) methods.appFn! (← exportedField methods.appArg!)
+  let hg ← checkTrie (name ++ `globals) globals.appFn! (← exportedField globals.appArg!)
+  let hl ← checkLayouts (name ++ `layouts) layouts (← exportedField layouts.appFn!.appArg!)
+  worldPart name (mkApp (mkConst ``World.Closed) world) (mkApp4 combine hm hg hl trueProof)
+
+/-- `startHeap` describes the session objects. If all the literals are valid, `worldClosed`
+also lets every method use the placement theorem for the same world. -/
 elab "julia_shared " world:ident : command => liftTermElabM do
   let world := mkConst (← realizeGlobalConstNoOverload world)
   let e := mkApp (mkConst ``initialHeap) world
   let some body ← unfoldDefinition? e | throwError "`initialHeap` has no body"
   let name := world.constName!.getPrefix ++ `startHeap
-  let run := (inSteps body).run { world, config := mkApp (mkConst ``Config.forWorld) world, base := name, globals := 0, maxSteps := 0 }
+  let run := (inSteps body).run { world, config := mkApp (mkConst ``Config.forWorld) world, base := name, globals := 0 }
   let ((heap, h), _) ← checkedInBackground name (run.run {})
   addDecl (.thmDecl { name, levelParams := [], type := ← mkEq e (mkApp2 (mkConst ``Result.ok) (mkConst ``Heap) heap), value := h })
+  if let some (_, env) ← ((checkWorld world).run (← getEnv)).run then setEnv env
 
 end J2L.Import

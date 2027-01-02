@@ -87,20 +87,19 @@ def paramValue (vars : List TVar) : TParam → Result Val
   | .ty t => .ok (.type_ t)
   | .val v => .ok v
 
-/-- The value of `t.layout` for entry `i` of `World.dataTypes`. Under
-`Config.alternateSharing`, types with equal layouts share the first one's. -/
+/-- src/datatype.c:jl_get_layout. Under `Config.alternateSharing`, types with
+equal layouts share the first one's `t.layout` pointer. -/
 def layoutPointer (w : World) (cfg : Config) (i : Nat) (layout : Option Val) : Val :=
   match layout with
-  | none => ptrVal w 0
+  | none => ptrVal w (.raw 0)
   | some l =>
-    -- Resolve sharing before constructing the bits so they do not depend on
-    -- unrelated choices, such as the NaN payload in a symbolic execution.
-    if cfg.alternateSharing then
-      ptrVal w (layoutAddress ((w.dataTypes.findIdx? fun (_, info) => info.layout.any (egal l)).getD i))
-    else ptrVal w (layoutAddress i)
+    let index := if cfg.alternateSharing then
+      (w.dataTypes.findIdx? fun (_, info) => info.layout.any (egal l)).getD i
+    else i
+    ptrVal w (.addr (.layout index) ⟨1, 0⟩)
 
 /-- src/builtins.c:jl_f_getfield. Only exported DataType metadata is observable. -/
-def typeField (w : World) (cfg : Config) (t : JType) (symbol : Nat) : Result Val :=
+def typeField (w : World) (cfg : Config) (t : JType) (symbol : Nat) : Result Val := checkedParameter <|
   match typeFieldRole w symbol with
   | some role => match t with
     | .dt n ps => match w.typenames[n]? with
@@ -136,7 +135,7 @@ def typeField (w : World) (cfg : Config) (t : JType) (symbol : Nat) : Result Val
 declaration determines `names`, `wrapper` and `n_uninitialized`; the other stored fields
 come from the exported metadata. The caches, `hash` and the counters Julia updates while
 it runs are not modelled. -/
-def typeNameField (w : World) (n : Nat) (field : String) : Result Val := do
+def typeNameField (w : World) (n : Nat) (field : String) : Result Val := checkedParameter do
   let d ← match w.typenames[n]? with
     | some d => pure d
     | none => .gap "missing type declaration for a TypeName"
@@ -261,25 +260,34 @@ def withBoundscheck (w : World) (boundscheck : Bool) (r : Result Val) : Result V
     if n == w.wk.boundsError then .ub "getfield past the last field without a bounds check" else r
   | _, _ => r
 
+/-- Julia 1.13.3, src/builtins.c:jl_egal compares strings by content. -/
+def canonicalEgal (w : World) (heap : Heap) (cfg : Config) (a b : Val) : Result Bool :=
+  match canonicalVal w heap cfg a, canonicalVal w heap cfg b with
+  | some x, some y => .ok (egal x y)
+  | _, _ => .gap unwrittenGap
+
 mutual
   /-- src/builtins.c:95,162,310,529. `===` compares immutable fields and
   simple vectors recursively, including pointers and pointer-derived integers. -/
   def identical (w : World) (heap : Heap) (cfg : Config) (a b : Val) : Result Bool :=
     match a, b with
-    | .address t p, .address u q =>
-      if typeEgal [] t u true then addressEqual w heap cfg p q else .ok false
-    | .address t p, .bits u 64 x | .bits u 64 x, .address t p =>
-      if typeEgal [] t u true then equalToNumber w heap p x.toNat else .ok false
+    | .pointer t p x, .pointer u q y =>
+      if typeEgal [] t u true then addressEqual w heap cfg (.addr p x) (.addr q y) else .ok false
+    | .pointer t p x, .bits u 64 b | .bits u 64 b, .pointer t p x =>
+      if typeEgal [] t u true then addressEqual w heap cfg (.addr p x) (.raw b.toNat) else .ok false
     | .bits t n x, .bits u m y =>
       if n != m || !typeEgal [] t u true then .ok false
-      else if cfg.addressChoice.isNone && isPointerType w t then
-        addressEqual w heap cfg x.toNat y.toNat
       else .ok (x.toNat == y.toNat)
     | .struct_ t xs, .struct_ u ys => do
       if ← sameType w t u (ofValues := true) then identicalFields w heap cfg xs ys else return false
     | .svec xs, .svec ys => identicalFields w heap cfg xs ys
+    | .obj a, .obj b =>
+      if a == b then .ok true
+      else match sameEmptyMemory w heap a b with
+        | true => .ok true
+        | false => canonicalEgal w heap cfg (.obj a) (.obj b)
     | .type_ t, .type_ u => sameType w t u
-    | _, _ => .ok (egal (canonicalVal w heap cfg a) (canonicalVal w heap cfg b))
+    | _, _ => canonicalEgal w heap cfg a b
   termination_by structural a
 
   def identicalFields (w : World) (heap : Heap) (cfg : Config) (xs ys : List Val) : Result Bool :=
@@ -310,7 +318,7 @@ def pairType (w : World) (ft : JType) : Result JType :=
     | some n => .ok (.dt n [.ty ft, .ty ft])
     | none => .gap "missing Base.Pair type declaration"
 
-private inductive FieldWrite where
+inductive FieldWrite where
   | set
   | swap
   | replace (expected : Val) (failure : AtomicOrder)
@@ -335,7 +343,7 @@ private def cmpSwapResult (w : World) (heap : Heap) (ft : JType) (old : Val) (ok
 /-- src/builtins.c:jl_f_setfield, jl_f_swapfield, jl_f_replacefield, jl_f_setfieldonce and
 src/datatype.c:swap_nth_field, replace_nth_field, set_nth_fieldonce. Only the desired value
 must have the field type. No other task can intervene between the read and write. -/
-private def writeField (w : World) (heap : Heap) (cfg : Config) (op : FieldWrite) (v key x : Val)
+def writeField (w : World) (heap : Heap) (cfg : Config) (op : FieldWrite) (v key x : Val)
     (order : AtomicOrder := .nonAtomic) : Result BuiltinAction := do
   let operation := match op with
     | .set => "setfield!"
@@ -495,7 +503,7 @@ def prepMemoryRefModify (w : World) (heap : Heap) (bindings : List (Nat × Nat))
          pairTy := ← pairType w elem, heap, bindings }
 
 /-- Validate `p` for `atomic_pointer*` (`src/julia.h:MAX_POINTERATOMIC_SIZE = 16`). -/
-private def atomicPointerCheck (w : World) (op : String) (p : Val) : Result JType := do
+def atomicPointerCheck (w : World) (op : String) (p : Val) : Result JType := do
   let (ety, _, _) ← ptrArg w op p
   if !typeEgal [] ety (.dt w.wk.any []) then
     let (size, _, _) ← pointerStride w op ety
@@ -513,7 +521,7 @@ private def atomicPointerRef (w : World) (heap : Heap) (cfg : Config) (p order :
   pointerRef w heap cfg p (intVal w 1) (intVal w 1) (atomic := true)
 
 /-- src/runtime_intrinsics.c:jl_atomic_pointerset. Returns `p`. -/
-private def atomicPointerSet (w : World) (heap : Heap) (cfg : Config) (p x order : Val) : Result (Val × Heap) := do
+def atomicPointerSet (w : World) (heap : Heap) (cfg : Config) (p x order : Val) : Result (Val × Heap) := do
   let op := "atomic_pointerset"
   let _ ← ptrArg w op p
   let _ ← atomicOrder w cfg op false true order
@@ -560,7 +568,7 @@ def prepAtomicPointerModify (w : World) (heap : Heap) (bindings : List (Nat × N
          pairTy := ← pairType w ety, heap, bindings }
 
 /-- src/runtime_intrinsics.c:jl_atomic_fence. -/
-private def atomicFence (w : World) (cfg : Config) (order : Val) : Result Val := do
+def atomicFence (w : World) (cfg : Config) (order : Val) : Result Val := do
   let _ ← atomicOrder w cfg "fence" true true order
   pure (nothingVal w)
 
@@ -834,7 +842,7 @@ def splatDirect (w : World) (heap : Heap) (cfg : Config) (a : Val) : Result (Opt
   match a with
   | .struct_ (.dt n _) fs => .ok (if n == w.wk.tuple || n == w.wk.namedTuple then some fs else none)
   | .svec fs => .ok (some fs)
-  | .address .. => .gap addressChoiceGap
+  | .pointer t .. => if isPointerType w t then .ok none else .gap addressChoiceGap
   | .obj p => match heap[p]? with
     | some o@{ ty := .dt n _, .. } =>
       if n == w.wk.genericMemory then
@@ -883,6 +891,7 @@ for every translated method; unsupported native operations stay model gaps. `fus
 the choice for a `muladd` (`Config.fusedMuladd`), and `bindings` is `State.bindings`. -/
 def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List Val)
     (fuse : Option Bool) (bindings : List (Nat × Nat)) : Result BuiltinAction := do
+  if (LocalOp.builtin op).unsupported && cfg.localOnly then return ← .gap ("nonlocal builtin: " ++ op.name)
   let finish := fun r => r.bind (fun v => pure (BuiltinAction.value v heap))
   -- A type query or field projection need not inspect the payload of an
   -- unknown field. In particular, a view may expose just one field at a time.
@@ -995,7 +1004,7 @@ def builtin (w : World) (heap : Heap) (cfg : Config) (op : Builtin) (args : List
       | return ← .gap ("unexported C global: " ++ (w.symbols[name]?).getD "<symbol>")
     let pt := JType.dt w.wk.ptr [.ty t]
     if !(← isConcrete w pt) then return ← errorResult w "cglobal: type argument not concrete"
-    pure (.value (.bits pt 64 (BitVec.ofNat 64 (memoryAddress a))) heap)
+    pure (.value ((Pointer.object a).val pt) heap)
   | .pointerref,[p,i,a] => finish (pointerRef w heap cfg p i a)
   | .pointerset,[p,x,i,a] => do let (v,h) ← pointerSet w heap cfg p x i a; pure (.value v h)
   | .add_ptr,[p,o] => finish (pointerOffset w cfg "add_ptr" false p o)

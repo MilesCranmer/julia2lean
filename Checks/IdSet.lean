@@ -58,7 +58,7 @@ private def identitySetTransitions : Result Unit := do
   let (out, h) ← memoryNew w heap cfg (.type_ it) (intVal w 1)
   heap := h
   let (a, _, _) ← IdentitySet.memory heap out
-  let (small, h) ← IdentitySet.putKey w heap cfg small (.typeName 4) (ptrVal w (memoryAddress a))
+  let (small, h) ← IdentitySet.putKey w heap cfg small (.typeName 4) (ptrVal w (.object a))
   heap := h
   let (_, _, md) ← IdentitySet.memory heap out
   let result ← readElement w cfg (.dt w.wk.int64 []) a md 0

@@ -17,9 +17,8 @@ grep -E 'not imported: ' "$work/build.log"
 refused() { grep -Eq "$1\\(.*not imported: .*$2" "$work/build.log" || { echo "FAIL: $1 is not refused because of '$2'"; exit 1; }; }
 refused inlined_global 'mutable global'
 refused named_global 'mutable global'
-refused grows '.'
 
-methods='fact fib power is_even is_odd female male strict caught waits halves fibpair fibfast catalan pick pick_tuple store among greeting byte first_square squares median appended running lookup collatz'
+methods='fact fib power is_even is_odd female male strict caught waits halves fibpair fibfast catalan pick pick_tuple store among greeting byte first_square squares median appended running lookup grows collatz'
 laws='fact_correct fib_correct waits_forever pick_values among_iff'
 {
   echo 'import EngineLaws'
@@ -28,7 +27,7 @@ laws='fact_correct fib_correct waits_forever pick_values among_iff'
     echo "#check @$f.agrees"
     echo "#print axioms $f.agrees"
   done
-  for f in fact fib power is_even is_odd female male strict waits halves catalan; do
+  for f in fact fib power is_even is_odd female male strict waits halves catalan grows; do
     echo "#check @$f.eq"
     echo "#print axioms $f.eq"
   done

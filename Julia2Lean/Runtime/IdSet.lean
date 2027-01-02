@@ -17,13 +17,17 @@ def hash (w : World) (heap : Heap) (cfg : Config) (v : Val) : Result Nat := do
       if (← layoutWord info 0) != 0 then return ← .gap "identity hash of a nonempty struct"
       pure (info.objectId.map fun h => (~~~(UInt64.ofNat h)).toNat)
     | .obj a => do
+      -- src/builtins.c:jl_object_id_ uses the shared instance's real address.
+      if (emptyMemoryType w heap a).isSome then return ← .gap emptyAddressGap
       let .dt n _ ← typeOf w heap v | return ← .gap "identity hash without a concrete type"
       if a < w.heap.length || (w.typenames[n]?.map (·.kind)) != some (.struct_ true) then
         return ← .gap "identity hash of a session or special object"
-      pure (some (int64Hash (← cfg.addressNumber (memoryAddress a))))
+      pure (some (int64Hash (← cfg.addressNumber (.object a))))
     | .type_ t => .gap ("identity hash of type: " ++ typeLabel w 5 t)
     | .bits .. => .gap "identity hash of a primitive value"
-    | .address .. => .gap "identity hash of a pointer-derived value"
+    | .pointer t .. =>
+      if isPointerType w t then .gap "identity hash of a primitive value"
+      else .gap "identity hash of a pointer-derived value"
     | .struct_ .. => .gap "identity hash of a nonempty struct"
     | .tvar _ => .gap "identity hash of a TypeVar"
     | .str _ => .gap "identity hash of a String"
@@ -198,7 +202,7 @@ def putKey (w : World) (heap : Heap) (cfg : Config) (keys key p : Val) : Result 
       for k in [:i] do heap ← setKey heap new k (← keyAt heap keys k)
       keys := new
   heap ← setKey heap keys i (some key)
-  let p := Val.bits (.dt w.wk.ptr [.ty (.dt w.wk.int64 [])]) 64 (BitVec.ofNat 64 (← pointerArg w cfg p))
+  let p := (← pointerArg w cfg p).val (.dt w.wk.ptr [.ty (.dt w.wk.int64 [])])
   let (_, h) ← pointerSet w heap cfg p (intVal w result) (intVal w 1) (intVal w 8)
   pure (keys, h)
 
@@ -207,6 +211,7 @@ end IdentitySet
 /-- src/idset.c entry points, using Julia's key storage and small-integer hash table. -/
 def cFunctionWithIdSet (w : World) (heap : Heap) (bindings : List (Nat × Nat)) (cfg : Config)
     (name : String) (ret : JType) (args : List Val) : Result (Val × Heap × List (Nat × Nat)) := do
+  if (LocalOp.foreign name).unsupported && cfg.localOnly then return ← .gap ("nonlocal foreign call: " ++ name)
   if containAddresses args then return ← .gap addressChoiceGap
   let (v, h) ← match name, args with
     | "jl_object_id", [key] => do pure (uintVal w (← IdentitySet.hash w heap cfg key), heap)

@@ -3,19 +3,19 @@ import Julia2Lean.Import.FloatBits
 namespace J2L.Import
 
 /-- Keep the interpreter's NaN bits until a result is observed as a Lean float. -/
-def fpBits (cfg : Config) (op : Builtin) (n : Nat) (args : List Nat) (out : Nat) : BitVec n :=
-  BitVec.ofNat n (chosenNaN cfg op n
+def fpBits (cfg : Config) (n : Nat) (args : List Nat) (out : Nat) : BitVec n :=
+  BitVec.ofNat n (chosenNaN cfg n
     (if let some q := propagatedNaN cfg n args then quietNaN n q
      else if isNaNBits n out then defaultNaN cfg n else out))
 
-theorem fp_result (heap : Heap) (t : JType) (cfg : Config) (op : Builtin)
+theorem fp_result (heap : Heap) (t : JType) (cfg : Config)
     (n : Nat) (args : List Nat) (out : Nat) :
     (if let some q := propagatedNaN cfg n args then
-       Result.ok (floatBitsVal t n (chosenNaN cfg op n (quietNaN n q)))
-     else Result.ok (floatBitsVal t n (chosenNaN cfg op n
+       Result.ok (floatBitsVal t n (chosenNaN cfg n (quietNaN n q)))
+     else Result.ok (floatBitsVal t n (chosenNaN cfg n
        (if isNaNBits n out then defaultNaN cfg n else out)))).bind
       (fun v => pure (BuiltinAction.value v heap)) =
-      .ok (.value (.bits t n (fpBits cfg op n args out)) heap) := by
+      .ok (.value (.bits t n (fpBits cfg n args out)) heap) := by
   unfold fpBits
   cases propagatedNaN cfg n args <;> rfl
 
@@ -90,30 +90,30 @@ private theorem nan_choice_fields (n : Nat) (neg : Bool) (payload : Nat)
   · rw [Nat.add_mul_mod_self_right, Nat.or_mod_two_pow, Nat.mod_eq_of_lt lt]
     exact Nat.ne_of_gt (Nat.lt_of_lt_of_le (Nat.two_pow_pos _) Nat.right_le_or)
 
-private theorem nan_chosen (cfg : Config) (op : Builtin) (n b : Nat)
+private theorem nan_chosen (cfg : Config) (n b : Nat)
     (width : n - 1 = exponentBits n + fractionBits n) (h : isNaNBits n b = true) :
-    isNaNBits n (chosenNaN cfg op n b) = true := by
+    isNaNBits n (chosenNaN cfg n b) = true := by
   unfold chosenNaN
   split
   · rw [ite_eq_left h]
     exact nan_choice_fields _ _ _ width
   · exact h
 
-theorem read64_chosen (cfg : Config) (op : Builtin) (b : Nat) :
-    read64 (BitVec.ofNat 64 (chosenNaN cfg op 64 b)) = read64 (BitVec.ofNat 64 b) := by
+theorem read64_chosen (cfg : Config) (b : Nat) :
+    read64 (BitVec.ofNat 64 (chosenNaN cfg 64 b)) = read64 (BitVec.ofNat 64 b) := by
   by_cases h : isNaNBits 64 b = true
-  · rw [read64_ofNat, read64_ofNat, float_nan_of_bits _ (nan_chosen cfg op _ _ rfl h), float_nan_of_bits _ h]
+  · rw [read64_ofNat, read64_ofNat, float_nan_of_bits _ (nan_chosen cfg _ _ rfl h), float_nan_of_bits _ h]
   · unfold chosenNaN; split <;> simp [h]
 
-theorem read32_chosen (cfg : Config) (op : Builtin) (b : Nat) :
-    read32 (BitVec.ofNat 32 (chosenNaN cfg op 32 b)) = read32 (BitVec.ofNat 32 b) := by
+theorem read32_chosen (cfg : Config) (b : Nat) :
+    read32 (BitVec.ofNat 32 (chosenNaN cfg 32 b)) = read32 (BitVec.ofNat 32 b) := by
   by_cases h : isNaNBits 32 b = true
-  · rw [read32_ofNat, read32_ofNat, float_nan_of_bits32 _ (nan_chosen cfg op _ _ rfl h), float_nan_of_bits32 _ h]
+  · rw [read32_ofNat, read32_ofNat, float_nan_of_bits32 _ (nan_chosen cfg _ _ rfl h), float_nan_of_bits32 _ h]
   · unfold chosenNaN; split <;> simp [h]
 
-theorem read64_fp (cfg : Config) (op : Builtin) (args : List Nat) (out : Float)
+theorem read64_fp (cfg : Config) (args : List Nat) (out : Float)
     (h : ∀ q ∈ args, isNaNBits 64 q = true → out = Float.nan) :
-    read64 (fpBits cfg op 64 args out.toBits.toNat) = out := by
+    read64 (fpBits cfg 64 args out.toBits.toNat) = out := by
   unfold fpBits
   rw [read64_chosen, read64_ofNat]
   split
@@ -127,9 +127,9 @@ theorem read64_fp (cfg : Config) (op : Builtin) (args : List Nat) (out : Float)
       rw [h']; unfold defaultNaN; split <;> rfl
     · rw [UInt64.ofNat_toNat, float_roundtrip]
 
-theorem read32_fp (cfg : Config) (op : Builtin) (args : List Nat) (out : Float32)
+theorem read32_fp (cfg : Config) (args : List Nat) (out : Float32)
     (h : ∀ q ∈ args, isNaNBits 32 q = true → out = Float32.nan) :
-    read32 (fpBits cfg op 32 args out.toBits.toNat) = out := by
+    read32 (fpBits cfg 32 args out.toBits.toNat) = out := by
   unfold fpBits
   rw [read32_chosen, read32_ofNat]
   split
@@ -173,9 +173,9 @@ def FPOp.builtin : FPOp → Builtin
   | .div => .div_float
 
 def binary64 (cfg : Config) (op : FPOp) (a b : BitVec 64) : BitVec 64 :=
-  fpBits cfg op.builtin 64 [a.toNat, b.toNat] (op.eval (read64 a) (read64 b)).toBits.toNat
+  fpBits cfg 64 [a.toNat, b.toNat] (op.eval (read64 a) (read64 b)).toBits.toNat
 def binary32 (cfg : Config) (op : FPOp) (a b : BitVec 32) : BitVec 32 :=
-  fpBits cfg op.builtin 32 [a.toNat, b.toNat] (op.eval (read32 a) (read32 b)).toBits.toNat
+  fpBits cfg 32 [a.toNat, b.toNat] (op.eval (read32 a) (read32 b)).toBits.toNat
 
 open Float.Model in
 private theorem nan_right (s : Format) (x : UnpackedFloat) :
@@ -216,9 +216,9 @@ theorem read32_binary (cfg : Config) (op : FPOp) (a b : BitVec 32) :
     · exact congrArg (Float32.ofModel ∘ Float32.Model.pack) hd
 
 def sqrt64 (cfg : Config) (a : BitVec 64) : BitVec 64 :=
-  fpBits cfg .sqrt_llvm 64 [a.toNat] (read64 a).sqrt.toBits.toNat
+  fpBits cfg 64 [a.toNat] (read64 a).sqrt.toBits.toNat
 def sqrt32 (cfg : Config) (a : BitVec 32) : BitVec 32 :=
-  fpBits cfg .sqrt_llvm 32 [a.toNat] (read32 a).sqrt.toBits.toNat
+  fpBits cfg 32 [a.toNat] (read32 a).sqrt.toBits.toNat
 
 theorem read64_sqrt (cfg : Config) (a : BitVec 64) :
     read64 (sqrt64 cfg a) = (read64 a).sqrt := by
